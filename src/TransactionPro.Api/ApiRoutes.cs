@@ -1,6 +1,7 @@
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using TransactionPro.Infrastructure;
 using TransactionPro.Application;
 using TransactionPro.Domain;
 
@@ -11,28 +12,26 @@ public static class ApiRoutes
         var apiKey = configuration["Operator:ApiKey"];
         if (string.IsNullOrWhiteSpace(apiKey)) throw new InvalidOperationException("Operator:ApiKey is required");
         app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
-        app.Use(async (context, next) =>
-        {
-            if (context.Request.Path.StartsWithSegments("/api"))
-            {
-                var a = Encoding.UTF8.GetBytes(context.Request.Headers["X-Api-Key"].ToString());
-                var b = Encoding.UTF8.GetBytes(apiKey);
-                if (a.Length != b.Length || !CryptographicOperations.FixedTimeEquals(a, b))
-                { context.Response.StatusCode = 401; return; }
-            }
-            await next(context);
-        });
+        app.Use((context, next) => RequestTenant.ResolveAsync(context, next, apiKey));
         MapConnections(app);
         MapImports(app);
     }
 
     private static void MapConnections(WebApplication app)
     {
-        app.MapGet("/api/connections", async (IImportStore store, CancellationToken ct) =>
-            await store.GetConnectionsAsync("admin", ct))
+        app.MapGet("/api/connections", async (IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
+        {
+            var connections = await store.GetConnectionsAsync(tenant.OperatorId, ct);
+            if (tenant.UserId is null || tenant.CanManageCompanies) return Results.Ok(connections);
+            var allowed = await db.CompanyGrants.Where(x => x.OrganizationId == tenant.OrganizationId && x.UserId == tenant.UserId)
+                .Select(x => x.RealmId).ToListAsync(ct);
+            return Results.Ok(connections.Where(x => allowed.Contains(x.RealmId)));
+        })
             .WithTags("QBO connections").WithSummary("List connected QBO companies");
-        app.MapGet("/api/connections/start", async (IConnectionService oauth, CancellationToken ct) =>
-            Results.Ok(new { authorizationUrl = (await oauth.BeginAsync("admin", ct)).ToString() }))
+        app.MapGet("/api/connections/start", async (IConnectionService oauth, RequestTenant tenant, CancellationToken ct) =>
+            tenant.CanManageCompanies
+                ? Results.Ok(new { authorizationUrl = (await oauth.BeginAsync(tenant.OperatorId, tenant.UserId, ct)).ToString() })
+                : Results.Forbid())
             .WithTags("QBO connections").WithSummary("Start QBO authorization")
             .WithDescription("Open the returned authorizationUrl in your browser. After approval, return here and list connections to get the realmId.");
         app.MapGet("/oauth/callback", async (string? state, string? code, string? realmId, string? error, IConnectionService oauth, CancellationToken ct) =>
@@ -54,9 +53,10 @@ public static class ApiRoutes
         app.MapPost("/api/imports/{jobId:guid}/submit", Submit)
             .WithTags("Invoice imports").WithSummary("Submit selected preview invoices")
             .WithDescription("Send the preview's realmId, previewVersion, and selected refNumbers. The background worker processes accepted invoices.");
-        app.MapPost("/api/imports/{jobId:guid}/retry/{refNumber}", async (Guid jobId, string refNumber, string realmId, ImportWorkflow service, CancellationToken ct) =>
+        app.MapPost("/api/imports/{jobId:guid}/retry/{refNumber}", async (Guid jobId, string refNumber, string realmId, ImportWorkflow service, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
         {
-            try { await service.RetryAsync("admin", realmId, jobId, refNumber, ct); return Results.Accepted(); }
+            if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
+            try { await service.RetryAsync(tenant.OperatorId, realmId, jobId, refNumber, ct); return Results.Accepted(); }
             catch (KeyNotFoundException) { return Results.NotFound(); }
             catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
         }).WithTags("Invoice imports").WithSummary("Retry an invoice after QBO reconciliation");
@@ -64,24 +64,26 @@ public static class ApiRoutes
             .WithTags("Invoice imports").WithSummary("Get import status and invoice results");
         app.MapGet("/api/imports/{jobId:guid}/results.csv", ResultsCsv)
             .WithTags("Invoice imports").WithSummary("Download invoice results as CSV");
-        app.MapGet("/api/mappings", async (string realmId, IImportStore store, CancellationToken ct) =>
+        app.MapGet("/api/mappings", async (string realmId, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
         {
-            var mappings = await store.GetMappingsAsync("admin", realmId, ct);
+            if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
+            var mappings = await store.GetMappingsAsync(tenant.OperatorId, realmId, ct);
             return mappings is null ? Results.NotFound() : Results.Ok(mappings);
         }).WithTags("Mappings").WithSummary("List saved mapping presets");
-        app.MapPost("/api/mappings", async (MappingRequest body, IImportStore store, CancellationToken ct) =>
+        app.MapPost("/api/mappings", async (MappingRequest body, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
         {
-            var id = await store.SaveMappingAsync("admin", body.RealmId, body.Name, body.Region, body.Fields, ct);
+            if (!await tenant.CanUseCompanyAsync(db, body.RealmId, ct)) return Results.NotFound();
+            var id = await store.SaveMappingAsync(tenant.OperatorId, body.RealmId, body.Name, body.Region, body.Fields, ct);
             return id is null ? Results.NotFound() : Results.Ok(new { Id = id.Value });
         }).WithTags("Mappings").WithSummary("Save a mapping preset");
     }
 
-    private static async Task<IResult> Preview(HttpRequest request, PreviewInvoices preview, IImportStore store, CancellationToken ct)
+    private static async Task<IResult> Preview(HttpRequest request, PreviewInvoices preview, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
     {
         if (!request.HasFormContentType) return Results.BadRequest(new { error = "Use multipart form data" });
         var form = await request.ReadFormAsync(ct);
         var realmId = form["realmId"].ToString();
-        if (!await store.RealmAllowedAsync("admin", realmId, ct)) return Results.NotFound();
+        if (!await tenant.CanUseCompanyAsync(db, realmId, ct) || !await store.RealmAllowedAsync(tenant.OperatorId, realmId, ct)) return Results.NotFound();
         if (!Enum.TryParse<Region>(form["region"], true, out var region)) return Results.BadRequest(new { error = "region must be US or NonUS" });
         var file = form.Files.GetFile("file");
         if (file is null || file.Length == 0 || file.Length > 10 * 1024 * 1024) return Results.BadRequest(new { error = "File must be 1 byte to 10 MB" });
@@ -91,7 +93,7 @@ public static class ApiRoutes
             var sheetName = form["sheetName"].ToString();
             var mappingJson = form["mappingJson"].ToString();
             var presetId = form["presetId"].ToString();
-            var result = await preview.ExecuteAsync(new PreviewCommand("admin", realmId, region, file.FileName, fileStream,
+            var result = await preview.ExecuteAsync(new PreviewCommand(tenant.OperatorId, realmId, region, file.FileName, fileStream,
                 sheetName.Length > 0 ? sheetName : null, mappingJson.Length > 0 ? mappingJson : null,
                 Guid.TryParse(presetId, out var id) ? id : null), ct);
             return result is null ? Results.NotFound() : Results.Ok(result);
@@ -100,22 +102,25 @@ public static class ApiRoutes
         catch (JsonException) { return Results.BadRequest(new { error = "Invalid mapping JSON" }); }
     }
 
-    private static async Task<IResult> Submit(Guid jobId, SubmitRequest body, ImportWorkflow service, CancellationToken ct)
+    private static async Task<IResult> Submit(Guid jobId, SubmitRequest body, ImportWorkflow service, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
     {
-        try { var job = await service.SubmitAsync("admin", body.RealmId, jobId, body.PreviewVersion, body.RefNumbers, ct); return Results.Accepted($"/api/imports/{jobId}?realmId={Uri.EscapeDataString(body.RealmId)}", new { job.Id, job.Status }); }
+        if (!await tenant.CanUseCompanyAsync(db, body.RealmId, ct)) return Results.NotFound();
+        try { var job = await service.SubmitAsync(tenant.OperatorId, body.RealmId, jobId, body.PreviewVersion, body.RefNumbers, ct); return Results.Accepted($"/api/imports/{jobId}?realmId={Uri.EscapeDataString(body.RealmId)}", new { job.Id, job.Status }); }
         catch (KeyNotFoundException) { return Results.NotFound(); }
         catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
     }
 
-    private static async Task<IResult> Status(Guid jobId, string realmId, IImportStore store, CancellationToken ct)
+    private static async Task<IResult> Status(Guid jobId, string realmId, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
     {
-        var job = await store.GetStatusAsync("admin", realmId, jobId, ct);
+        if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
+        var job = await store.GetStatusAsync(tenant.OperatorId, realmId, jobId, ct);
         return job is null ? Results.NotFound() : Results.Ok(new { job.Id, job.Status, job.PreviewVersion, attempts = job.Attempts });
     }
 
-    private static async Task<IResult> ResultsCsv(Guid jobId, string realmId, IImportStore store, CancellationToken ct)
+    private static async Task<IResult> ResultsCsv(Guid jobId, string realmId, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
     {
-        var job = await store.GetStatusAsync("admin", realmId, jobId, ct);
+        if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
+        var job = await store.GetStatusAsync(tenant.OperatorId, realmId, jobId, ct);
         if (job is null) return Results.NotFound();
         static string Cell(string? value)
         {

@@ -61,10 +61,12 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
     private const string AuthUrl = "https://appcenter.intuit.com/connect/oauth2";
     private const string TokenUrl = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer";
 
-    public async Task<Uri> BeginAsync(string operatorId, CancellationToken ct)
+    public async Task<Uri> BeginAsync(string operatorId, Guid? initiatedByUserId, CancellationToken ct)
     {
         var state = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
-        db.OAuthStates.Add(new OAuthState { State = state, OperatorId = operatorId, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(10) });
+        db.OAuthStates.Add(new OAuthState { State = state, OperatorId = operatorId,
+            OrganizationId = operatorId == "admin" ? TenantIds.Legacy : Guid.Parse(operatorId),
+            InitiatedByUserId = initiatedByUserId, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(10) });
         await db.SaveChangesAsync(ct);
         var query = $"client_id={Uri.EscapeDataString(options.ClientId)}&response_type=code&scope=com.intuit.quickbooks.accounting&redirect_uri={Uri.EscapeDataString(options.RedirectUri)}&state={state}";
         return new Uri($"{AuthUrl}?{query}");
@@ -78,6 +80,9 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
         await db.SaveChangesAsync(ct);
         var tokens = await ExchangeAsync(new Dictionary<string,string> { ["grant_type"]="authorization_code", ["code"]=code, ["redirect_uri"]=options.RedirectUri }, ct);
         var connection = await db.RealmConnections.FindAsync([realmId], ct) ?? new RealmConnection { RealmId = realmId };
+        if (db.Entry(connection).State != EntityState.Detached && connection.OrganizationId != pending.OrganizationId)
+            throw new InvalidOperationException("QBO company is connected to another organization");
+        connection.OrganizationId = pending.OrganizationId;
         connection.OperatorId = pending.OperatorId;
         connection.IsSandbox = options.Sandbox;
         connection.AccessTokenCipher = cipher.Encrypt(tokens.GetProperty("access_token").GetString()!);

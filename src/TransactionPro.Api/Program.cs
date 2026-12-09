@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.AspNetCore.Identity;
 using Npgsql;
 using Scalar.AspNetCore;
 using TransactionPro.Application;
@@ -18,6 +19,11 @@ var qboOptions = builder.Configuration.GetSection("Qbo").Get<QboOptions>() ?? ne
 var tokenCipher = new TokenCipher(qboOptions);
 builder.Services.AddTransactionProOpenApi();
 builder.Services.AddDbContext<ImportDbContext>(o => o.UseNpgsql(connectionString));
+builder.Services.AddAuthorization();
+builder.Services.AddScoped<RequestTenant>();
+builder.Services.AddIdentityApiEndpoints<AppUser>()
+    .AddEntityFrameworkStores<ImportDbContext>();
+builder.Services.AddSingleton<IEmailSender<AppUser>, DevelopmentEmailSender>();
 builder.Services.AddSingleton(qboOptions);
 builder.Services.AddSingleton(tokenCipher);
 builder.Services.AddHttpClient<OAuthService>();
@@ -37,6 +43,11 @@ if (app.Environment.IsDevelopment())
     app.MapScalarApiReference();
     app.MapGet("/", () => Results.Redirect("/scalar/v1")).ExcludeFromDescription();
 }
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapGroup("/api/auth").MapIdentityApi<AppUser>();
+app.MapOrganizationRoutes();
+app.MapCompanyRoutes();
 app.MapTransactionProRoutes(builder.Configuration);
 app.Run();
 

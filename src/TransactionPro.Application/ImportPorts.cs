@@ -37,6 +37,6 @@ public sealed record RealmConnectionSnapshot(string RealmId, bool IsSandbox, Dat
 
 public interface IConnectionService
 {
-    Task<Uri> BeginAsync(string operatorId, CancellationToken ct);
+    Task<Uri> BeginAsync(string operatorId, Guid? initiatedByUserId, CancellationToken ct);
     Task CompleteAsync(string state, string code, string realmId, CancellationToken ct);
 }
