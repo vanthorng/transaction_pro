@@ -57,7 +57,7 @@ public class PersistenceTests
         var b = new ImportJob { RealmId = "realm", OperatorId = "admin", PayloadJson = JsonSerializer.Serialize(new[] { lower }) };
         db.ImportJobs.AddRange(a,b);
         await db.SaveChangesAsync();
-        var service = new ImportService(db, new NoopQbo());
+        var service = new ImportWorkflow(new EfImportStore(db), new NoopQbo());
         await service.SubmitAsync("admin", "realm", a.Id, 1, ["A"], CancellationToken.None);
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => service.SubmitAsync("admin", "realm", b.Id, 1, ["a"], CancellationToken.None));
         Assert.Contains("already queued", error.Message);
@@ -75,11 +75,33 @@ public class PersistenceTests
         var job = new ImportJob { RealmId = "realm", OperatorId = "admin", PayloadJson = JsonSerializer.Serialize(new[] { prepared }) };
         db.ImportJobs.Add(job);
         await db.SaveChangesAsync();
-        var service = new ImportService(db, new NoopQbo());
+        var service = new ImportWorkflow(new EfImportStore(db), new NoopQbo());
         await service.SubmitAsync("admin", "realm", job.Id, 1, ["a"], CancellationToken.None);
         await service.SubmitAsync("admin", "realm", job.Id, 1, ["a"], CancellationToken.None);
         Assert.Equal(1, await db.InvoiceAttempts.CountAsync());
         Assert.Equal("A", (await db.InvoiceAttempts.AsNoTracking().SingleAsync()).RefNumber);
+    }
+
+    [Fact]
+    public async Task ConcurrentSubmitCreatesOneAttemptAndAuditEvent()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var seed = new ImportDbContext(options);
+        await seed.Database.MigrateAsync();
+        var prepared = new PreparedInvoice("A", "1", new DateOnly(2026, 12, 1), Region.US,
+            [new PreparedLine("2", "", 1, 10, 10, "", 2)], [2], []);
+        var job = new ImportJob { RealmId = "realm", OperatorId = "admin", PayloadJson = JsonSerializer.Serialize(new[] { prepared }) };
+        seed.ImportJobs.Add(job);
+        await seed.SaveChangesAsync();
+        await using var first = new ImportDbContext(options);
+        await using var second = new ImportDbContext(options);
+        await Task.WhenAll(
+            new ImportWorkflow(new EfImportStore(first), new NoopQbo()).SubmitAsync("admin", "realm", job.Id, 1, ["A"], CancellationToken.None),
+            new ImportWorkflow(new EfImportStore(second), new NoopQbo()).SubmitAsync("admin", "realm", job.Id, 1, ["A"], CancellationToken.None));
+        Assert.Equal(1, await seed.InvoiceAttempts.CountAsync());
+        Assert.Equal(1, await seed.AuditEvents.CountAsync(x => x.Action == "ImportSubmitted"));
     }
 
     [Fact]
@@ -94,7 +116,7 @@ public class PersistenceTests
         db.ImportJobs.Add(job);
         db.InvoiceAttempts.Add(new InvoiceAttempt { JobId = job.Id, RealmId = "realm", RefNumber = "A", State = "NeedsReview" });
         await db.SaveChangesAsync();
-        var service = new ImportService(db, new NoopQbo());
+        var service = new ImportWorkflow(new EfImportStore(db), new NoopQbo());
         await service.RetryAsync("admin", "realm", job.Id, "A", CancellationToken.None);
         Assert.Equal("Pending", (await db.InvoiceAttempts.AsNoTracking().SingleAsync()).State);
     }
@@ -115,11 +137,11 @@ public class PersistenceTests
         await using var db1 = new ImportDbContext(options);
         await using var db2 = new ImportDbContext(options);
         var attempts = await Task.WhenAll(
-            Attempt(new ImportService(db1, qbo), job.Id),
-            Attempt(new ImportService(db2, qbo), job.Id));
+            Attempt(new ImportWorkflow(new EfImportStore(db1), qbo), job.Id),
+            Attempt(new ImportWorkflow(new EfImportStore(db2), qbo), job.Id));
         Assert.Equal(1, attempts.Count(x => x));
         Assert.Equal(1, await seed.AuditEvents.CountAsync());
-        static async Task<bool> Attempt(ImportService service, Guid id)
+        static async Task<bool> Attempt(ImportWorkflow service, Guid id)
         {
             try { await service.RetryAsync("admin", "realm", id, "A", CancellationToken.None); return true; }
             catch (InvalidOperationException) { return false; }
@@ -152,7 +174,7 @@ public class PersistenceTests
         db.ImportJobs.Add(job);
         await db.SaveChangesAsync();
         var qbo = new LostResponseQbo();
-        var service = new ImportService(db, qbo);
+        var service = new ImportWorkflow(new EfImportStore(db), qbo);
         await service.SubmitAsync("admin", "realm", job.Id, 1, ["A"], CancellationToken.None);
         await service.RunOneAsync(CancellationToken.None);
         Assert.Equal("NeedsReview", (await db.InvoiceAttempts.AsNoTracking().SingleAsync()).State);
@@ -203,7 +225,7 @@ public class PersistenceTests
         db.InvoiceAttempts.Add(new InvoiceAttempt { JobId = job.Id, RealmId = "realm", RefNumber = "A", State = "Working", ClaimedAt = DateTimeOffset.UtcNow.AddMinutes(-10) });
         await db.SaveChangesAsync();
         var qbo = new LostResponseQbo();
-        await new ImportService(db, qbo).RunOneAsync(CancellationToken.None);
+        await new ImportWorkflow(new EfImportStore(db), qbo).RunOneAsync(CancellationToken.None);
         Assert.Equal("NeedsReview", (await db.InvoiceAttempts.AsNoTracking().SingleAsync()).State);
         Assert.Equal(0, qbo.Creates);
     }
@@ -221,11 +243,11 @@ public class PersistenceTests
         var b = new ImportJob { RealmId = "realm", OperatorId = "admin", PayloadJson = a.PayloadJson };
         db.ImportJobs.AddRange(a,b);
         await db.SaveChangesAsync();
-        var failing = new ImportService(db, new ReadFailureQbo());
+        var failing = new ImportWorkflow(new EfImportStore(db), new ReadFailureQbo());
         await failing.SubmitAsync("admin", "realm", a.Id, 1, ["A"], CancellationToken.None);
         await failing.RunOneAsync(CancellationToken.None);
         Assert.Equal("Failed", (await db.InvoiceAttempts.AsNoTracking().SingleAsync()).State);
-        await new ImportService(db, new NoopQbo()).SubmitAsync("admin", "realm", b.Id, 1, ["A"], CancellationToken.None);
+        await new ImportWorkflow(new EfImportStore(db), new NoopQbo()).SubmitAsync("admin", "realm", b.Id, 1, ["A"], CancellationToken.None);
         Assert.Equal(2, await db.InvoiceAttempts.CountAsync());
     }
 
@@ -261,5 +283,7 @@ public class PersistenceTests
         public Task<string> CreateInvoiceAsync(string realmId, PreparedInvoice invoice, CancellationToken ct = default) => Task.FromResult("3");
     }
 }
+
+
 
 

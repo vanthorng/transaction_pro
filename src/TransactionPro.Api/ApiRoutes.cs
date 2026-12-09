@@ -1,10 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Microsoft.EntityFrameworkCore;
 using TransactionPro.Application;
 using TransactionPro.Domain;
-using TransactionPro.Infrastructure;
 
 public static class ApiRoutes
 {
@@ -30,12 +28,11 @@ public static class ApiRoutes
 
     private static void MapConnections(WebApplication app)
     {
-        app.MapGet("/api/connections", async (ImportDbContext db, CancellationToken ct) =>
-            await db.RealmConnections.Where(x => x.OperatorId == "admin")
-                .Select(x => new { x.RealmId, x.IsSandbox, x.AccessExpiresAt }).ToListAsync(ct));
-        app.MapGet("/api/connections/start", async (OAuthService oauth, CancellationToken ct) =>
+        app.MapGet("/api/connections", async (IImportStore store, CancellationToken ct) =>
+            await store.GetConnectionsAsync("admin", ct));
+        app.MapGet("/api/connections/start", async (IConnectionService oauth, CancellationToken ct) =>
             Results.Ok(new { authorizationUrl = (await oauth.BeginAsync("admin", ct)).ToString() }));
-        app.MapGet("/oauth/callback", async (string? state, string? code, string? realmId, string? error, OAuthService oauth, CancellationToken ct) =>
+        app.MapGet("/oauth/callback", async (string? state, string? code, string? realmId, string? error, IConnectionService oauth, CancellationToken ct) =>
         {
             if (error is not null || state is null || code is null || realmId is null) return Results.BadRequest(new { error = "OAuth was not completed" });
             try { await oauth.CompleteAsync(state, code, realmId, ct); return Results.Ok(new { realmId, connected = true }); }
@@ -47,7 +44,7 @@ public static class ApiRoutes
     {
         app.MapPost("/api/imports/preview", Preview).DisableAntiforgery();
         app.MapPost("/api/imports/{jobId:guid}/submit", Submit);
-        app.MapPost("/api/imports/{jobId:guid}/retry/{refNumber}", async (Guid jobId, string refNumber, string realmId, ImportService service, CancellationToken ct) =>
+        app.MapPost("/api/imports/{jobId:guid}/retry/{refNumber}", async (Guid jobId, string refNumber, string realmId, ImportWorkflow service, CancellationToken ct) =>
         {
             try { await service.RetryAsync("admin", realmId, jobId, refNumber, ct); return Results.Accepted(); }
             catch (KeyNotFoundException) { return Results.NotFound(); }
@@ -55,18 +52,15 @@ public static class ApiRoutes
         });
         app.MapGet("/api/imports/{jobId:guid}", Status);
         app.MapGet("/api/imports/{jobId:guid}/results.csv", ResultsCsv);
-        app.MapGet("/api/mappings", async (string realmId, ImportDbContext db, CancellationToken ct) =>
+        app.MapGet("/api/mappings", async (string realmId, IImportStore store, CancellationToken ct) =>
         {
-            if (!await RealmAllowed(db, realmId, ct)) return Results.NotFound();
-            return Results.Ok(await db.MappingPresets.Where(x => x.RealmId == realmId).Select(x => new { x.Id, x.Name, x.Region, x.FieldsJson }).ToListAsync(ct));
+            var mappings = await store.GetMappingsAsync("admin", realmId, ct);
+            return mappings is null ? Results.NotFound() : Results.Ok(mappings);
         });
-        app.MapPost("/api/mappings", async (MappingRequest body, ImportDbContext db, CancellationToken ct) =>
+        app.MapPost("/api/mappings", async (MappingRequest body, IImportStore store, CancellationToken ct) =>
         {
-            if (!await RealmAllowed(db, body.RealmId, ct)) return Results.NotFound();
-            var preset = new MappingPreset { RealmId = body.RealmId, Name = body.Name, Region = body.Region, FieldsJson = JsonSerializer.Serialize(body.Fields) };
-            db.MappingPresets.Add(preset);
-            await db.SaveChangesAsync(ct);
-            return Results.Ok(new { preset.Id });
+            var id = await store.SaveMappingAsync("admin", body.RealmId, body.Name, body.Region, body.Fields, ct);
+            return id is null ? Results.NotFound() : Results.Ok(new { Id = id.Value });
         });
     }
 
@@ -93,22 +87,22 @@ public static class ApiRoutes
         catch (JsonException) { return Results.BadRequest(new { error = "Invalid mapping JSON" }); }
     }
 
-    private static async Task<IResult> Submit(Guid jobId, SubmitRequest body, ImportService service, CancellationToken ct)
+    private static async Task<IResult> Submit(Guid jobId, SubmitRequest body, ImportWorkflow service, CancellationToken ct)
     {
         try { var job = await service.SubmitAsync("admin", body.RealmId, jobId, body.PreviewVersion, body.RefNumbers, ct); return Results.Accepted($"/api/imports/{jobId}?realmId={Uri.EscapeDataString(body.RealmId)}", new { job.Id, job.Status }); }
         catch (KeyNotFoundException) { return Results.NotFound(); }
         catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
     }
 
-    private static async Task<IResult> Status(Guid jobId, string realmId, ImportDbContext db, CancellationToken ct)
+    private static async Task<IResult> Status(Guid jobId, string realmId, IImportStore store, CancellationToken ct)
     {
-        var job = await db.ImportJobs.AsNoTracking().Include(x => x.Attempts).SingleOrDefaultAsync(x => x.Id == jobId && x.RealmId == realmId && x.OperatorId == "admin", ct);
-        return job is null ? Results.NotFound() : Results.Ok(new { job.Id, job.Status, job.PreviewVersion, attempts = job.Attempts.Select(a => new { a.RefNumber, a.State, a.QboId, a.ErrorCode, a.ErrorMessage }) });
+        var job = await store.GetStatusAsync("admin", realmId, jobId, ct);
+        return job is null ? Results.NotFound() : Results.Ok(new { job.Id, job.Status, job.PreviewVersion, attempts = job.Attempts });
     }
 
-    private static async Task<IResult> ResultsCsv(Guid jobId, string realmId, ImportDbContext db, CancellationToken ct)
+    private static async Task<IResult> ResultsCsv(Guid jobId, string realmId, IImportStore store, CancellationToken ct)
     {
-        var job = await db.ImportJobs.AsNoTracking().Include(x => x.Attempts).SingleOrDefaultAsync(x => x.Id == jobId && x.RealmId == realmId && x.OperatorId == "admin", ct);
+        var job = await store.GetStatusAsync("admin", realmId, jobId, ct);
         if (job is null) return Results.NotFound();
         static string Cell(string? value)
         {
@@ -123,8 +117,6 @@ public static class ApiRoutes
         return Results.File(Encoding.UTF8.GetBytes(string.Join("\r\n", rows)), "text/csv", $"import-{jobId}.csv");
     }
 
-    private static Task<bool> RealmAllowed(ImportDbContext db, string realmId, CancellationToken ct) =>
-        db.RealmConnections.AnyAsync(x => x.RealmId == realmId && x.OperatorId == "admin", ct);
 }
 
 public sealed record SubmitRequest(string RealmId, int PreviewVersion, string[] RefNumbers);

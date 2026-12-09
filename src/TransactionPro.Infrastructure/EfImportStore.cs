@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using TransactionPro.Application;
 using TransactionPro.Domain;
 
@@ -7,6 +8,7 @@ namespace TransactionPro.Infrastructure;
 
 public sealed class EfImportStore(ImportDbContext db) : IImportStore
 {
+    private static ImportJobSnapshot Snapshot(ImportJob job) => new(job.Id, job.RealmId, job.Status, job.PreviewVersion, job.PayloadJson);
     public Task<bool> RealmAllowedAsync(string operatorId, string realmId, CancellationToken ct) =>
         db.RealmConnections.AnyAsync(x => x.RealmId == realmId && x.OperatorId == operatorId, ct);
 
@@ -24,4 +26,123 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore
         await db.SaveChangesAsync(ct);
         return (job.Id, job.PreviewVersion);
     }
+
+    public async Task<ImportJobSnapshot?> GetJobAsync(string operatorId, string realmId, Guid jobId, CancellationToken ct)
+    {
+        var job = await db.ImportJobs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == jobId && x.RealmId == realmId && x.OperatorId == operatorId, ct);
+        return job is null ? null : Snapshot(job);
+    }
+
+    public async Task<ImportJobSnapshot> TrySubmitAsync(string operatorId, string realmId, Guid jobId, int expectedVersion,
+        IReadOnlyList<string> refs, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var claimed = await db.ImportJobs.Where(x => x.Id == jobId && x.RealmId == realmId && x.OperatorId == operatorId &&
+                x.Status == "Preview" && x.PreviewVersion == expectedVersion)
+            .ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Queued"), ct);
+        if (claimed == 1)
+        {
+            db.InvoiceAttempts.AddRange(refs.Select(r => new InvoiceAttempt { JobId = jobId, RealmId = realmId, RefNumber = r }));
+            db.AuditEvents.Add(new AuditEvent { RealmId = realmId, OperatorId = operatorId, JobId = jobId, Action = "ImportSubmitted" });
+            try { await db.SaveChangesAsync(ct); }
+            catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
+            {
+                await transaction.RollbackAsync(ct);
+                throw new InvalidOperationException("Invoice document number is already queued in this QBO company", ex);
+            }
+        }
+        await transaction.CommitAsync(ct);
+        return Snapshot(await db.ImportJobs.AsNoTracking().SingleAsync(x => x.Id == jobId, ct));
+    }
+
+    public async Task<AttemptSnapshot?> GetAttemptAsync(string operatorId, string realmId, Guid jobId, string refNumber, CancellationToken ct)
+    {
+        var attempt = await db.InvoiceAttempts.AsNoTracking().Include(x => x.Job)
+            .SingleOrDefaultAsync(x => x.JobId == jobId && x.RefNumber == refNumber && x.Job!.RealmId == realmId && x.Job.OperatorId == operatorId, ct);
+        return attempt is null ? null : new(attempt.Id, attempt.State);
+    }
+
+    public async Task<bool> TryRetryAsync(string operatorId, string realmId, Guid jobId, Guid attemptId, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var changed = await db.InvoiceAttempts.Where(x => x.Id == attemptId && x.JobId == jobId && x.RealmId == realmId &&
+                x.Job!.OperatorId == operatorId && x.State == "NeedsReview")
+            .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, "Pending").SetProperty(a => a.ErrorCode, (string?)null)
+                .SetProperty(a => a.ErrorMessage, (string?)null).SetProperty(a => a.ClaimedAt, (DateTimeOffset?)null), ct);
+        if (changed != 1) { await transaction.RollbackAsync(ct); return false; }
+        await db.ImportJobs.Where(x => x.Id == jobId).ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Queued"), ct);
+        db.AuditEvents.Add(new AuditEvent { RealmId = realmId, OperatorId = operatorId, JobId = jobId, Action = "InvoiceRetried" });
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        return true;
+    }
+
+    public async Task<bool> ReconcileExpiredWorkingAsync(CancellationToken ct)
+    {
+        var cutoff = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var expired = await db.InvoiceAttempts.AsNoTracking().Where(x => x.State == "Working" && x.ClaimedAt < cutoff).FirstOrDefaultAsync(ct);
+        if (expired is null) return false;
+        await db.InvoiceAttempts.Where(x => x.Id == expired.Id && x.State == "Working" && x.ClaimedAt < cutoff)
+            .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, "NeedsReview").SetProperty(a => a.ErrorCode, "WORKER_INTERRUPTED")
+                .SetProperty(a => a.ErrorMessage, "Previous write outcome is uncertain; reconcile before retry"), ct);
+        await CompleteJobIfFinishedAsync(expired.JobId, ct);
+        return true;
+    }
+
+    public async Task<ClaimedInvoice?> ClaimNextAsync(CancellationToken ct)
+    {
+        var next = await db.InvoiceAttempts.AsNoTracking().Where(x => x.State == "Pending")
+            .OrderBy(x => x.Job!.CreatedAt).FirstOrDefaultAsync(ct);
+        if (next is null) return null;
+        var claimed = await db.InvoiceAttempts.Where(x => x.Id == next.Id && x.State == "Pending")
+            .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, "Working").SetProperty(a => a.ClaimedAt, DateTimeOffset.UtcNow), ct);
+        if (claimed == 0) return null;
+        var job = await db.ImportJobs.AsNoTracking().SingleAsync(x => x.Id == next.JobId, ct);
+        var invoice = (JsonSerializer.Deserialize<List<PreparedInvoice>>(job.PayloadJson) ?? [])
+            .Single(x => x.RefNumber == next.RefNumber);
+        return new(next.Id, job.Id, job.RealmId, invoice);
+    }
+
+    public async Task CompleteAttemptAsync(ClaimedInvoice claim, string state, string? qboId, string? errorCode, string? errorMessage, CancellationToken ct)
+    {
+        var saved = await db.InvoiceAttempts.Where(x => x.Id == claim.AttemptId && x.State == "Working")
+            .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, state).SetProperty(a => a.QboId, qboId)
+                .SetProperty(a => a.ErrorCode, errorCode).SetProperty(a => a.ErrorMessage, errorMessage), ct);
+        if (saved != 0) await CompleteJobIfFinishedAsync(claim.JobId, ct);
+    }
+
+    private async Task CompleteJobIfFinishedAsync(Guid jobId, CancellationToken ct)
+    {
+        var unfinished = await db.InvoiceAttempts.AnyAsync(x => x.JobId == jobId && (x.State == "Pending" || x.State == "Working"), ct);
+        if (!unfinished) await db.ImportJobs.Where(x => x.Id == jobId).ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Completed"), ct);
+    }
+
+    public async Task<ImportStatus?> GetStatusAsync(string operatorId, string realmId, Guid jobId, CancellationToken ct)
+    {
+        var job = await db.ImportJobs.AsNoTracking().Include(x => x.Attempts)
+            .SingleOrDefaultAsync(x => x.Id == jobId && x.RealmId == realmId && x.OperatorId == operatorId, ct);
+        return job is null ? null : new(job.Id, job.Status, job.PreviewVersion, job.PayloadJson,
+            job.Attempts.Select(a => new AttemptStatus(a.RefNumber, a.State, a.QboId, a.ErrorCode, a.ErrorMessage)).ToArray());
+    }
+
+    public async Task<IReadOnlyList<MappingPresetSnapshot>?> GetMappingsAsync(string operatorId, string realmId, CancellationToken ct)
+    {
+        if (!await RealmAllowedAsync(operatorId, realmId, ct)) return null;
+        return await db.MappingPresets.Where(x => x.RealmId == realmId)
+            .Select(x => new MappingPresetSnapshot(x.Id, x.Name, x.Region, x.FieldsJson)).ToListAsync(ct);
+    }
+
+    public async Task<Guid?> SaveMappingAsync(string operatorId, string realmId, string name, string region,
+        IReadOnlyDictionary<string, string> fields, CancellationToken ct)
+    {
+        if (!await RealmAllowedAsync(operatorId, realmId, ct)) return null;
+        var preset = new MappingPreset { RealmId = realmId, Name = name, Region = region, FieldsJson = JsonSerializer.Serialize(fields) };
+        db.MappingPresets.Add(preset);
+        await db.SaveChangesAsync(ct);
+        return preset.Id;
+    }
+
+    public async Task<IReadOnlyList<RealmConnectionSnapshot>> GetConnectionsAsync(string operatorId, CancellationToken ct) =>
+        await db.RealmConnections.Where(x => x.OperatorId == operatorId)
+            .Select(x => new RealmConnectionSnapshot(x.RealmId, x.IsSandbox, x.AccessExpiresAt)).ToListAsync(ct);
 }

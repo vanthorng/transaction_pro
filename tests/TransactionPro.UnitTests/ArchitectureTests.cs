@@ -27,4 +27,10 @@ public sealed class ArchitectureTests
         Assert.Equal("..\\TransactionPro.Domain\\TransactionPro.Domain.csproj",
             Assert.Single(project.Descendants("ProjectReference")).Attribute("Include")?.Value);
     }
+
+    [Fact]
+    public void ApplicationOwnsImportWorkflow()
+    {
+        Assert.NotNull(typeof(TransactionPro.Application.PreviewInvoices).Assembly.GetType("TransactionPro.Application.ImportWorkflow"));
+    }
 }

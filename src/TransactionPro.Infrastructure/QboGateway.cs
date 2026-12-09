@@ -53,7 +53,7 @@ public sealed class TokenCipher(QboOptions options)
     }
 }
 
-public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions options, TokenCipher cipher)
+public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions options, TokenCipher cipher) : IConnectionService
 {
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> RefreshLocks = new();
     private const string AuthUrl = "https://appcenter.intuit.com/connect/oauth2";
@@ -190,6 +190,5 @@ public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : I
     }
 }
 
-public sealed class QboRejectedException(string message, Exception inner) : Exception(message, inner);
 
 

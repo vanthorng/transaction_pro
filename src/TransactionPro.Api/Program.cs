@@ -10,11 +10,12 @@ builder.Services.AddDbContext<ImportDbContext>(o => o.UseNpgsql(connectionString
 builder.Services.AddSingleton(builder.Configuration.GetSection("Qbo").Get<QboOptions>() ?? new QboOptions());
 builder.Services.AddSingleton<TokenCipher>();
 builder.Services.AddHttpClient<OAuthService>();
+builder.Services.AddScoped<IConnectionService>(sp => sp.GetRequiredService<OAuthService>());
 builder.Services.AddScoped<IQboGateway, IntuitQboGateway>();
 builder.Services.AddScoped<ITabularReader, TabularReader>();
 builder.Services.AddScoped<IImportStore, EfImportStore>();
 builder.Services.AddScoped<PreviewInvoices>();
-builder.Services.AddScoped<ImportService>();
+builder.Services.AddScoped<ImportWorkflow>();
 builder.Services.AddHostedService<InvoiceImportWorker>();
 var app = builder.Build();
 using (var scope = app.Services.CreateScope())

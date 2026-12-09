@@ -13,4 +13,30 @@ public interface IImportStore
     Task<string?> GetPresetFieldsJsonAsync(Guid id, string realmId, Region region, CancellationToken ct);
     Task<(Guid JobId, int PreviewVersion)> SavePreviewAsync(string operatorId, string realmId, Region region,
         string fileName, string fileSha256, IReadOnlyList<PreparedInvoice> invoices, CancellationToken ct);
+    Task<ImportJobSnapshot?> GetJobAsync(string operatorId, string realmId, Guid jobId, CancellationToken ct);
+    Task<ImportJobSnapshot> TrySubmitAsync(string operatorId, string realmId, Guid jobId, int expectedVersion,
+        IReadOnlyList<string> refs, CancellationToken ct);
+    Task<AttemptSnapshot?> GetAttemptAsync(string operatorId, string realmId, Guid jobId, string refNumber, CancellationToken ct);
+    Task<bool> TryRetryAsync(string operatorId, string realmId, Guid jobId, Guid attemptId, CancellationToken ct);
+    Task<bool> ReconcileExpiredWorkingAsync(CancellationToken ct);
+    Task<ClaimedInvoice?> ClaimNextAsync(CancellationToken ct);
+    Task CompleteAttemptAsync(ClaimedInvoice claim, string state, string? qboId, string? errorCode, string? errorMessage, CancellationToken ct);
+    Task<ImportStatus?> GetStatusAsync(string operatorId, string realmId, Guid jobId, CancellationToken ct);
+    Task<IReadOnlyList<MappingPresetSnapshot>?> GetMappingsAsync(string operatorId, string realmId, CancellationToken ct);
+    Task<Guid?> SaveMappingAsync(string operatorId, string realmId, string name, string region, IReadOnlyDictionary<string, string> fields, CancellationToken ct);
+    Task<IReadOnlyList<RealmConnectionSnapshot>> GetConnectionsAsync(string operatorId, CancellationToken ct);
+}
+
+public sealed record ImportJobSnapshot(Guid Id, string RealmId, string Status, int PreviewVersion, string PayloadJson);
+public sealed record AttemptSnapshot(Guid Id, string State);
+public sealed record ClaimedInvoice(Guid AttemptId, Guid JobId, string RealmId, PreparedInvoice Invoice);
+public sealed record AttemptStatus(string RefNumber, string State, string? QboId, string? ErrorCode, string? ErrorMessage);
+public sealed record ImportStatus(Guid Id, string Status, int PreviewVersion, string PayloadJson, IReadOnlyList<AttemptStatus> Attempts);
+public sealed record MappingPresetSnapshot(Guid Id, string Name, string Region, string FieldsJson);
+public sealed record RealmConnectionSnapshot(string RealmId, bool IsSandbox, DateTimeOffset AccessExpiresAt);
+
+public interface IConnectionService
+{
+    Task<Uri> BeginAsync(string operatorId, CancellationToken ct);
+    Task CompleteAsync(string state, string code, string realmId, CancellationToken ct);
 }
