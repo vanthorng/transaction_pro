@@ -17,6 +17,24 @@ namespace TransactionPro.IntegrationTests;
 public class PreviewApiTests
 {
     [Fact]
+    public async Task UnknownRealmReturnsNotFoundBeforeRegionValidation()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
+            .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Operator:ApiKey", "test-key")
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Api-Key", "test-key");
+        using var content = new MultipartFormDataContent();
+        content.Add(new StringContent("unknown"), "realmId");
+        content.Add(new StringContent("invalid-region"), "region");
+        using var response = await client.PostAsync("/api/imports/preview", content);
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    [Fact]
     public async Task SavedMappingPresetCanPreviewRenamedCsv()
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();

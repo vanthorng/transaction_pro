@@ -65,6 +65,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore
     public async Task<bool> TryRetryAsync(string operatorId, string realmId, Guid jobId, Guid attemptId, CancellationToken ct)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        await LockJobAsync(jobId, ct);
         var changed = await db.InvoiceAttempts.Where(x => x.Id == attemptId && x.JobId == jobId && x.RealmId == realmId &&
                 x.Job!.OperatorId == operatorId && x.State == "NeedsReview")
             .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, "Pending").SetProperty(a => a.ErrorCode, (string?)null)
@@ -82,10 +83,13 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore
         var cutoff = DateTimeOffset.UtcNow.AddMinutes(-5);
         var expired = await db.InvoiceAttempts.AsNoTracking().Where(x => x.State == "Working" && x.ClaimedAt < cutoff).FirstOrDefaultAsync(ct);
         if (expired is null) return false;
-        await db.InvoiceAttempts.Where(x => x.Id == expired.Id && x.State == "Working" && x.ClaimedAt < cutoff)
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        await LockJobAsync(expired.JobId, ct);
+        var changed = await db.InvoiceAttempts.Where(x => x.Id == expired.Id && x.State == "Working" && x.ClaimedAt < cutoff)
             .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, "NeedsReview").SetProperty(a => a.ErrorCode, "WORKER_INTERRUPTED")
                 .SetProperty(a => a.ErrorMessage, "Previous write outcome is uncertain; reconcile before retry"), ct);
-        await CompleteJobIfFinishedAsync(expired.JobId, ct);
+        if (changed != 0) await CompleteJobIfFinishedAsync(expired.JobId, ct);
+        await transaction.CommitAsync(ct);
         return true;
     }
 
@@ -94,22 +98,32 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore
         var next = await db.InvoiceAttempts.AsNoTracking().Where(x => x.State == "Pending")
             .OrderBy(x => x.Job!.CreatedAt).FirstOrDefaultAsync(ct);
         if (next is null) return null;
+        var claimedAt = DateTimeOffset.UtcNow;
         var claimed = await db.InvoiceAttempts.Where(x => x.Id == next.Id && x.State == "Pending")
-            .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, "Working").SetProperty(a => a.ClaimedAt, DateTimeOffset.UtcNow), ct);
+            .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, "Working").SetProperty(a => a.ClaimedAt, claimedAt), ct);
         if (claimed == 0) return null;
+        var persistedClaimedAt = await db.InvoiceAttempts.AsNoTracking().Where(x => x.Id == next.Id)
+            .Select(x => x.ClaimedAt).SingleAsync(ct) ?? throw new InvalidOperationException("Claim timestamp missing");
         var job = await db.ImportJobs.AsNoTracking().SingleAsync(x => x.Id == next.JobId, ct);
         var invoice = (JsonSerializer.Deserialize<List<PreparedInvoice>>(job.PayloadJson) ?? [])
             .Single(x => x.RefNumber == next.RefNumber);
-        return new(next.Id, job.Id, job.RealmId, invoice);
+        return new(next.Id, job.Id, job.RealmId, persistedClaimedAt, invoice);
     }
 
     public async Task CompleteAttemptAsync(ClaimedInvoice claim, string state, string? qboId, string? errorCode, string? errorMessage, CancellationToken ct)
     {
-        var saved = await db.InvoiceAttempts.Where(x => x.Id == claim.AttemptId && x.State == "Working")
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        await LockJobAsync(claim.JobId, ct);
+        var saved = await db.InvoiceAttempts.Where(x => x.Id == claim.AttemptId && x.State == "Working" && x.ClaimedAt == claim.ClaimedAt)
             .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, state).SetProperty(a => a.QboId, qboId)
                 .SetProperty(a => a.ErrorCode, errorCode).SetProperty(a => a.ErrorMessage, errorMessage), ct);
         if (saved != 0) await CompleteJobIfFinishedAsync(claim.JobId, ct);
+        await transaction.CommitAsync(ct);
     }
+
+    private async Task LockJobAsync(Guid jobId, CancellationToken ct) =>
+        _ = await db.ImportJobs.FromSqlInterpolated($"SELECT * FROM \"ImportJobs\" WHERE \"Id\" = {jobId} FOR UPDATE")
+            .AsNoTracking().SingleAsync(ct);
 
     private async Task CompleteJobIfFinishedAsync(Guid jobId, CancellationToken ct)
     {

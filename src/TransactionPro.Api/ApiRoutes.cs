@@ -64,11 +64,12 @@ public static class ApiRoutes
         });
     }
 
-    private static async Task<IResult> Preview(HttpRequest request, PreviewInvoices preview, CancellationToken ct)
+    private static async Task<IResult> Preview(HttpRequest request, PreviewInvoices preview, IImportStore store, CancellationToken ct)
     {
         if (!request.HasFormContentType) return Results.BadRequest(new { error = "Use multipart form data" });
         var form = await request.ReadFormAsync(ct);
         var realmId = form["realmId"].ToString();
+        if (!await store.RealmAllowedAsync("admin", realmId, ct)) return Results.NotFound();
         if (!Enum.TryParse<Region>(form["region"], true, out var region)) return Results.BadRequest(new { error = "region must be US or NonUS" });
         var file = form.Files.GetFile("file");
         if (file is null || file.Length == 0 || file.Length > 10 * 1024 * 1024) return Results.BadRequest(new { error = "File must be 1 byte to 10 MB" });

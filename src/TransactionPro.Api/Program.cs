@@ -1,10 +1,16 @@
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using TransactionPro.Application;
 using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("Postgres") ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required");
+if (builder.Configuration["ConnectionStrings:PostgresPassword"] is { } postgresPassword)
+{
+    var connection = new NpgsqlConnectionStringBuilder(connectionString) { Password = postgresPassword };
+    connectionString = connection.ConnectionString;
+}
 if (string.IsNullOrWhiteSpace(builder.Configuration["Operator:ApiKey"]))
     throw new InvalidOperationException("Operator:ApiKey is required");
 var qboOptions = builder.Configuration.GetSection("Qbo").Get<QboOptions>() ?? new QboOptions();

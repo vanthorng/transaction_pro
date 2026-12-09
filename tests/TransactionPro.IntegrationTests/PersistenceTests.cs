@@ -231,6 +231,67 @@ public class PersistenceTests
     }
 
     [Fact]
+    public async Task LateWorkerCannotCompleteAReclaimedAttempt()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var db = new ImportDbContext(options);
+        await db.Database.MigrateAsync();
+        var prepared = new PreparedInvoice("A", "1", new DateOnly(2026, 12, 1), Region.US,
+            [new PreparedLine("2", "", 1, 10, 10, "", 2)], [2], []);
+        var job = new ImportJob { RealmId = "realm", OperatorId = "admin", Status = "Queued", PayloadJson = JsonSerializer.Serialize(new[] { prepared }) };
+        db.ImportJobs.Add(job);
+        db.InvoiceAttempts.Add(new InvoiceAttempt { JobId = job.Id, RealmId = "realm", RefNumber = "A", State = "Pending" });
+        await db.SaveChangesAsync();
+        var store = new EfImportStore(db);
+        var oldClaim = await store.ClaimNextAsync(CancellationToken.None);
+        Assert.NotNull(oldClaim);
+        await db.InvoiceAttempts.Where(x => x.Id == oldClaim!.AttemptId)
+            .ExecuteUpdateAsync(x => x.SetProperty(a => a.ClaimedAt, DateTimeOffset.UtcNow.AddMinutes(-10)));
+        Assert.True(await store.ReconcileExpiredWorkingAsync(CancellationToken.None));
+        Assert.True(await store.TryRetryAsync("admin", "realm", job.Id, oldClaim.AttemptId, CancellationToken.None));
+        var newClaim = await store.ClaimNextAsync(CancellationToken.None);
+        Assert.NotNull(newClaim);
+        await store.CompleteAttemptAsync(oldClaim, "Succeeded", "old", null, null, CancellationToken.None);
+        var current = await db.InvoiceAttempts.AsNoTracking().SingleAsync();
+        Assert.Equal("Working", current.State);
+        Assert.Null(current.QboId);
+    }
+
+    [Fact]
+    public async Task FailedJobFinalizationRollsBackAttemptOutcome()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var db = new ImportDbContext(options);
+        await db.Database.MigrateAsync();
+        var prepared = new PreparedInvoice("A", "1", new DateOnly(2026, 12, 1), Region.US,
+            [new PreparedLine("2", "", 1, 10, 10, "", 2)], [2], []);
+        var job = new ImportJob { RealmId = "realm", OperatorId = "admin", Status = "Queued", PayloadJson = JsonSerializer.Serialize(new[] { prepared }) };
+        db.ImportJobs.Add(job);
+        db.InvoiceAttempts.Add(new InvoiceAttempt { JobId = job.Id, RealmId = "realm", RefNumber = "A", State = "Pending" });
+        await db.SaveChangesAsync();
+        var store = new EfImportStore(db);
+        var claim = await store.ClaimNextAsync(CancellationToken.None);
+        Assert.NotNull(claim);
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE FUNCTION reject_job_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+              IF NEW."Status" = 'Completed' THEN RAISE EXCEPTION 'blocked for test'; END IF;
+              RETURN NEW;
+            END $$;
+            CREATE TRIGGER reject_job_completion BEFORE UPDATE ON "ImportJobs"
+            FOR EACH ROW EXECUTE FUNCTION reject_job_completion();
+            """);
+        await Assert.ThrowsAnyAsync<Exception>(() => store.CompleteAttemptAsync(claim!, "Succeeded", "qbo-1", null, null, CancellationToken.None));
+        var attempt = await db.InvoiceAttempts.AsNoTracking().SingleAsync();
+        Assert.Equal("Working", attempt.State);
+        Assert.Equal("Queued", (await db.ImportJobs.AsNoTracking().SingleAsync()).Status);
+    }
+
+    [Fact]
     public async Task ReadFailureDoesNotReserveDocumentNumberForFutureCorrection()
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();

@@ -22,7 +22,8 @@ services:
         condition: service_healthy
     environment:
       ASPNETCORE_ENVIRONMENT: Development
-      ConnectionStrings__Postgres: Host=db;Port=5432;Database=transaction_pro;Username=postgres;Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      ConnectionStrings__Postgres: Host=db;Port=5432;Database=transaction_pro;Username=postgres
+      ConnectionStrings__PostgresPassword: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       Operator__ApiKey: ${OPERATOR_API_KEY:?Set OPERATOR_API_KEY in .env}
       Qbo__ClientId: ${QBO_CLIENT_ID:?Set QBO_CLIENT_ID in .env}
       Qbo__ClientSecret: ${QBO_CLIENT_SECRET:?Set QBO_CLIENT_SECRET in .env}
@@ -30,7 +31,7 @@ services:
       Qbo__Sandbox: "true"
       Qbo__TokenEncryptionKey: ${QBO_TOKEN_ENCRYPTION_KEY:?Set QBO_TOKEN_ENCRYPTION_KEY in .env}
     ports:
-      - "5000:8080"
+      - "127.0.0.1:5000:8080"
 
 volumes:
   postgres_data:
