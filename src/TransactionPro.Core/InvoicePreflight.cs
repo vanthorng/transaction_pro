@@ -2,6 +2,7 @@ namespace TransactionPro.Core;
 
 public sealed record PreparedLine(string ItemId, string Description, decimal Quantity, decimal Rate, decimal Amount, string TaxCode, int SourceRow);
 public sealed record PreparedInvoice(string RefNumber, string CustomerId, DateOnly Date, Region Region, IReadOnlyList<PreparedLine> Lines, int[] SourceRows, IReadOnlyList<InvoiceIssue> Issues, string AmountsInclTax = "");
+public sealed class AmbiguousReferenceException(string kind, string name) : Exception($"Ambiguous {kind} '{name}'");
 
 public interface IQboGateway
 {
@@ -21,20 +22,27 @@ public static class InvoicePreflight
         var country = await gateway.GetCountryAsync(realmId, ct);
         if ((country.Equals("US", StringComparison.OrdinalIgnoreCase)) != (candidate.Region == Region.US))
             issues.Add(new("REGION_MISMATCH", "Template region does not match QBO company", candidate.SourceRows));
-        var customerId = await gateway.FindCustomerIdAsync(realmId, candidate.Customer, ct);
-        if (customerId is null) issues.Add(new("CUSTOMER_NOT_FOUND", $"Customer '{candidate.Customer}' was not found", candidate.SourceRows));
+        string? customerId = null;
+        try { customerId = await gateway.FindCustomerIdAsync(realmId, candidate.Customer, ct); }
+        catch (AmbiguousReferenceException) { issues.Add(new("CUSTOMER_AMBIGUOUS", $"Customer '{candidate.Customer}' is ambiguous", candidate.SourceRows)); }
+        if (customerId is null && !issues.Any(x => x.Code == "CUSTOMER_AMBIGUOUS")) issues.Add(new("CUSTOMER_NOT_FOUND", $"Customer '{candidate.Customer}' was not found", candidate.SourceRows));
         var existing = await gateway.FindInvoiceIdAsync(realmId, candidate.RefNumber, ct);
         if (existing is not null) issues.Add(new("DUPLICATE_DOC_NUMBER", $"Invoice {candidate.RefNumber} already exists", candidate.SourceRows));
         var lines = new List<PreparedLine>();
         foreach (var line in candidate.Lines)
         {
-            var itemId = await gateway.FindItemIdAsync(realmId, line.Item, ct);
-            if (itemId is null) issues.Add(new("ITEM_NOT_FOUND", $"Item '{line.Item}' was not found", [line.SourceRow]));
+            string? itemId = null;
+            try { itemId = await gateway.FindItemIdAsync(realmId, line.Item, ct); }
+            catch (AmbiguousReferenceException) { issues.Add(new("ITEM_AMBIGUOUS", $"Item '{line.Item}' is ambiguous", [line.SourceRow])); }
+            if (itemId is null && !issues.Any(x => x.Code == "ITEM_AMBIGUOUS" && x.Rows.Contains(line.SourceRow)))
+                issues.Add(new("ITEM_NOT_FOUND", $"Item '{line.Item}' was not found", [line.SourceRow]));
             var taxCode = line.TaxCode;
             if (candidate.Region == Region.NonUS && taxCode.Length > 0)
             {
-                taxCode = await gateway.FindTaxCodeIdAsync(realmId, taxCode, ct) ?? "";
-                if (taxCode.Length == 0) issues.Add(new("TAX_CODE_NOT_FOUND", $"Tax code '{line.TaxCode}' was not found", [line.SourceRow]));
+                try { taxCode = await gateway.FindTaxCodeIdAsync(realmId, taxCode, ct) ?? ""; }
+                catch (AmbiguousReferenceException) { taxCode = ""; issues.Add(new("TAX_CODE_AMBIGUOUS", $"Tax code '{line.TaxCode}' is ambiguous", [line.SourceRow])); }
+                if (taxCode.Length == 0 && !issues.Any(x => x.Code == "TAX_CODE_AMBIGUOUS" && x.Rows.Contains(line.SourceRow)))
+                    issues.Add(new("TAX_CODE_NOT_FOUND", $"Tax code '{line.TaxCode}' was not found", [line.SourceRow]));
             }
             if (candidate.Region == Region.US && taxCode.Length > 0 && taxCode is not ("TAX" or "NON"))
                 issues.Add(new("TAX_CODE_INVALID", "US LineTaxable must be TAX or NON", [line.SourceRow]));

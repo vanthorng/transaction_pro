@@ -88,7 +88,7 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<InvoiceAttempt>().HasKey(x => x.Id);
         modelBuilder.Entity<InvoiceAttempt>().HasIndex(x => new { x.JobId, x.RefNumber }).IsUnique();
         modelBuilder.Entity<InvoiceAttempt>().Property(x => x.RefNumberKey).HasComputedColumnSql("upper(\"RefNumber\")", stored: true);
-        modelBuilder.Entity<InvoiceAttempt>().HasIndex(x => new { x.RealmId, x.RefNumberKey }).IsUnique();
+        modelBuilder.Entity<InvoiceAttempt>().HasIndex(x => new { x.RealmId, x.RefNumberKey }).IsUnique().HasFilter("\"State\" <> 'Failed'");
         modelBuilder.Entity<InvoiceAttempt>().HasOne(x => x.Job).WithMany(x => x.Attempts).HasForeignKey(x => x.JobId);
         modelBuilder.Entity<AuditEvent>().HasKey(x => x.Id);
     }

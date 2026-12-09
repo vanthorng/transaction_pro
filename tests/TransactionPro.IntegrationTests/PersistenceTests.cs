@@ -3,6 +3,8 @@ using Testcontainers.PostgreSql;
 using TransactionPro.Infrastructure;
 using TransactionPro.Core;
 using System.Text.Json;
+using System.Net;
+using System.Text;
 
 namespace TransactionPro.IntegrationTests;
 
@@ -97,6 +99,46 @@ public class PersistenceTests
     }
 
     [Fact]
+    public async Task ConcurrentRetryWritesOneAuditEvent()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var seed = new ImportDbContext(options);
+        await seed.Database.MigrateAsync();
+        var job = new ImportJob { RealmId = "realm", OperatorId = "admin", Status = "Completed" };
+        seed.ImportJobs.Add(job);
+        seed.InvoiceAttempts.Add(new InvoiceAttempt { JobId = job.Id, RealmId = "realm", RefNumber = "A", State = "NeedsReview" });
+        await seed.SaveChangesAsync();
+        var qbo = new BarrierQbo();
+        await using var db1 = new ImportDbContext(options);
+        await using var db2 = new ImportDbContext(options);
+        var attempts = await Task.WhenAll(
+            Attempt(new ImportService(db1, qbo), job.Id),
+            Attempt(new ImportService(db2, qbo), job.Id));
+        Assert.Equal(1, attempts.Count(x => x));
+        Assert.Equal(1, await seed.AuditEvents.CountAsync());
+        static async Task<bool> Attempt(ImportService service, Guid id)
+        {
+            try { await service.RetryAsync("admin", "realm", id, "A", CancellationToken.None); return true; }
+            catch (InvalidOperationException) { return false; }
+        }
+    }
+
+    private sealed class BarrierQbo : IQboGateway
+    {
+        private int count;
+        private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<string> GetCountryAsync(string realmId, CancellationToken ct = default) => Task.FromResult("US");
+        public Task<string?> FindCustomerIdAsync(string realmId, string name, CancellationToken ct = default) => Task.FromResult<string?>("1");
+        public Task<string?> FindItemIdAsync(string realmId, string name, CancellationToken ct = default) => Task.FromResult<string?>("2");
+        public Task<string?> FindTaxCodeIdAsync(string realmId, string name, CancellationToken ct = default) => Task.FromResult<string?>("3");
+        public async Task<string?> FindInvoiceIdAsync(string realmId, string refNumber, CancellationToken ct = default)
+        { if (Interlocked.Increment(ref count) == 2) ready.TrySetResult(); await ready.Task.WaitAsync(ct); return null; }
+        public Task<string> CreateInvoiceAsync(string realmId, PreparedInvoice invoice, CancellationToken ct = default) => Task.FromResult("qbo-1");
+    }
+
+    [Fact]
     public async Task LostCreateResponseDoesNotCauseSecondInvoiceCreate()
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
@@ -115,6 +157,85 @@ public class PersistenceTests
         Assert.Equal("NeedsReview", (await db.InvoiceAttempts.AsNoTracking().SingleAsync()).State);
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.RetryAsync("admin", "realm", job.Id, "A", CancellationToken.None));
         Assert.Equal(1, qbo.Creates);
+    }
+
+    [Fact]
+    public async Task RepeatedTokenReadUsesLatestPersistedRefreshResult()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var db = new ImportDbContext(options);
+        await db.Database.MigrateAsync();
+        var qboOptions = new QboOptions { ClientId = "id", ClientSecret = "secret", RedirectUri = "http://localhost/callback", TokenEncryptionKey = Convert.ToBase64String(new byte[32]) };
+        var cipher = new TokenCipher(qboOptions);
+        db.RealmConnections.Add(new RealmConnection { RealmId = "realm", OperatorId = "admin", AccessTokenCipher = cipher.Encrypt("old"), RefreshTokenCipher = cipher.Encrypt("r1"), AccessExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1) });
+        await db.SaveChangesAsync();
+        var handler = new TokenHandler();
+        var oauth = new OAuthService(db, new HttpClient(handler), qboOptions, cipher);
+        Assert.Equal("a2", await oauth.GetAccessTokenAsync("realm", CancellationToken.None));
+        Assert.Equal("a2", await oauth.GetAccessTokenAsync("realm", CancellationToken.None));
+        Assert.Equal(1, handler.Calls);
+    }
+
+    private sealed class TokenHandler : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"access_token\":\"a2\",\"refresh_token\":\"r2\",\"expires_in\":3600}", Encoding.UTF8, "application/json") });
+        }
+    }
+
+    [Fact]
+    public async Task ExpiredWorkingAttemptRequiresReviewWithoutAnotherCreate()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var db = new ImportDbContext(options);
+        await db.Database.MigrateAsync();
+        var prepared = new PreparedInvoice("A", "1", new DateOnly(2026,12,1), Region.US, [new PreparedLine("2", "", 1, 10, 10, "", 2)], [2], []);
+        var job = new ImportJob { RealmId = "realm", OperatorId = "admin", Status = "Queued", PayloadJson = JsonSerializer.Serialize(new[] { prepared }) };
+        db.ImportJobs.Add(job);
+        db.InvoiceAttempts.Add(new InvoiceAttempt { JobId = job.Id, RealmId = "realm", RefNumber = "A", State = "Working", ClaimedAt = DateTimeOffset.UtcNow.AddMinutes(-10) });
+        await db.SaveChangesAsync();
+        var qbo = new LostResponseQbo();
+        await new ImportService(db, qbo).RunOneAsync(CancellationToken.None);
+        Assert.Equal("NeedsReview", (await db.InvoiceAttempts.AsNoTracking().SingleAsync()).State);
+        Assert.Equal(0, qbo.Creates);
+    }
+
+    [Fact]
+    public async Task ReadFailureDoesNotReserveDocumentNumberForFutureCorrection()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var db = new ImportDbContext(options);
+        await db.Database.MigrateAsync();
+        var prepared = new PreparedInvoice("A", "1", new DateOnly(2026,12,1), Region.US, [new PreparedLine("2", "", 1, 10, 10, "", 2)], [2], []);
+        var a = new ImportJob { RealmId = "realm", OperatorId = "admin", PayloadJson = JsonSerializer.Serialize(new[] { prepared }) };
+        var b = new ImportJob { RealmId = "realm", OperatorId = "admin", PayloadJson = a.PayloadJson };
+        db.ImportJobs.AddRange(a,b);
+        await db.SaveChangesAsync();
+        var failing = new ImportService(db, new ReadFailureQbo());
+        await failing.SubmitAsync("admin", "realm", a.Id, 1, ["A"], CancellationToken.None);
+        await failing.RunOneAsync(CancellationToken.None);
+        Assert.Equal("Failed", (await db.InvoiceAttempts.AsNoTracking().SingleAsync()).State);
+        await new ImportService(db, new NoopQbo()).SubmitAsync("admin", "realm", b.Id, 1, ["A"], CancellationToken.None);
+        Assert.Equal(2, await db.InvoiceAttempts.CountAsync());
+    }
+
+    private sealed class ReadFailureQbo : IQboGateway
+    {
+        public Task<string> GetCountryAsync(string realmId, CancellationToken ct = default) => Task.FromResult("US");
+        public Task<string?> FindCustomerIdAsync(string realmId, string name, CancellationToken ct = default) => Task.FromResult<string?>("1");
+        public Task<string?> FindItemIdAsync(string realmId, string name, CancellationToken ct = default) => Task.FromResult<string?>("2");
+        public Task<string?> FindTaxCodeIdAsync(string realmId, string name, CancellationToken ct = default) => Task.FromResult<string?>("3");
+        public Task<string?> FindInvoiceIdAsync(string realmId, string refNumber, CancellationToken ct = default) => throw new HttpRequestException("QBO read failed");
+        public Task<string> CreateInvoiceAsync(string realmId, PreparedInvoice invoice, CancellationToken ct = default) => throw new InvalidOperationException("Create must not be called");
     }
 
     private sealed class LostResponseQbo : IQboGateway

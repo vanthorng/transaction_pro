@@ -56,4 +56,24 @@ public class InvoiceWorkflowTests
         var invoice = Assert.Single(InvoiceNormalizer.Normalize([row], Region.US));
         Assert.Contains(invoice.Issues, i => i.Code == "LINE_NUMBER_INVALID");
     }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("20")]
+    public void QuantityWithoutUnitPriceBlocksInvoice(string amount)
+    {
+        var row = new SourceRow(2, new Dictionary<string,string> { ["RefNumber"]="A", ["Customer"]="One", ["TxnDate"]="2026-12-01", ["LineItem"]="Service", ["LineQty"]="2", ["LineAmount"] = amount });
+        var invoice = Assert.Single(InvoiceNormalizer.Normalize([row], Region.US));
+        Assert.Contains(invoice.Issues, i => i.Code == "LINE_PAIR_REQUIRED");
+    }
+
+    [Theory]
+    [InlineData(Region.US, "LineTaxCode", "GST")]
+    [InlineData(Region.NonUS, "LineTaxable", "TAX")]
+    public void WrongRegionTaxFieldBlocksInvoice(Region region, string column, string value)
+    {
+        var fields = new Dictionary<string,string> { ["RefNumber"]="A", ["Customer"]="One", ["TxnDate"]="2026-12-01", ["LineItem"]="Service", ["LineQty"]="1", ["LineUnitPrice"]="10", [column]=value };
+        var invoice = Assert.Single(InvoiceNormalizer.Normalize([new SourceRow(2, fields)], region));
+        Assert.Contains(invoice.Issues, i => i.Code == "REGION_TAX_MISMATCH" && i.Rows.SequenceEqual(new[] { 2 }));
+    }
 }

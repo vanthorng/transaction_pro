@@ -39,6 +39,10 @@ public static class InvoiceNormalizer
             var lines = new List<InvoiceLine>();
             foreach (var row in members)
             {
+                if (region == Region.US && row.Get("LineTaxCode").Length > 0)
+                    issues.Add(new("REGION_TAX_MISMATCH", "LineTaxCode is only valid for Non-US invoices", [row.Number]));
+                if (region == Region.NonUS && row.Get("LineTaxable").Length > 0)
+                    issues.Add(new("REGION_TAX_MISMATCH", "LineTaxable is only valid for US invoices", [row.Number]));
                 var item = row.Get("LineItem");
                 var qtyText = row.Get("LineQty");
                 var rateText = row.Get("LineUnitPrice");
@@ -49,6 +53,8 @@ public static class InvoiceNormalizer
                 var amountValid = decimal.TryParse(amountText, NumberStyles.Number, CultureInfo.InvariantCulture, out var suppliedAmount);
                 if ((qtyText.Length > 0 && !qtyValid) || (rateText.Length > 0 && !rateValid) || (amountText.Length > 0 && !amountValid))
                     issues.Add(new("LINE_NUMBER_INVALID", "Quantity, unit price, or line amount is not a valid number", [row.Number]));
+                if ((qtyText.Length > 0) != (rateText.Length > 0))
+                    issues.Add(new("LINE_PAIR_REQUIRED", "Quantity and unit price must both be supplied, or use amount only", [row.Number]));
                 var amount = amountValid ? suppliedAmount : qty * rate;
                 if (amountText.Length > 0 && qtyText.Length > 0 && rateText.Length > 0 &&
                     Math.Round(qty * rate, 2, MidpointRounding.AwayFromZero) != amount)

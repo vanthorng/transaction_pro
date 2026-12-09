@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO.Compression;
 using System.Text;
 using ClosedXML.Excel;
 using Microsoft.VisualBasic.FileIO;
@@ -14,7 +15,22 @@ public static class TabularReader
         if (Path.GetExtension(fileName).Equals(".csv", StringComparison.OrdinalIgnoreCase)) return ReadCsv(input, maxRows);
         if (!Path.GetExtension(fileName).Equals(".xlsx", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Only CSV and XLSX are supported");
-        using var workbook = new XLWorkbook(input);
+        using var bounded = new MemoryStream();
+        var buffer = new byte[64 * 1024];
+        int read;
+        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            if (bounded.Length + read > 10 * 1024 * 1024) throw new InvalidDataException("Workbook exceeds 10 MB compressed limit");
+            bounded.Write(buffer, 0, read);
+        }
+        bounded.Position = 0;
+        using (var zip = new ZipArchive(bounded, ZipArchiveMode.Read, leaveOpen: true))
+        {
+            if (zip.Entries.Count > 500 || zip.Entries.Sum(x => x.Length) > 32L * 1024 * 1024)
+                throw new InvalidDataException("Workbook expanded content exceeds safety limit");
+        }
+        bounded.Position = 0;
+        using var workbook = new XLWorkbook(bounded);
         var names = workbook.Worksheets.Select(s => s.Name).ToArray();
         if (names.Length == 0) throw new InvalidDataException("Workbook has no worksheets");
         if (sheetName is null && names.Length != 1) throw new InvalidDataException("Choose a worksheet");
@@ -24,6 +40,7 @@ public static class TabularReader
         var lastColumn = sheet.Row(1).LastCellUsed()?.Address.ColumnNumber ?? 0;
         if (lastRow < 1 || lastColumn < 1) throw new InvalidDataException("Worksheet has no header row");
         if (lastRow - 1 > maxRows) throw new InvalidDataException("Too many rows");
+        if (lastColumn > 256 || (long)lastRow * lastColumn > 2_000_000) throw new InvalidDataException("Worksheet cell budget exceeded");
         var headers = Enumerable.Range(1, lastColumn).Select(c => sheet.Cell(1, c).CachedValue.ToString().Trim()).ToArray();
         CheckHeaders(headers);
         var rows = new List<SourceRow>();

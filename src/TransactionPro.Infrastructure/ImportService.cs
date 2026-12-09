@@ -15,12 +15,15 @@ public sealed class ImportService(ImportDbContext db, IQboGateway qbo)
         if (attempt.State != "NeedsReview") throw new InvalidOperationException("Only invoices needing review can be retried");
         if (await qbo.FindInvoiceIdAsync(realmId, refNumber, ct) is not null)
             throw new InvalidOperationException("Invoice exists in QBO; reconcile it manually before retry");
-        await db.InvoiceAttempts.Where(x => x.Id == attempt.Id && x.State == "NeedsReview")
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var changed = await db.InvoiceAttempts.Where(x => x.Id == attempt.Id && x.State == "NeedsReview")
             .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, "Pending").SetProperty(a => a.ErrorCode, (string?)null)
                 .SetProperty(a => a.ErrorMessage, (string?)null).SetProperty(a => a.ClaimedAt, (DateTimeOffset?)null), ct);
+        if (changed != 1) throw new InvalidOperationException("Invoice retry was already claimed");
         await db.ImportJobs.Where(x => x.Id == jobId).ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Queued"), ct);
         db.AuditEvents.Add(new AuditEvent { RealmId = realmId, OperatorId = operatorId, JobId = jobId, Action = "InvoiceRetried" });
         await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
     }
 
     public async Task<ImportJob> SubmitAsync(string operatorId, string realmId, Guid jobId, int expectedVersion, string[] selectedRefs, CancellationToken ct)
@@ -60,10 +63,20 @@ public sealed class ImportService(ImportDbContext db, IQboGateway qbo)
 
     public async Task<bool> RunOneAsync(CancellationToken ct)
     {
-        var next = await db.InvoiceAttempts.AsNoTracking().Where(x => x.State == "Pending" || (x.State == "Working" && x.ClaimedAt < DateTimeOffset.UtcNow.AddMinutes(-5)))
+        var expired = await db.InvoiceAttempts.AsNoTracking().Where(x => x.State == "Working" && x.ClaimedAt < DateTimeOffset.UtcNow.AddMinutes(-5)).FirstOrDefaultAsync(ct);
+        if (expired is not null)
+        {
+            await db.InvoiceAttempts.Where(x => x.Id == expired.Id && x.State == "Working" && x.ClaimedAt < DateTimeOffset.UtcNow.AddMinutes(-5))
+                .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, "NeedsReview").SetProperty(a => a.ErrorCode, "WORKER_INTERRUPTED")
+                    .SetProperty(a => a.ErrorMessage, "Previous write outcome is uncertain; reconcile before retry"), ct);
+            var unfinishedAfterExpiry = await db.InvoiceAttempts.AnyAsync(x => x.JobId == expired.JobId && (x.State == "Pending" || x.State == "Working"), ct);
+            if (!unfinishedAfterExpiry) await db.ImportJobs.Where(x => x.Id == expired.JobId).ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Completed"), ct);
+            return true;
+        }
+        var next = await db.InvoiceAttempts.AsNoTracking().Where(x => x.State == "Pending")
             .OrderBy(x => x.Job!.CreatedAt).FirstOrDefaultAsync(ct);
         if (next is null) return false;
-        var claimed = await db.InvoiceAttempts.Where(x => x.Id == next.Id && (x.State == "Pending" || (x.State == "Working" && x.ClaimedAt < DateTimeOffset.UtcNow.AddMinutes(-5))))
+        var claimed = await db.InvoiceAttempts.Where(x => x.Id == next.Id && x.State == "Pending")
             .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, "Working").SetProperty(a => a.ClaimedAt, DateTimeOffset.UtcNow), ct);
         if (claimed == 0) return true;
         var job = await db.ImportJobs.AsNoTracking().SingleAsync(x => x.Id == next.JobId, ct);
@@ -74,17 +87,24 @@ public sealed class ImportService(ImportDbContext db, IQboGateway qbo)
         {
             qboId = await qbo.FindInvoiceIdAsync(job.RealmId, candidate.RefNumber, ct);
             if (qboId is not null) { state = "NeedsReview"; errorCode = "DUPLICATE_DOC_NUMBER"; errorMessage = "Document exists in QBO; review before retry"; }
-            else { qboId = await qbo.CreateInvoiceAsync(job.RealmId, candidate, ct); state = "Succeeded"; }
+            else
+            {
+                try { qboId = await qbo.CreateInvoiceAsync(job.RealmId, candidate, ct); state = "Succeeded"; }
+                catch (QboRejectedException ex) { state = "Failed"; errorCode = "QBO_REJECTED"; errorMessage = ex.Message; }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                { state = "NeedsReview"; errorCode = "QBO_WRITE_UNCERTAIN"; errorMessage = "QBO write failed or its outcome is uncertain; reconcile before retry"; }
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            state = "NeedsReview";
-            errorCode = "QBO_WRITE_UNCERTAIN";
-            errorMessage = "QBO write failed or its outcome is uncertain; reconcile before retry";
+            state = "Failed";
+            errorCode = "QBO_READ_FAILED";
+            errorMessage = "Could not check QBO for an existing invoice; no create was attempted";
         }
-        await db.InvoiceAttempts.Where(x => x.Id == next.Id).ExecuteUpdateAsync(x => x
+        var saved = await db.InvoiceAttempts.Where(x => x.Id == next.Id && x.State == "Working").ExecuteUpdateAsync(x => x
             .SetProperty(a => a.State, state).SetProperty(a => a.QboId, qboId)
             .SetProperty(a => a.ErrorCode, errorCode).SetProperty(a => a.ErrorMessage, errorMessage), ct);
+        if (saved == 0) return true;
         var unfinished = await db.InvoiceAttempts.AnyAsync(x => x.JobId == job.Id && (x.State == "Pending" || x.State == "Working"), ct);
         if (!unfinished) await db.ImportJobs.Where(x => x.Id == job.Id).ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Completed"), ct);
         return true;

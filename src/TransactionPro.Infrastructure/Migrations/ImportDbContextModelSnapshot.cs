@@ -143,7 +143,8 @@ namespace TransactionPro.Infrastructure.Migrations
                         .IsUnique();
 
                     b.HasIndex("RealmId", "RefNumberKey")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("\"State\" <> 'Failed'");
 
                     b.ToTable("InvoiceAttempts");
                 });

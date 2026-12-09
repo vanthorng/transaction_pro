@@ -1,4 +1,5 @@
 using ClosedXML.Excel;
+using System.IO.Compression;
 using TransactionPro.Core;
 
 namespace TransactionPro.UnitTests;
@@ -47,5 +48,20 @@ public class TabularReaderTests
         var map = new InvoiceMap(new Dictionary<string,string> { ["RefNumber"]="Invoice No", ["Customer"]="Buyer", ["TxnDate"]="When", ["LineItem"]="SKU", ["LineQty"]="Qty", ["LineUnitPrice"]="Price" });
         var mapped = map.Apply(doc);
         Assert.Equal("Service", Assert.Single(mapped).Get("LineItem"));
+    }
+
+    [Fact]
+    public void RejectsExcessiveExpandedWorkbookBeforeParsing()
+    {
+        using var stream = new MemoryStream();
+        using (var archive = new ZipArchive(stream, ZipArchiveMode.Create, true))
+        using (var entry = archive.CreateEntry("xl/worksheets/sheet1.xml", CompressionLevel.SmallestSize).Open())
+        {
+            var block = new byte[1024 * 1024];
+            for (var i = 0; i < 33; i++) entry.Write(block);
+        }
+        stream.Position = 0;
+        var error = Assert.Throws<InvalidDataException>(() => TabularReader.Read(stream, "large.xlsx", "Invoices"));
+        Assert.Contains("expanded", error.Message);
     }
 }

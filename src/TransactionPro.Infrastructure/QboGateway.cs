@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using Intuit.Ipp.Core;
@@ -53,6 +54,7 @@ public sealed class TokenCipher(QboOptions options)
 
 public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions options, TokenCipher cipher)
 {
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> RefreshLocks = new();
     private const string AuthUrl = "https://appcenter.intuit.com/connect/oauth2";
     private const string TokenUrl = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer";
 
@@ -84,23 +86,28 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
 
     public async Task<string> GetAccessTokenAsync(string realmId, CancellationToken ct)
     {
-        var connection = await db.RealmConnections.SingleAsync(x => x.RealmId == realmId, ct);
-        if (connection.AccessExpiresAt > DateTimeOffset.UtcNow) return cipher.Decrypt(connection.AccessTokenCipher);
-        var oldRefreshCipher = connection.RefreshTokenCipher;
-        var tokens = await ExchangeAsync(new Dictionary<string,string> { ["grant_type"]="refresh_token", ["refresh_token"]=cipher.Decrypt(oldRefreshCipher) }, ct);
-        var access = tokens.GetProperty("access_token").GetString()!;
-        var refresh = tokens.GetProperty("refresh_token").GetString()!;
-        var changed = await db.RealmConnections.Where(x => x.RealmId == realmId && x.RefreshTokenCipher == oldRefreshCipher)
-            .ExecuteUpdateAsync(x => x.SetProperty(c => c.AccessTokenCipher, cipher.Encrypt(access))
-                .SetProperty(c => c.RefreshTokenCipher, cipher.Encrypt(refresh))
-                .SetProperty(c => c.AccessExpiresAt, DateTimeOffset.UtcNow.AddSeconds(tokens.GetProperty("expires_in").GetInt32() - 60)), ct);
-        if (changed == 0)
+        var gate = RefreshLocks.GetOrAdd(realmId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
         {
-            db.ChangeTracker.Clear();
-            var latest = await db.RealmConnections.SingleAsync(x => x.RealmId == realmId, ct);
-            return cipher.Decrypt(latest.AccessTokenCipher);
+            var connection = await db.RealmConnections.AsNoTracking().SingleAsync(x => x.RealmId == realmId, ct);
+            if (connection.AccessExpiresAt > DateTimeOffset.UtcNow) return cipher.Decrypt(connection.AccessTokenCipher);
+            var oldRefreshCipher = connection.RefreshTokenCipher;
+            var tokens = await ExchangeAsync(new Dictionary<string,string> { ["grant_type"]="refresh_token", ["refresh_token"]=cipher.Decrypt(oldRefreshCipher) }, ct);
+            var access = tokens.GetProperty("access_token").GetString()!;
+            var refresh = tokens.GetProperty("refresh_token").GetString()!;
+            var changed = await db.RealmConnections.Where(x => x.RealmId == realmId && x.RefreshTokenCipher == oldRefreshCipher)
+                .ExecuteUpdateAsync(x => x.SetProperty(c => c.AccessTokenCipher, cipher.Encrypt(access))
+                    .SetProperty(c => c.RefreshTokenCipher, cipher.Encrypt(refresh))
+                    .SetProperty(c => c.AccessExpiresAt, DateTimeOffset.UtcNow.AddSeconds(tokens.GetProperty("expires_in").GetInt32() - 60)), ct);
+            if (changed == 0)
+            {
+                var latest = await db.RealmConnections.AsNoTracking().SingleAsync(x => x.RealmId == realmId, ct);
+                return cipher.Decrypt(latest.AccessTokenCipher);
+            }
+            return access;
         }
-        return access;
+        finally { gate.Release(); }
     }
 
     private async Task<JsonElement> ExchangeAsync(Dictionary<string,string> form, CancellationToken ct)
@@ -139,7 +146,7 @@ public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : I
     {
         var context = await Context(realmId, ct);
         var found = await Task.Run(() => new QueryService<Customer>(context).ExecuteIdsQuery($"select * from Customer where DisplayName = '{Escape(name)}' maxresults 2"), ct);
-        if (found.Count > 1) throw new InvalidOperationException("Ambiguous customer name");
+        if (found.Count > 1) throw new AmbiguousReferenceException("Customer", name);
         return found.SingleOrDefault()?.Id;
     }
 
@@ -147,7 +154,7 @@ public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : I
     {
         var context = await Context(realmId, ct);
         var found = await Task.Run(() => new QueryService<Item>(context).ExecuteIdsQuery($"select * from Item where Name = '{Escape(name)}' maxresults 2"), ct);
-        if (found.Count > 1) throw new InvalidOperationException("Ambiguous item name");
+        if (found.Count > 1) throw new AmbiguousReferenceException("Item", name);
         return found.SingleOrDefault()?.Id;
     }
 
@@ -155,7 +162,7 @@ public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : I
     {
         var context = await Context(realmId, ct);
         var found = await Task.Run(() => new QueryService<TaxCode>(context).ExecuteIdsQuery($"select * from TaxCode where Name = '{Escape(name)}' maxresults 2"), ct);
-        if (found.Count > 1) throw new InvalidOperationException("Ambiguous tax code name");
+        if (found.Count > 1) throw new AmbiguousReferenceException("TaxCode", name);
         return found.SingleOrDefault()?.Id;
     }
 
@@ -170,7 +177,16 @@ public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : I
     {
         var context = await Context(realmId, ct);
         var invoice = IntuitInvoiceFactory.Build(prepared);
-        var created = await Task.Run(() => new DataService(context).Add(invoice), ct);
-        return created.Id;
+        try
+        {
+            var created = await Task.Run(() => new DataService(context).Add(invoice), ct);
+            return created.Id;
+        }
+        catch (Intuit.Ipp.Exception.ValidationException ex)
+        {
+            throw new QboRejectedException(ex.Message, ex);
+        }
     }
 }
+
+public sealed class QboRejectedException(string message, Exception inner) : Exception(message, inner);
