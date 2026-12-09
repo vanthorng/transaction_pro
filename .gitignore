@@ -1,6 +1,7 @@
 .dotnet/
 .dotnet-install.ps1
 .superpowers/
+.vs/
 **/bin/
 **/obj/
 *.user
