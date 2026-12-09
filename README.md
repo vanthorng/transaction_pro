@@ -29,7 +29,9 @@ Invoke-RestMethod http://localhost:5000/health
 docker compose down
 ```
 
-`docker compose down` keeps the named PostgreSQL volume. The API applies migrations on startup and runs the import worker in the same container. `docker compose down -v` deletes local jobs and encrypted QBO tokens. Rebuild after code edits with `docker compose up --build -d`. PostgreSQL stays on the Compose network; use the host-run instructions below if you need direct database access. Dummy QBO IDs can start the local API for health checks, but connecting a company and importing require real sandbox credentials.
+`docker compose down` keeps the named PostgreSQL volume. The API applies migrations on startup and runs the import worker in the same container. `docker compose down -v` deletes local jobs and encrypted QBO tokens. Rebuild after code edits with `docker compose up --build -d`. PostgreSQL is also available on the host at `127.0.0.1:5433` for local database tools. Dummy QBO IDs can start the local API for health checks, but connecting a company and importing require real sandbox credentials.
+
+To inspect the Compose database in Navicat, connect to host `127.0.0.1`, port `5433`, database `transaction_pro`, user `postgres`, and the exact `POSTGRES_PASSWORD` value from `.env`. The database port is bound to the local machine only. `OPERATOR_API_KEY` is for the HTTP API's `X-Api-Key` header; it is not the database password. If the PostgreSQL volume was initialized with an older password, keep using that original password or change it inside PostgreSQL; changing `.env` alone does not update an existing database user.
 
 ### Run API on the host
 
