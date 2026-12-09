@@ -1,0 +1,7 @@
+.dotnet/
+.dotnet-install.ps1
+.superpowers/
+**/bin/
+**/obj/
+*.user
+.env

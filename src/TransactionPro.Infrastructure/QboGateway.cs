@@ -1,0 +1,176 @@
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using Intuit.Ipp.Core;
+using Intuit.Ipp.Data;
+using Intuit.Ipp.DataService;
+using Intuit.Ipp.QueryFilter;
+using Intuit.Ipp.Security;
+using Microsoft.EntityFrameworkCore;
+using TransactionPro.Core;
+using Task = System.Threading.Tasks.Task;
+
+namespace TransactionPro.Infrastructure;
+
+public sealed class QboOptions
+{
+    public string ClientId { get; set; } = "";
+    public string ClientSecret { get; set; } = "";
+    public string RedirectUri { get; set; } = "";
+    public bool Sandbox { get; set; } = true;
+    public string TokenEncryptionKey { get; set; } = "";
+}
+
+public sealed class TokenCipher(QboOptions options)
+{
+    private readonly byte[] key = Decode(options.TokenEncryptionKey);
+    private static byte[] Decode(string source)
+    {
+        if (string.IsNullOrEmpty(source)) throw new InvalidOperationException("Qbo:TokenEncryptionKey must be configured");
+        var key = Convert.FromBase64String(source);
+        if (key.Length != 32) throw new InvalidOperationException("Qbo:TokenEncryptionKey must be 32 bytes in base64");
+        return key;
+    }
+    public string Encrypt(string value)
+    {
+        var nonce = System.Security.Cryptography.RandomNumberGenerator.GetBytes(12);
+        var body = Encoding.UTF8.GetBytes(value);
+        var cipher = new byte[body.Length];
+        var tag = new byte[16];
+        using var aes = new System.Security.Cryptography.AesGcm(key, 16);
+        aes.Encrypt(nonce, body, cipher, tag);
+        return Convert.ToBase64String([.. nonce, .. tag, .. cipher]);
+    }
+    public string Decrypt(string value)
+    {
+        var data = Convert.FromBase64String(value);
+        var plain = new byte[data.Length - 28];
+        using var aes = new System.Security.Cryptography.AesGcm(key, 16);
+        aes.Decrypt(data[..12], data[28..], data[12..28], plain);
+        return Encoding.UTF8.GetString(plain);
+    }
+}
+
+public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions options, TokenCipher cipher)
+{
+    private const string AuthUrl = "https://appcenter.intuit.com/connect/oauth2";
+    private const string TokenUrl = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer";
+
+    public async Task<Uri> BeginAsync(string operatorId, CancellationToken ct)
+    {
+        var state = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        db.OAuthStates.Add(new OAuthState { State = state, OperatorId = operatorId, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(10) });
+        await db.SaveChangesAsync(ct);
+        var query = $"client_id={Uri.EscapeDataString(options.ClientId)}&response_type=code&scope=com.intuit.quickbooks.accounting&redirect_uri={Uri.EscapeDataString(options.RedirectUri)}&state={state}";
+        return new Uri($"{AuthUrl}?{query}");
+    }
+
+    public async Task CompleteAsync(string state, string code, string realmId, CancellationToken ct)
+    {
+        var pending = await db.OAuthStates.SingleOrDefaultAsync(x => x.State == state, ct);
+        if (pending is null || pending.ExpiresAt <= DateTimeOffset.UtcNow) throw new InvalidOperationException("Invalid or expired OAuth state");
+        db.OAuthStates.Remove(pending);
+        await db.SaveChangesAsync(ct);
+        var tokens = await ExchangeAsync(new Dictionary<string,string> { ["grant_type"]="authorization_code", ["code"]=code, ["redirect_uri"]=options.RedirectUri }, ct);
+        var connection = await db.RealmConnections.FindAsync([realmId], ct) ?? new RealmConnection { RealmId = realmId };
+        connection.OperatorId = pending.OperatorId;
+        connection.IsSandbox = options.Sandbox;
+        connection.AccessTokenCipher = cipher.Encrypt(tokens.GetProperty("access_token").GetString()!);
+        connection.RefreshTokenCipher = cipher.Encrypt(tokens.GetProperty("refresh_token").GetString()!);
+        connection.AccessExpiresAt = DateTimeOffset.UtcNow.AddSeconds(tokens.GetProperty("expires_in").GetInt32() - 60);
+        if (db.Entry(connection).State == EntityState.Detached) db.RealmConnections.Add(connection);
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task<string> GetAccessTokenAsync(string realmId, CancellationToken ct)
+    {
+        var connection = await db.RealmConnections.SingleAsync(x => x.RealmId == realmId, ct);
+        if (connection.AccessExpiresAt > DateTimeOffset.UtcNow) return cipher.Decrypt(connection.AccessTokenCipher);
+        var oldRefreshCipher = connection.RefreshTokenCipher;
+        var tokens = await ExchangeAsync(new Dictionary<string,string> { ["grant_type"]="refresh_token", ["refresh_token"]=cipher.Decrypt(oldRefreshCipher) }, ct);
+        var access = tokens.GetProperty("access_token").GetString()!;
+        var refresh = tokens.GetProperty("refresh_token").GetString()!;
+        var changed = await db.RealmConnections.Where(x => x.RealmId == realmId && x.RefreshTokenCipher == oldRefreshCipher)
+            .ExecuteUpdateAsync(x => x.SetProperty(c => c.AccessTokenCipher, cipher.Encrypt(access))
+                .SetProperty(c => c.RefreshTokenCipher, cipher.Encrypt(refresh))
+                .SetProperty(c => c.AccessExpiresAt, DateTimeOffset.UtcNow.AddSeconds(tokens.GetProperty("expires_in").GetInt32() - 60)), ct);
+        if (changed == 0)
+        {
+            db.ChangeTracker.Clear();
+            var latest = await db.RealmConnections.SingleAsync(x => x.RealmId == realmId, ct);
+            return cipher.Decrypt(latest.AccessTokenCipher);
+        }
+        return access;
+    }
+
+    private async Task<JsonElement> ExchangeAsync(Dictionary<string,string> form, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, TokenUrl);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{options.ClientId}:{options.ClientSecret}")));
+        request.Content = new FormUrlEncodedContent(form);
+        using var response = await http.SendAsync(request, ct);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        return json.RootElement.Clone();
+    }
+}
+
+public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : IQboGateway
+{
+    private async Task<ServiceContext> Context(string realmId, CancellationToken ct)
+    {
+        var connection = await db.RealmConnections.SingleAsync(x => x.RealmId == realmId, ct);
+        var token = await oauth.GetAccessTokenAsync(realmId, ct);
+        var context = new ServiceContext(realmId, IntuitServicesType.QBO, new OAuth2RequestValidator(token));
+        if (connection.IsSandbox) context.IppConfiguration.BaseUrl.Qbo = "https://sandbox-quickbooks.api.intuit.com/";
+        context.TrackingID = Guid.NewGuid();
+        return context;
+    }
+
+    private static string Escape(string value) => value.Replace("\\", "\\\\").Replace("'", "\\'");
+
+    public async Task<string> GetCountryAsync(string realmId, CancellationToken ct = default)
+    {
+        var context = await Context(realmId, ct);
+        return await Task.Run(() => new QueryService<CompanyInfo>(context).ExecuteIdsQuery("select * from CompanyInfo startposition 1 maxresults 1").First().Country, ct);
+    }
+
+    public async Task<string?> FindCustomerIdAsync(string realmId, string name, CancellationToken ct = default)
+    {
+        var context = await Context(realmId, ct);
+        var found = await Task.Run(() => new QueryService<Customer>(context).ExecuteIdsQuery($"select * from Customer where DisplayName = '{Escape(name)}' maxresults 2"), ct);
+        if (found.Count > 1) throw new InvalidOperationException("Ambiguous customer name");
+        return found.SingleOrDefault()?.Id;
+    }
+
+    public async Task<string?> FindItemIdAsync(string realmId, string name, CancellationToken ct = default)
+    {
+        var context = await Context(realmId, ct);
+        var found = await Task.Run(() => new QueryService<Item>(context).ExecuteIdsQuery($"select * from Item where Name = '{Escape(name)}' maxresults 2"), ct);
+        if (found.Count > 1) throw new InvalidOperationException("Ambiguous item name");
+        return found.SingleOrDefault()?.Id;
+    }
+
+    public async Task<string?> FindTaxCodeIdAsync(string realmId, string name, CancellationToken ct = default)
+    {
+        var context = await Context(realmId, ct);
+        var found = await Task.Run(() => new QueryService<TaxCode>(context).ExecuteIdsQuery($"select * from TaxCode where Name = '{Escape(name)}' maxresults 2"), ct);
+        if (found.Count > 1) throw new InvalidOperationException("Ambiguous tax code name");
+        return found.SingleOrDefault()?.Id;
+    }
+
+    public async Task<string?> FindInvoiceIdAsync(string realmId, string refNumber, CancellationToken ct = default)
+    {
+        var context = await Context(realmId, ct);
+        var found = await Task.Run(() => new QueryService<Invoice>(context).ExecuteIdsQuery($"select * from Invoice where DocNumber = '{Escape(refNumber)}' maxresults 2"), ct);
+        return found.FirstOrDefault()?.Id;
+    }
+
+    public async Task<string> CreateInvoiceAsync(string realmId, PreparedInvoice prepared, CancellationToken ct = default)
+    {
+        var context = await Context(realmId, ct);
+        var invoice = IntuitInvoiceFactory.Build(prepared);
+        var created = await Task.Run(() => new DataService(context).Add(invoice), ct);
+        return created.Id;
+    }
+}

@@ -1,0 +1,22 @@
+using Microsoft.EntityFrameworkCore;
+using TransactionPro.Core;
+using TransactionPro.Infrastructure;
+
+var builder = WebApplication.CreateBuilder(args);
+var connectionString = builder.Configuration.GetConnectionString("Postgres") ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required");
+builder.Services.AddOpenApi();
+builder.Services.AddDbContext<ImportDbContext>(o => o.UseNpgsql(connectionString));
+builder.Services.AddSingleton(builder.Configuration.GetSection("Qbo").Get<QboOptions>() ?? new QboOptions());
+builder.Services.AddSingleton<TokenCipher>();
+builder.Services.AddHttpClient<OAuthService>();
+builder.Services.AddScoped<IQboGateway, IntuitQboGateway>();
+builder.Services.AddScoped<ImportService>();
+builder.Services.AddHostedService<InvoiceImportWorker>();
+var app = builder.Build();
+using (var scope = app.Services.CreateScope())
+    await scope.ServiceProvider.GetRequiredService<ImportDbContext>().Database.MigrateAsync();
+if (app.Environment.IsDevelopment()) app.MapOpenApi();
+app.MapTransactionProRoutes(builder.Configuration);
+app.Run();
+
+public partial class Program { }
