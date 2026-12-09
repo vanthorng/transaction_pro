@@ -29,7 +29,9 @@ public sealed class TokenCipher(QboOptions options)
     private static byte[] Decode(string source)
     {
         if (string.IsNullOrEmpty(source)) throw new InvalidOperationException("Qbo:TokenEncryptionKey must be configured");
-        var key = Convert.FromBase64String(source);
+        byte[] key;
+        try { key = Convert.FromBase64String(source); }
+        catch (FormatException ex) { throw new InvalidOperationException("Qbo:TokenEncryptionKey must be 32 bytes in base64", ex); }
         if (key.Length != 32) throw new InvalidOperationException("Qbo:TokenEncryptionKey must be 32 bytes in base64");
         return key;
     }

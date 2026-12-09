@@ -12,6 +12,27 @@ The .NET 10 SDK installed locally under `.dotnet/` during development is ignored
 
 ## Run locally
 
+### Docker Compose (recommended for local development)
+
+Copy `.env.example` to `.env`, fill in all five values, then generate a stable encryption key with PowerShell if you need one:
+
+```powershell
+Copy-Item .env.example .env
+[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+```
+
+Put the generated key in `QBO_TOKEN_ENCRYPTION_KEY`. Configure your Intuit sandbox app's redirect URI as `http://localhost:5000/oauth/callback`. Start the stack and check the API:
+
+```powershell
+docker compose up --build -d
+Invoke-RestMethod http://localhost:5000/health
+docker compose down
+```
+
+`docker compose down` keeps the named PostgreSQL volume. The API applies migrations on startup and runs the import worker in the same container. `docker compose down -v` deletes local jobs and encrypted QBO tokens. Rebuild after code edits with `docker compose up --build -d`. PostgreSQL stays on the Compose network; use the host-run instructions below if you need direct database access. Dummy QBO IDs can start the local API for health checks, but connecting a company and importing require real sandbox credentials.
+
+### Run API on the host
+
 Start PostgreSQL, for example:
 
 ```powershell
