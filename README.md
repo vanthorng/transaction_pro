@@ -14,14 +14,22 @@ The .NET 10 SDK installed locally under `.dotnet/` during development is ignored
 
 ### Docker Compose (recommended for local development)
 
-Copy `.env.example` to `.env`, fill in all five values, then generate a stable encryption key with PowerShell if you need one:
+Copy `.env.example` to `.env`, fill in all five values, and generate separate API and encryption keys. These commands work in Windows PowerShell 5.1 and PowerShell 7:
 
 ```powershell
 Copy-Item .env.example .env
-[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+$bytes = New-Object byte[] 32
+$rng.GetBytes($bytes)
+$apiKey = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+$rng.GetBytes($bytes)
+$tokenKey = [Convert]::ToBase64String($bytes)
+$rng.Dispose()
+"OPERATOR_API_KEY=$apiKey"
+"QBO_TOKEN_ENCRYPTION_KEY=$tokenKey"
 ```
 
-Put the generated key in `QBO_TOKEN_ENCRYPTION_KEY`. Configure your Intuit sandbox app's redirect URI as `http://localhost:5000/oauth/callback`. Start the stack and check the API:
+Copy the two output lines into `.env`. Choose a separate `POSTGRES_PASSWORD`. Configure your Intuit sandbox app's redirect URI as `http://localhost:5000/oauth/callback`. Start the stack and check the API:
 
 ```powershell
 docker compose up --build -d
