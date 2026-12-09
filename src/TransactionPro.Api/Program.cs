@@ -1,5 +1,5 @@
 using Microsoft.EntityFrameworkCore;
-using TransactionPro.Core;
+using TransactionPro.Application;
 using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
 
@@ -11,6 +11,9 @@ builder.Services.AddSingleton(builder.Configuration.GetSection("Qbo").Get<QboOpt
 builder.Services.AddSingleton<TokenCipher>();
 builder.Services.AddHttpClient<OAuthService>();
 builder.Services.AddScoped<IQboGateway, IntuitQboGateway>();
+builder.Services.AddScoped<ITabularReader, TabularReader>();
+builder.Services.AddScoped<IImportStore, EfImportStore>();
+builder.Services.AddScoped<PreviewInvoices>();
 builder.Services.AddScoped<ImportService>();
 builder.Services.AddHostedService<InvoiceImportWorker>();
 var app = builder.Build();

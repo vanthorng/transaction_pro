@@ -15,4 +15,16 @@ public sealed class ArchitectureTests
         Assert.Empty(project.Descendants("PackageReference"));
         Assert.Empty(project.Descendants("ProjectReference"));
     }
+
+    [Fact]
+    public void ApplicationProjectDependsOnlyOnDomain()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "TransactionPro.sln"))) root = root.Parent;
+        Assert.NotNull(root);
+        var project = XDocument.Load(Path.Combine(root!.FullName, "src", "TransactionPro.Application", "TransactionPro.Application.csproj"));
+        Assert.Empty(project.Descendants("PackageReference"));
+        Assert.Equal("..\\TransactionPro.Domain\\TransactionPro.Domain.csproj",
+            Assert.Single(project.Descendants("ProjectReference")).Attribute("Include")?.Value);
+    }
 }

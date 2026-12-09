@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
-using TransactionPro.Core;
+using TransactionPro.Application;
 using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
 
@@ -70,46 +70,24 @@ public static class ApiRoutes
         });
     }
 
-    private static async Task<IResult> Preview(HttpRequest request, ImportDbContext db, IQboGateway qbo, CancellationToken ct)
+    private static async Task<IResult> Preview(HttpRequest request, PreviewInvoices preview, CancellationToken ct)
     {
         if (!request.HasFormContentType) return Results.BadRequest(new { error = "Use multipart form data" });
         var form = await request.ReadFormAsync(ct);
         var realmId = form["realmId"].ToString();
-        if (!await RealmAllowed(db, realmId, ct)) return Results.NotFound();
         if (!Enum.TryParse<Region>(form["region"], true, out var region)) return Results.BadRequest(new { error = "region must be US or NonUS" });
         var file = form.Files.GetFile("file");
         if (file is null || file.Length == 0 || file.Length > 10 * 1024 * 1024) return Results.BadRequest(new { error = "File must be 1 byte to 10 MB" });
         try
         {
             await using var fileStream = file.OpenReadStream();
-            using var memory = new MemoryStream();
-            await fileStream.CopyToAsync(memory, ct);
-            var hash = Convert.ToHexString(SHA256.HashData(memory.ToArray()));
-            memory.Position = 0;
             var sheetName = form["sheetName"].ToString();
-            var document = TabularReader.Read(memory, file.FileName, sheetName.Length > 0 ? sheetName : null);
             var mappingJson = form["mappingJson"].ToString();
             var presetId = form["presetId"].ToString();
-            InvoiceMap map;
-            if (mappingJson.Length > 0) map = new InvoiceMap(JsonSerializer.Deserialize<Dictionary<string,string>>(mappingJson) ?? []);
-            else if (Guid.TryParse(presetId, out var id))
-            {
-                var preset = await db.MappingPresets.SingleOrDefaultAsync(x => x.Id == id && x.RealmId == realmId && x.Region == region.ToString(), ct);
-                if (preset is null) return Results.BadRequest(new { error = "Mapping preset not found for this realm and region" });
-                map = new InvoiceMap(JsonSerializer.Deserialize<Dictionary<string,string>>(preset.FieldsJson) ?? []);
-            }
-            else map = InvoiceMap.FromMatchingHeaders(document);
-            var supportedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "RefNumber", "Customer", "TxnDate", "AmountsInclTax", "LineItem", "LineDesc", "LineQty", "LineUnitPrice", "LineAmount", "LineTaxCode", "LineTaxable" };
-            var consumedHeaders = map.Fields.Where(x => supportedTargets.Contains(x.Key)).Select(x => x.Value);
-            var ignoredHeaders = document.Headers.Except(consumedHeaders, StringComparer.OrdinalIgnoreCase).ToArray();
-            var candidates = InvoiceNormalizer.Normalize(map.Apply(document), region);
-            var prepared = new List<PreparedInvoice>();
-            foreach (var candidate in candidates) prepared.Add(await InvoicePreflight.CheckAsync(realmId, candidate, qbo, ct));
-            var job = new ImportJob { RealmId = realmId, OperatorId = "admin", Region = region.ToString(), FileName = Path.GetFileName(file.FileName), FileSha256 = hash, PayloadJson = JsonSerializer.Serialize(prepared) };
-            db.ImportJobs.Add(job);
-            db.AuditEvents.Add(new AuditEvent { RealmId = realmId, OperatorId = "admin", JobId = job.Id, Action = "PreviewCreated" });
-            await db.SaveChangesAsync(ct);
-            return Results.Ok(new { jobId = job.Id, previewVersion = job.PreviewVersion, sheetNames = document.SheetNames, headers = document.Headers, mapping = map.Fields, ignoredHeaders, invoices = prepared });
+            var result = await preview.ExecuteAsync(new PreviewCommand("admin", realmId, region, file.FileName, fileStream,
+                sheetName.Length > 0 ? sheetName : null, mappingJson.Length > 0 ? mappingJson : null,
+                Guid.TryParse(presetId, out var id) ? id : null), ct);
+            return result is null ? Results.NotFound() : Results.Ok(result);
         }
         catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
         catch (JsonException) { return Results.BadRequest(new { error = "Invalid mapping JSON" }); }
@@ -151,4 +129,5 @@ public static class ApiRoutes
 
 public sealed record SubmitRequest(string RealmId, int PreviewVersion, string[] RefNumbers);
 public sealed record MappingRequest(string RealmId, string Name, string Region, Dictionary<string,string> Fields);
+
 

@@ -1,4 +1,4 @@
-using TransactionPro.Core;
+using TransactionPro.Application;
 using TransactionPro.Domain;
 
 namespace TransactionPro.UnitTests;
@@ -78,4 +78,5 @@ public class InvoiceWorkflowTests
         Assert.Contains(invoice.Issues, i => i.Code == "REGION_TAX_MISMATCH" && i.Rows.SequenceEqual(new[] { 2 }));
     }
 }
+
 

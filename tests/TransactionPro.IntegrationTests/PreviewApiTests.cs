@@ -8,7 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Testcontainers.PostgreSql;
-using TransactionPro.Core;
+using TransactionPro.Application;
 using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
 
@@ -43,6 +43,9 @@ public class PreviewApiTests
         response.EnsureSuccessStatusCode();
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.Equal("A", json.RootElement.GetProperty("invoices")[0].GetProperty("refNumber").GetString());
+        Assert.Equal(1, json.RootElement.GetProperty("previewVersion").GetInt32());
+        Assert.Equal("Number", json.RootElement.GetProperty("headers")[0].GetString());
+        Assert.Equal("Number", json.RootElement.GetProperty("mapping").GetProperty("RefNumber").GetString());
     }
 
     [Fact]
@@ -114,4 +117,5 @@ public class PreviewApiTests
         public Task<string> CreateInvoiceAsync(string realmId, PreparedInvoice invoice, CancellationToken ct = default) => Task.FromResult("3");
     }
 }
+
 

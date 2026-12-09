@@ -1,10 +1,12 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
-    <ProjectReference Include="..\TransactionPro.Core\TransactionPro.Core.csproj" />
+    <ProjectReference Include="..\TransactionPro.Application\TransactionPro.Application.csproj" />
+    <ProjectReference Include="..\TransactionPro.Domain\TransactionPro.Domain.csproj" />
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="ClosedXML" Version="0.105.1" />
     <PackageReference Include="IppDotNetSdkForQuickBooksApiV3" Version="14.7.1.6" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.0">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

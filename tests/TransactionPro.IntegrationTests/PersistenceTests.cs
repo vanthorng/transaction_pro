@@ -1,7 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Testcontainers.PostgreSql;
 using TransactionPro.Infrastructure;
-using TransactionPro.Core;
+using TransactionPro.Application;
 using TransactionPro.Domain;
 using System.Text.Json;
 using System.Net;
@@ -261,4 +261,5 @@ public class PersistenceTests
         public Task<string> CreateInvoiceAsync(string realmId, PreparedInvoice invoice, CancellationToken ct = default) => Task.FromResult("3");
     }
 }
+
 

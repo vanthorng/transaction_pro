@@ -11,7 +11,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\TransactionPro.Core\TransactionPro.Core.csproj" />
+    <ProjectReference Include="..\TransactionPro.Application\TransactionPro.Application.csproj" />
+    <ProjectReference Include="..\TransactionPro.Domain\TransactionPro.Domain.csproj" />
     <ProjectReference Include="..\TransactionPro.Infrastructure\TransactionPro.Infrastructure.csproj" />
   </ItemGroup>
 
