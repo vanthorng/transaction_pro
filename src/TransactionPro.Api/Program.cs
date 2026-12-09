@@ -29,11 +29,15 @@ builder.Services.AddSingleton(tokenCipher);
 builder.Services.AddHttpClient<OAuthService>();
 builder.Services.AddScoped<IConnectionService>(sp => sp.GetRequiredService<OAuthService>());
 builder.Services.AddScoped<IQboGateway, IntuitQboGateway>();
+builder.Services.AddScoped<IExportGateway, IntuitExportGateway>();
+builder.Services.AddScoped<IExportStore, EfExportStore>();
+builder.Services.AddScoped<ExportWorkflow>();
 builder.Services.AddScoped<ITabularReader, TabularReader>();
 builder.Services.AddScoped<IImportStore, EfImportStore>();
 builder.Services.AddScoped<PreviewInvoices>();
 builder.Services.AddScoped<ImportWorkflow>();
 builder.Services.AddHostedService<InvoiceImportWorker>();
+builder.Services.AddHostedService<ExportScheduleWorker>();
 var app = builder.Build();
 using (var scope = app.Services.CreateScope())
     await scope.ServiceProvider.GetRequiredService<ImportDbContext>().Database.MigrateAsync();
@@ -47,7 +51,10 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapGroup("/api/auth").MapIdentityApi<AppUser>();
 app.MapOrganizationRoutes();
+app.MapBootstrapRoutes(builder.Configuration);
 app.MapCompanyRoutes();
+app.MapExportRoutes();
+app.MapExportScheduleRoutes();
 app.MapTransactionProRoutes(builder.Configuration);
 app.Run();
 

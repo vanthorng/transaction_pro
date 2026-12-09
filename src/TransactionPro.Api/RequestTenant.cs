@@ -13,7 +13,20 @@ public sealed class RequestTenant
     public string OperatorId => UserId is null ? "admin" : OrganizationId.ToString();
     public bool CanManageCompanies => Role is "Owner" or "Admin";
 
+    public async Task<bool> CanStartWorkAsync(ImportDbContext db, CancellationToken ct)
+    {
+        if (UserId is null) return true;
+        var end = await db.Organizations.Where(x => x.Id == OrganizationId).Select(x => x.TrialEndsAt).SingleAsync(ct);
+        return DateTimeOffset.UtcNow < end;
+    }
+
     public async Task<bool> CanUseCompanyAsync(ImportDbContext db, string realmId, CancellationToken ct)
+    {
+        return await CanViewCompanyAsync(db, realmId, ct) &&
+            await db.RealmConnections.AnyAsync(x => x.RealmId == realmId && x.IsConnected, ct);
+    }
+
+    public async Task<bool> CanViewCompanyAsync(ImportDbContext db, string realmId, CancellationToken ct)
     {
         if (UserId is null) return await db.RealmConnections.AnyAsync(x => x.RealmId == realmId && x.OperatorId == "admin", ct);
         if (!await db.RealmConnections.AnyAsync(x => x.RealmId == realmId && x.OrganizationId == OrganizationId, ct)) return false;
@@ -24,6 +37,8 @@ public sealed class RequestTenant
     {
         if (!context.Request.Path.StartsWithSegments("/api") ||
             context.Request.Path.StartsWithSegments("/api/auth") ||
+            context.Request.Path.StartsWithSegments("/api/invitations") ||
+            context.Request.Path.StartsWithSegments("/api/bootstrap") ||
             context.Request.Path.StartsWithSegments("/api/organizations"))
         {
             await next(context);

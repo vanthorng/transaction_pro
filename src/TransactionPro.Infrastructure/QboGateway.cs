@@ -85,6 +85,7 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
         connection.OrganizationId = pending.OrganizationId;
         connection.OperatorId = pending.OperatorId;
         connection.IsSandbox = options.Sandbox;
+        connection.IsConnected = true;
         connection.AccessTokenCipher = cipher.Encrypt(tokens.GetProperty("access_token").GetString()!);
         connection.RefreshTokenCipher = cipher.Encrypt(tokens.GetProperty("refresh_token").GetString()!);
         connection.AccessExpiresAt = DateTimeOffset.UtcNow.AddSeconds(tokens.GetProperty("expires_in").GetInt32() - 60);

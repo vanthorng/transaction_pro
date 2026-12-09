@@ -171,6 +171,7 @@ public class PersistenceTests
         await db.Database.MigrateAsync();
         var prepared = new PreparedInvoice("A", "1", new DateOnly(2026,12,1), Region.US, [new PreparedLine("2", "", 1, 10, 10, "", 2)], [2], []);
         var job = new ImportJob { RealmId = "realm", OperatorId = "admin", PayloadJson = JsonSerializer.Serialize(new[] { prepared }) };
+        db.RealmConnections.Add(new RealmConnection { RealmId = "realm", OperatorId = "admin" });
         db.ImportJobs.Add(job);
         await db.SaveChangesAsync();
         var qbo = new LostResponseQbo();
@@ -241,6 +242,7 @@ public class PersistenceTests
         var prepared = new PreparedInvoice("A", "1", new DateOnly(2026, 12, 1), Region.US,
             [new PreparedLine("2", "", 1, 10, 10, "", 2)], [2], []);
         var job = new ImportJob { RealmId = "realm", OperatorId = "admin", Status = "Queued", PayloadJson = JsonSerializer.Serialize(new[] { prepared }) };
+        db.RealmConnections.Add(new RealmConnection { RealmId = "realm", OperatorId = "admin" });
         db.ImportJobs.Add(job);
         db.InvoiceAttempts.Add(new InvoiceAttempt { JobId = job.Id, RealmId = "realm", RefNumber = "A", State = "Pending" });
         await db.SaveChangesAsync();
@@ -270,6 +272,7 @@ public class PersistenceTests
         var prepared = new PreparedInvoice("A", "1", new DateOnly(2026, 12, 1), Region.US,
             [new PreparedLine("2", "", 1, 10, 10, "", 2)], [2], []);
         var job = new ImportJob { RealmId = "realm", OperatorId = "admin", Status = "Queued", PayloadJson = JsonSerializer.Serialize(new[] { prepared }) };
+        db.RealmConnections.Add(new RealmConnection { RealmId = "realm", OperatorId = "admin" });
         db.ImportJobs.Add(job);
         db.InvoiceAttempts.Add(new InvoiceAttempt { JobId = job.Id, RealmId = "realm", RefNumber = "A", State = "Pending" });
         await db.SaveChangesAsync();
@@ -302,6 +305,7 @@ public class PersistenceTests
         var prepared = new PreparedInvoice("A", "1", new DateOnly(2026,12,1), Region.US, [new PreparedLine("2", "", 1, 10, 10, "", 2)], [2], []);
         var a = new ImportJob { RealmId = "realm", OperatorId = "admin", PayloadJson = JsonSerializer.Serialize(new[] { prepared }) };
         var b = new ImportJob { RealmId = "realm", OperatorId = "admin", PayloadJson = a.PayloadJson };
+        db.RealmConnections.Add(new RealmConnection { RealmId = "realm", OperatorId = "admin" });
         db.ImportJobs.AddRange(a,b);
         await db.SaveChangesAsync();
         var failing = new ImportWorkflow(new EfImportStore(db), new ReadFailureQbo());

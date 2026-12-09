@@ -112,14 +112,14 @@ public static class ApiRoutes
 
     private static async Task<IResult> Status(Guid jobId, string realmId, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
     {
-        if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
+        if (!await tenant.CanViewCompanyAsync(db, realmId, ct)) return Results.NotFound();
         var job = await store.GetStatusAsync(tenant.OperatorId, realmId, jobId, ct);
         return job is null ? Results.NotFound() : Results.Ok(new { job.Id, job.Status, job.PreviewVersion, attempts = job.Attempts });
     }
 
     private static async Task<IResult> ResultsCsv(Guid jobId, string realmId, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
     {
-        if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
+        if (!await tenant.CanViewCompanyAsync(db, realmId, ct)) return Results.NotFound();
         var job = await store.GetStatusAsync(tenant.OperatorId, realmId, jobId, ct);
         if (job is null) return Results.NotFound();
         static string Cell(string? value)

@@ -36,7 +36,10 @@ public sealed class ApiDocumentationTests
         Assert.True(properties.TryGetProperty("region", out _));
         var security = document.RootElement.GetProperty("components").GetProperty("securitySchemes").GetProperty("ApiKey");
         Assert.Equal("X-Api-Key", security.GetProperty("name").GetString());
+        var bearer = document.RootElement.GetProperty("components").GetProperty("securitySchemes").GetProperty("Bearer");
+        Assert.Equal("bearer", bearer.GetProperty("scheme").GetString());
         Assert.True(preview.GetProperty("security").GetArrayLength() > 0);
+        Assert.False(paths.GetProperty("/api/auth/register").GetProperty("post").TryGetProperty("security", out _));
         Assert.False(paths.GetProperty("/oauth/callback").GetProperty("get").TryGetProperty("security", out _));
     }
 }

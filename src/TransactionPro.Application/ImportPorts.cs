@@ -33,7 +33,7 @@ public sealed record ClaimedInvoice(Guid AttemptId, Guid JobId, string RealmId, 
 public sealed record AttemptStatus(string RefNumber, string State, string? QboId, string? ErrorCode, string? ErrorMessage);
 public sealed record ImportStatus(Guid Id, string Status, int PreviewVersion, string PayloadJson, IReadOnlyList<AttemptStatus> Attempts);
 public sealed record MappingPresetSnapshot(Guid Id, string Name, string Region, string FieldsJson);
-public sealed record RealmConnectionSnapshot(string RealmId, bool IsSandbox, DateTimeOffset AccessExpiresAt);
+public sealed record RealmConnectionSnapshot(string RealmId, bool IsSandbox, DateTimeOffset AccessExpiresAt, bool IsConnected);
 
 public interface IConnectionService
 {

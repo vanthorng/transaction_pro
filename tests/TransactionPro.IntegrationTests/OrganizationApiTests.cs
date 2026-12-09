@@ -41,6 +41,12 @@ public sealed class OrganizationApiTests
         var started = body.RootElement.GetProperty("trialStartedAt").GetDateTimeOffset();
         var ends = body.RootElement.GetProperty("trialEndsAt").GetDateTimeOffset();
         Assert.Equal(TimeSpan.FromDays(30), ends - started);
+        client.DefaultRequestHeaders.Add("X-Organization-Id", body.RootElement.GetProperty("id").GetGuid().ToString());
+        using var trialResponse = await client.GetAsync("/api/trial");
+        trialResponse.EnsureSuccessStatusCode();
+        using var trialBody = JsonDocument.Parse(await trialResponse.Content.ReadAsStringAsync());
+        Assert.Equal("Trial", trialBody.RootElement.GetProperty("plan").GetString());
+        Assert.Equal(JsonValueKind.Null, trialBody.RootElement.GetProperty("monthlyRecordLimit").ValueKind);
     }
 
     [Fact]
@@ -76,11 +82,28 @@ public sealed class OrganizationApiTests
         using var visible = await client.GetAsync("/api/connections");
         visible.EnsureSuccessStatusCode();
         Assert.Contains("first-realm", await visible.Content.ReadAsStringAsync());
+        using var saved = await client.PostAsJsonAsync("/api/mappings", new
+        {
+            realmId = "first-realm", name = "first-map", region = "US",
+            fields = new Dictionary<string, string> { ["RefNumber"] = "Number" }
+        });
+        saved.EnsureSuccessStatusCode();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            Assert.Equal(firstId, await db.MappingPresets.Where(x => x.Name == "first-map").Select(x => x.OrganizationId).SingleAsync());
+        }
         client.DefaultRequestHeaders.Remove("X-Organization-Id");
         client.DefaultRequestHeaders.Add("X-Organization-Id", secondId.ToString());
         using var hidden = await client.GetAsync("/api/connections");
         hidden.EnsureSuccessStatusCode();
         Assert.DoesNotContain("first-realm", await hidden.Content.ReadAsStringAsync());
+        client.DefaultRequestHeaders.Remove("X-Organization-Id");
+        client.DefaultRequestHeaders.Add("X-Organization-Id", firstId.ToString());
+        using var disconnected = await client.DeleteAsync("/api/companies/first-realm");
+        Assert.Equal(HttpStatusCode.NoContent, disconnected.StatusCode);
+        using var deniedAfterDisconnect = await client.GetAsync("/api/mappings?realmId=first-realm");
+        Assert.Equal(HttpStatusCode.NotFound, deniedAfterDisconnect.StatusCode);
     }
 
     [Fact]
@@ -149,11 +172,17 @@ public sealed class OrganizationApiTests
             db.RealmConnections.Add(new RealmConnection { RealmId = "restricted", OrganizationId = orgId, OperatorId = orgId.ToString() });
             await db.SaveChangesAsync();
         }
-        using var added = await client.PostAsJsonAsync($"/api/organizations/{orgId}/members", new { email = "member3@example.com", role = "Member" });
-        Assert.Equal(HttpStatusCode.Created, added.StatusCode);
+        using var invited = await client.PostAsJsonAsync($"/api/organizations/{orgId}/invitations", new { email = "member3@example.com", role = "Member" });
+        Assert.Equal(HttpStatusCode.Created, invited.StatusCode);
+        using var inviteBody = JsonDocument.Parse(await invited.Content.ReadAsStringAsync());
+        var code = inviteBody.RootElement.GetProperty("code").GetString();
         using var memberLogin = await client.PostAsJsonAsync("/api/auth/login", new { email = "member3@example.com", password = "Strong-Passw0rd!" });
         using var memberToken = JsonDocument.Parse(await memberLogin.Content.ReadAsStringAsync());
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", memberToken.RootElement.GetProperty("accessToken").GetString());
+        using var accepted = await client.PostAsJsonAsync("/api/invitations/accept", new { code });
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+        using var replay = await client.PostAsJsonAsync("/api/invitations/accept", new { code });
+        Assert.Equal(HttpStatusCode.Conflict, replay.StatusCode);
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
         using var denied = await client.GetAsync("/api/mappings?realmId=restricted");
         Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
@@ -167,5 +196,11 @@ public sealed class OrganizationApiTests
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", memberToken.RootElement.GetProperty("accessToken").GetString());
         using var allowed = await client.GetAsync("/api/mappings?realmId=restricted");
         Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", ownerToken.RootElement.GetProperty("accessToken").GetString());
+        using var transferred = await client.PostAsJsonAsync($"/api/organizations/{orgId}/transfer-owner", new { userId = memberId });
+        Assert.Equal(HttpStatusCode.OK, transferred.StatusCode);
+        using var members = await client.GetAsync($"/api/organizations/{orgId}/members");
+        using var membersBody = JsonDocument.Parse(await members.Content.ReadAsStringAsync());
+        Assert.Contains(membersBody.RootElement.EnumerateArray(), x => x.GetProperty("id").GetGuid() == memberId && x.GetProperty("role").GetString() == "Owner");
     }
 }

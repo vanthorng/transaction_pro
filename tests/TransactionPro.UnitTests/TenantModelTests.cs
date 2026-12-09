@@ -15,5 +15,9 @@ public sealed class TenantModelTests
         Assert.NotNull(org);
         Assert.NotNull(org.FindProperty(nameof(Organization.TrialEndsAt)));
         Assert.NotNull(connection!.FindProperty(nameof(RealmConnection.OrganizationId)));
+        var mapping = db.Model.FindEntityType(typeof(MappingPreset));
+        Assert.Contains(mapping!.GetIndexes(), index => index.IsUnique &&
+            index.Properties.Select(p => p.Name).SequenceEqual(new[]
+            { nameof(MappingPreset.OrganizationId), nameof(MappingPreset.RealmId), nameof(MappingPreset.Region), nameof(MappingPreset.Name) }));
     }
 }

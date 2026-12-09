@@ -8,9 +8,10 @@ namespace TransactionPro.Infrastructure;
 
 public sealed class EfImportStore(ImportDbContext db) : IImportStore
 {
+    private static Guid OrganizationFor(string operatorId) => operatorId == "admin" ? TenantIds.Legacy : Guid.Parse(operatorId);
     private static ImportJobSnapshot Snapshot(ImportJob job) => new(job.Id, job.RealmId, job.Status, job.PreviewVersion, job.PayloadJson);
     public Task<bool> RealmAllowedAsync(string operatorId, string realmId, CancellationToken ct) =>
-        db.RealmConnections.AnyAsync(x => x.RealmId == realmId && x.OperatorId == operatorId, ct);
+        db.RealmConnections.AnyAsync(x => x.RealmId == realmId && x.OperatorId == operatorId && x.OrganizationId == OrganizationFor(operatorId) && x.IsConnected, ct);
 
     public Task<string?> GetPresetFieldsJsonAsync(Guid id, string realmId, Region region, CancellationToken ct) =>
         db.MappingPresets.Where(x => x.Id == id && x.RealmId == realmId && x.Region == region.ToString())
@@ -19,10 +20,10 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore
     public async Task<(Guid JobId, int PreviewVersion)> SavePreviewAsync(string operatorId, string realmId, Region region,
         string fileName, string fileSha256, IReadOnlyList<PreparedInvoice> invoices, CancellationToken ct)
     {
-        var job = new ImportJob { RealmId = realmId, OperatorId = operatorId, Region = region.ToString(),
+        var job = new ImportJob { OrganizationId = OrganizationFor(operatorId), RealmId = realmId, OperatorId = operatorId, Region = region.ToString(),
             FileName = fileName, FileSha256 = fileSha256, PayloadJson = JsonSerializer.Serialize(invoices) };
         db.ImportJobs.Add(job);
-        db.AuditEvents.Add(new AuditEvent { RealmId = realmId, OperatorId = operatorId, JobId = job.Id, Action = "PreviewCreated" });
+        db.AuditEvents.Add(new AuditEvent { OrganizationId = job.OrganizationId, RealmId = realmId, OperatorId = operatorId, JobId = job.Id, Action = "PreviewCreated" });
         await db.SaveChangesAsync(ct);
         return (job.Id, job.PreviewVersion);
     }
@@ -43,7 +44,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore
         if (claimed == 1)
         {
             db.InvoiceAttempts.AddRange(refs.Select(r => new InvoiceAttempt { JobId = jobId, RealmId = realmId, RefNumber = r }));
-            db.AuditEvents.Add(new AuditEvent { RealmId = realmId, OperatorId = operatorId, JobId = jobId, Action = "ImportSubmitted" });
+            db.AuditEvents.Add(new AuditEvent { OrganizationId = OrganizationFor(operatorId), RealmId = realmId, OperatorId = operatorId, JobId = jobId, Action = "ImportSubmitted" });
             try { await db.SaveChangesAsync(ct); }
             catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
             {
@@ -72,7 +73,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore
                 .SetProperty(a => a.ErrorMessage, (string?)null).SetProperty(a => a.ClaimedAt, (DateTimeOffset?)null), ct);
         if (changed != 1) { await transaction.RollbackAsync(ct); return false; }
         await db.ImportJobs.Where(x => x.Id == jobId).ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Queued"), ct);
-        db.AuditEvents.Add(new AuditEvent { RealmId = realmId, OperatorId = operatorId, JobId = jobId, Action = "InvoiceRetried" });
+        db.AuditEvents.Add(new AuditEvent { OrganizationId = OrganizationFor(operatorId), RealmId = realmId, OperatorId = operatorId, JobId = jobId, Action = "InvoiceRetried" });
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
         return true;
@@ -95,7 +96,8 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore
 
     public async Task<ClaimedInvoice?> ClaimNextAsync(CancellationToken ct)
     {
-        var next = await db.InvoiceAttempts.AsNoTracking().Where(x => x.State == "Pending")
+        var next = await db.InvoiceAttempts.AsNoTracking().Where(x => x.State == "Pending" &&
+            db.RealmConnections.Any(c => c.RealmId == x.RealmId && c.IsConnected))
             .OrderBy(x => x.Job!.CreatedAt).FirstOrDefaultAsync(ct);
         if (next is null) return null;
         var claimedAt = DateTimeOffset.UtcNow;
@@ -142,7 +144,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore
     public async Task<IReadOnlyList<MappingPresetSnapshot>?> GetMappingsAsync(string operatorId, string realmId, CancellationToken ct)
     {
         if (!await RealmAllowedAsync(operatorId, realmId, ct)) return null;
-        return await db.MappingPresets.Where(x => x.RealmId == realmId)
+        return await db.MappingPresets.Where(x => x.RealmId == realmId && x.OrganizationId == OrganizationFor(operatorId))
             .Select(x => new MappingPresetSnapshot(x.Id, x.Name, x.Region, x.FieldsJson)).ToListAsync(ct);
     }
 
@@ -150,13 +152,13 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore
         IReadOnlyDictionary<string, string> fields, CancellationToken ct)
     {
         if (!await RealmAllowedAsync(operatorId, realmId, ct)) return null;
-        var preset = new MappingPreset { RealmId = realmId, Name = name, Region = region, FieldsJson = JsonSerializer.Serialize(fields) };
+        var preset = new MappingPreset { OrganizationId = OrganizationFor(operatorId), RealmId = realmId, Name = name, Region = region, FieldsJson = JsonSerializer.Serialize(fields) };
         db.MappingPresets.Add(preset);
         await db.SaveChangesAsync(ct);
         return preset.Id;
     }
 
     public async Task<IReadOnlyList<RealmConnectionSnapshot>> GetConnectionsAsync(string operatorId, CancellationToken ct) =>
-        await db.RealmConnections.Where(x => x.OperatorId == operatorId)
-            .Select(x => new RealmConnectionSnapshot(x.RealmId, x.IsSandbox, x.AccessExpiresAt)).ToListAsync(ct);
+        await db.RealmConnections.Where(x => x.OperatorId == operatorId && x.OrganizationId == OrganizationFor(operatorId))
+            .Select(x => new RealmConnectionSnapshot(x.RealmId, x.IsSandbox, x.AccessExpiresAt, x.IsConnected)).ToListAsync(ct);
 }

@@ -36,6 +36,18 @@ public sealed class CompanyGrant
     public string RealmId { get; set; } = "";
 }
 
+public sealed class Invitation
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid OrganizationId { get; set; }
+    public string NormalizedEmail { get; set; } = "";
+    public string Role { get; set; } = "Member";
+    public string CodeHash { get; set; } = "";
+    public DateTimeOffset ExpiresAt { get; set; }
+    public DateTimeOffset? AcceptedAt { get; set; }
+    public Guid CreatedByUserId { get; set; }
+}
+
 public sealed class RealmConnection
 {
     public string RealmId { get; set; } = "";
@@ -45,6 +57,7 @@ public sealed class RealmConnection
     public string RefreshTokenCipher { get; set; } = "";
     public DateTimeOffset AccessExpiresAt { get; set; }
     public bool IsSandbox { get; set; }
+    public bool IsConnected { get; set; } = true;
 }
 
 public sealed class OAuthState
@@ -108,17 +121,57 @@ public sealed class AuditEvent
     public DateTimeOffset At { get; set; } = DateTimeOffset.UtcNow;
 }
 
+public sealed class ExportJob
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid OrganizationId { get; set; }
+    public string RealmId { get; set; } = "";
+    public string Entity { get; set; } = "";
+    public string FieldsJson { get; set; } = "[]";
+    public DateOnly? From { get; set; }
+    public DateOnly? To { get; set; }
+    public string Status { get; set; } = "Running";
+    public DateTimeOffset? ClaimedAt { get; set; }
+    public string? CsvData { get; set; }
+    public string? Error { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? CompletedAt { get; set; }
+    public DateTimeOffset? ExpiresAt { get; set; }
+    public Guid? ScheduleId { get; set; }
+    public DateTimeOffset? ScheduledAt { get; set; }
+}
+
+public sealed class ExportSchedule
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid OrganizationId { get; set; }
+    public Guid? CreatedByUserId { get; set; }
+    public string RealmId { get; set; } = "";
+    public string Entity { get; set; } = "";
+    public string FieldsJson { get; set; } = "[]";
+    public string Frequency { get; set; } = "OneTime";
+    public string TimeZoneId { get; set; } = "UTC";
+    public int DayOfMonth { get; set; }
+    public int? LookbackDays { get; set; }
+    public DateTimeOffset NextRunAt { get; set; }
+    public bool Active { get; set; } = true;
+    public string? LastError { get; set; }
+}
+
 public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) : IdentityDbContext<AppUser, IdentityRole<Guid>, Guid>(options)
 {
     public DbSet<Organization> Organizations => Set<Organization>();
     public DbSet<Membership> Memberships => Set<Membership>();
     public DbSet<CompanyGrant> CompanyGrants => Set<CompanyGrant>();
+    public DbSet<Invitation> Invitations => Set<Invitation>();
     public DbSet<RealmConnection> RealmConnections => Set<RealmConnection>();
     public DbSet<OAuthState> OAuthStates => Set<OAuthState>();
     public DbSet<MappingPreset> MappingPresets => Set<MappingPreset>();
     public DbSet<ImportJob> ImportJobs => Set<ImportJob>();
     public DbSet<InvoiceAttempt> InvoiceAttempts => Set<InvoiceAttempt>();
     public DbSet<AuditEvent> AuditEvents => Set<AuditEvent>();
+    public DbSet<ExportJob> ExportJobs => Set<ExportJob>();
+    public DbSet<ExportSchedule> ExportSchedules => Set<ExportSchedule>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -132,6 +185,7 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         });
         modelBuilder.Entity<Membership>().HasKey(x => x.Id);
         modelBuilder.Entity<Membership>().HasIndex(x => new { x.OrganizationId, x.UserId }).IsUnique();
+        modelBuilder.Entity<Membership>().HasIndex(x => x.OrganizationId).IsUnique().HasFilter("\"Role\" = 'Owner'");
         modelBuilder.Entity<Membership>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
         modelBuilder.Entity<Membership>().HasOne<AppUser>().WithMany().HasForeignKey(x => x.UserId);
         modelBuilder.Entity<CompanyGrant>().HasKey(x => x.Id);
@@ -139,8 +193,12 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<CompanyGrant>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
         modelBuilder.Entity<CompanyGrant>().HasOne<AppUser>().WithMany().HasForeignKey(x => x.UserId);
         modelBuilder.Entity<CompanyGrant>().HasOne<RealmConnection>().WithMany().HasForeignKey(x => x.RealmId);
+        modelBuilder.Entity<Invitation>().HasKey(x => x.Id);
+        modelBuilder.Entity<Invitation>().HasIndex(x => x.CodeHash).IsUnique();
+        modelBuilder.Entity<Invitation>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
         modelBuilder.Entity<RealmConnection>().HasKey(x => x.RealmId);
         modelBuilder.Entity<RealmConnection>().Property(x => x.OrganizationId).HasDefaultValue(TenantIds.Legacy);
+        modelBuilder.Entity<RealmConnection>().Property(x => x.IsConnected).HasDefaultValue(true);
         modelBuilder.Entity<RealmConnection>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
         modelBuilder.Entity<OAuthState>().HasKey(x => x.State);
         modelBuilder.Entity<OAuthState>().Property(x => x.OrganizationId).HasDefaultValue(TenantIds.Legacy);
@@ -148,7 +206,7 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<MappingPreset>().HasKey(x => x.Id);
         modelBuilder.Entity<MappingPreset>().Property(x => x.OrganizationId).HasDefaultValue(TenantIds.Legacy);
         modelBuilder.Entity<MappingPreset>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
-        modelBuilder.Entity<MappingPreset>().HasIndex(x => new { x.RealmId, x.Region, x.Name }).IsUnique();
+        modelBuilder.Entity<MappingPreset>().HasIndex(x => new { x.OrganizationId, x.RealmId, x.Region, x.Name }).IsUnique();
         modelBuilder.Entity<ImportJob>().HasKey(x => x.Id);
         modelBuilder.Entity<ImportJob>().Property(x => x.OrganizationId).HasDefaultValue(TenantIds.Legacy);
         modelBuilder.Entity<ImportJob>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
@@ -161,5 +219,12 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<AuditEvent>().HasKey(x => x.Id);
         modelBuilder.Entity<AuditEvent>().Property(x => x.OrganizationId).HasDefaultValue(TenantIds.Legacy);
         modelBuilder.Entity<AuditEvent>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
+        modelBuilder.Entity<ExportJob>().HasKey(x => x.Id);
+        modelBuilder.Entity<ExportJob>().HasIndex(x => new { x.OrganizationId, x.CreatedAt });
+        modelBuilder.Entity<ExportJob>().HasIndex(x => new { x.ScheduleId, x.ScheduledAt }).IsUnique();
+        modelBuilder.Entity<ExportJob>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
+        modelBuilder.Entity<ExportSchedule>().HasKey(x => x.Id);
+        modelBuilder.Entity<ExportSchedule>().HasIndex(x => new { x.Active, x.NextRunAt });
+        modelBuilder.Entity<ExportSchedule>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
     }
 }

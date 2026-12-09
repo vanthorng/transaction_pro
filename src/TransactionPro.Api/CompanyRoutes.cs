@@ -37,6 +37,24 @@ public static class CompanyRoutes
                 .ExecuteDeleteAsync(ct);
             return removed == 0 ? Results.NotFound() : Results.NoContent();
         }).WithSummary("Remove a member's access to a QBO company");
+        group.MapDelete("/{realmId}", async (string realmId, RequestTenant tenant, ImportDbContext db, CancellationToken ct) =>
+        {
+            if (!tenant.CanManageCompanies) return Results.Forbid();
+            var connection = await db.RealmConnections.SingleOrDefaultAsync(x => x.RealmId == realmId && x.OrganizationId == tenant.OrganizationId, ct);
+            if (connection is null) return Results.NotFound();
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            connection.IsConnected = false;
+            connection.AccessTokenCipher = "";
+            connection.RefreshTokenCipher = "";
+            connection.AccessExpiresAt = DateTimeOffset.MinValue;
+            await db.ExportSchedules.Where(x => x.OrganizationId == tenant.OrganizationId && x.RealmId == realmId && x.Active)
+                .ExecuteUpdateAsync(x => x.SetProperty(s => s.Active, false).SetProperty(s => s.LastError, "company_disconnected"), ct);
+            db.AuditEvents.Add(new AuditEvent { OrganizationId = tenant.OrganizationId, RealmId = realmId,
+                OperatorId = tenant.OperatorId, Action = "CompanyDisconnected" });
+            await db.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
+            return Results.NoContent();
+        }).WithSummary("Disconnect a QBO company and pause its schedules");
     }
 }
 

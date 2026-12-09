@@ -1,6 +1,6 @@
-# Transaction Pro style QBO invoice importer
+# QBO transaction API
 
-An ASP.NET Core 10 backend for previewing and importing QuickBooks Online invoices from XLSX or CSV. It uses Intuit's official .NET Accounting SDK for QBO queries and invoice creation. The first workflow supports the `Invoices` sheet in the supplied US and Non-US Transaction Pro examples; other sheet types are outside this release.
+An ASP.NET Core 10 API for managing organizations, members, QuickBooks Online companies, invoice imports, customer and invoice exports, and recurring export schedules. It uses Intuit's official .NET Accounting SDK. Each new organization receives a **30-day trial with unlimited records**. Subscription and billing features are intentionally deferred. There is no frontend; Scalar is the interactive API reference. Invoice imports currently support the `Invoices` sheet in the supplied US and Non-US examples.
 
 ## Prerequisites
 
@@ -42,13 +42,29 @@ Leave the stack running while using the interactive page below. When finished, r
 
 Keep the Compose stack running and open `http://localhost:5000/` (or `http://localhost:5000/scalar/v1`). The page is available in Development only and lets you fill forms and send requests without writing a script. Its OpenAPI document is at `/openapi/v1.json`.
 
-1. In the page's authentication control, select **ApiKey** and paste the `OPERATOR_API_KEY` value from `.env`. This sends it as `X-Api-Key` to `/api/*` requests.
-2. Run **Start QBO authorization**. Open the returned `authorizationUrl` in a browser and approve your sandbox company. Then run **List connected QBO companies** and copy its `realmId`.
-3. Run **Preview a CSV or XLSX invoice file**. Enter that `realmId`, choose `US` or `NonUS`, select a file, and use `Invoices` as `sheetName` for either supplied multi-sheet workbook. Leave `mappingJson` and `presetId` empty when headers already match.
-4. Check every invoice's `issues` and the `ignoredHeaders` list. Copy `jobId` and `previewVersion`, then run **Submit selected preview invoices** with JSON such as `{"realmId":"123","previewVersion":1,"refNumbers":["INV-1"]}`.
-5. Run **Get import status and invoice results** with the `jobId` and `realmId`; use the CSV result endpoint for a downloadable report. An invoice in `NeedsReview` requires checking QBO before retrying.
+1. Run `POST /api/auth/register` with an email and strong password, then `POST /api/auth/login` to obtain `accessToken`. Select **Bearer** in Scalar and enter the token.
+2. Run `POST /api/organizations` with `{"name":"My firm"}`. Copy its `id` and send it as `X-Organization-Id` for company, import, export, schedule, and trial requests. `GET /api/trial` shows the trial end date and `monthlyRecordLimit: null`.
+3. Run **Start QBO authorization**. Open the returned `authorizationUrl` and approve your sandbox company. Then list connections and copy the `realmId`. The OAuth callback links the company to the selected organization.
+4. Preview a CSV or XLSX invoice file. Enter that `realmId`, choose `US` or `NonUS`, select a file, and use `Invoices` as `sheetName` for either supplied multi-sheet workbook. Leave `mappingJson` and `presetId` empty when headers already match.
+5. Check every invoice's `issues` and `ignoredHeaders`, then submit selected `refNumbers` with the returned `jobId` and `previewVersion`. Check status and download results. `NeedsReview` requires checking QBO before retrying.
+6. For exports, inspect `GET /api/exports/capabilities`, preview with `POST /api/exports/preview`, run `POST /api/exports`, and download `/api/exports/{jobId}/download`. The first exporter supports `Invoice` and `Customer`. Create schedules with `POST /api/schedules` using `OneTime`, `Daily`, `Weekly`, or `Monthly`; view them with `GET /api/schedules` and pause or resume with `PATCH /api/schedules/{id}`.
+
+To add a team member, the owner or admin creates a code with `POST /api/organizations/{id}/invitations` (`email`, `role`). The recipient registers, logs in, and calls `POST /api/invitations/accept` with that single-use code. Grant access to a QBO company with `POST /api/companies/{realmId}/grants` (`userId`). Share the invitation code through a private channel; local development does not send email. `DELETE /api/companies/{realmId}` disconnects a company, erases locally stored QBO tokens, and pauses its schedules. Reconnect through the QBO authorization flow.
 
 The interactive page is an API testing tool. It does not automatically choose invoices or submit them after preview.
+
+### Current capability matrix
+
+| Operation | Supported now |
+| --- | --- |
+| Import | Invoice CSV/XLSX, US and Non-US, preview and selected submit |
+| Export | Invoice and Customer CSV, selected fields; invoice date filter |
+| Schedule | One-time, daily, weekly, and monthly exports; pause/resume |
+| Company | OAuth connect/reconnect, list, disconnect, member grants |
+| Team | Register/login, organization create, single-use invitation codes, remove member, transfer owner |
+| Trial | 30 days per organization, unlimited monthly records, status endpoint |
+
+Each export currently has a technical ceiling of 50,000 rows; narrow an invoice date range if that ceiling is reached. This is not a monthly trial quota. Import types beyond invoices, scheduled imports, QBO deletion, subscriptions, and billing are not implemented. Export artifacts remain downloadable for seven days; export metadata is retained for 90 days. A live Intuit sandbox test is still needed to verify the real export payloads and OAuth flow.
 
 To inspect the Compose database in Navicat, connect to host `127.0.0.1`, port `5433`, database `transaction_pro`, user `postgres`, and the exact `POSTGRES_PASSWORD` value from `.env`. The database port is bound to the local machine only. `OPERATOR_API_KEY` is for the HTTP API's `X-Api-Key` header; it is not the database password. If the PostgreSQL volume was initialized with an older password, keep using that original password or change it inside PostgreSQL; changing `.env` alone does not update an existing database user.
 
@@ -77,9 +93,9 @@ The application applies EF Core migrations on startup. Persist the token encrypt
 
 ## API workflow
 
-All `/api/*` routes require `X-Api-Key`. This release has one configured operator (`admin`); each connected realm belongs to that operator. The OAuth callback validates a one-time state parameter and does not need the API key.
+New API callers use `Authorization: Bearer <accessToken>` and select an organization with `X-Organization-Id`. The old `X-Api-Key` works only in Development for legacy data migration. To claim existing `admin` data locally, call `POST /api/bootstrap/code` with the operator key and `{"email":"owner@example.com"}`; the owner then registers, logs in, and posts the returned code to `/api/bootstrap/claim`. The code expires after 30 minutes and works once. The claim gives that organization a fresh 30-day trial. The OAuth callback validates a one-time state parameter and needs no API key.
 
-1. `GET /api/connections/start`: receive `authorizationUrl`, visit it, and authorize a sandbox company. Intuit returns to `/oauth/callback`; then `GET /api/connections` lists connected realm IDs.
+1. `GET /api/connections/start`: receive `authorizationUrl`, visit it, and authorize a sandbox company. Intuit returns to `/oauth/callback`; then `GET /api/connections` lists connected realm IDs. Only owners and admins can start a connection.
 2. `POST /api/imports/preview` as multipart form data: `realmId`, `region` (`US` or `NonUS`), `sheetName` (`Invoices` for a multi-sheet workbook), and `file`. Optional `mappingJson` maps canonical field names to source headers; alternatively provide a saved `presetId`.
 3. Inspect `invoices`, their `issues`, and `ignoredHeaders` in the response. The backend groups rows with the same `RefNumber`, checks the selected realm, and stores an immutable snapshot with `jobId` and `previewVersion`. **Columns listed in `ignoredHeaders` are not sent to QBO.**
 4. `POST /api/imports/{jobId}/submit` with JSON such as `{"realmId":"123","previewVersion":1,"refNumbers":["INV-1"]}`. Only selected invoices without errors are queued. Repeating the same submit does not create another attempt.
