@@ -29,9 +29,12 @@ public static class ApiRoutes
     private static void MapConnections(WebApplication app)
     {
         app.MapGet("/api/connections", async (IImportStore store, CancellationToken ct) =>
-            await store.GetConnectionsAsync("admin", ct));
+            await store.GetConnectionsAsync("admin", ct))
+            .WithTags("QBO connections").WithSummary("List connected QBO companies");
         app.MapGet("/api/connections/start", async (IConnectionService oauth, CancellationToken ct) =>
-            Results.Ok(new { authorizationUrl = (await oauth.BeginAsync("admin", ct)).ToString() }));
+            Results.Ok(new { authorizationUrl = (await oauth.BeginAsync("admin", ct)).ToString() }))
+            .WithTags("QBO connections").WithSummary("Start QBO authorization")
+            .WithDescription("Open the returned authorizationUrl in your browser. After approval, return here and list connections to get the realmId.");
         app.MapGet("/oauth/callback", async (string? state, string? code, string? realmId, string? error, IConnectionService oauth, CancellationToken ct) =>
         {
             if (error is not null || state is null || code is null || realmId is null) return Results.BadRequest(new { error = "OAuth was not completed" });
@@ -42,26 +45,35 @@ public static class ApiRoutes
 
     private static void MapImports(WebApplication app)
     {
-        app.MapPost("/api/imports/preview", Preview).DisableAntiforgery();
-        app.MapPost("/api/imports/{jobId:guid}/submit", Submit);
+        app.MapPost("/api/imports/preview", Preview)
+            .Accepts<PreviewUploadForm>("multipart/form-data")
+            .DisableAntiforgery()
+            .WithTags("Invoice imports").WithSummary("Preview a CSV or XLSX invoice file")
+            .WithDescription("Provide realmId, region (US or NonUS), file, and sheetName=Invoices for the supplied multi-sheet samples. Review issues and ignoredHeaders before submitting.")
+            .Produces<PreviewResult>();
+        app.MapPost("/api/imports/{jobId:guid}/submit", Submit)
+            .WithTags("Invoice imports").WithSummary("Submit selected preview invoices")
+            .WithDescription("Send the preview's realmId, previewVersion, and selected refNumbers. The background worker processes accepted invoices.");
         app.MapPost("/api/imports/{jobId:guid}/retry/{refNumber}", async (Guid jobId, string refNumber, string realmId, ImportWorkflow service, CancellationToken ct) =>
         {
             try { await service.RetryAsync("admin", realmId, jobId, refNumber, ct); return Results.Accepted(); }
             catch (KeyNotFoundException) { return Results.NotFound(); }
             catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
-        });
-        app.MapGet("/api/imports/{jobId:guid}", Status);
-        app.MapGet("/api/imports/{jobId:guid}/results.csv", ResultsCsv);
+        }).WithTags("Invoice imports").WithSummary("Retry an invoice after QBO reconciliation");
+        app.MapGet("/api/imports/{jobId:guid}", Status)
+            .WithTags("Invoice imports").WithSummary("Get import status and invoice results");
+        app.MapGet("/api/imports/{jobId:guid}/results.csv", ResultsCsv)
+            .WithTags("Invoice imports").WithSummary("Download invoice results as CSV");
         app.MapGet("/api/mappings", async (string realmId, IImportStore store, CancellationToken ct) =>
         {
             var mappings = await store.GetMappingsAsync("admin", realmId, ct);
             return mappings is null ? Results.NotFound() : Results.Ok(mappings);
-        });
+        }).WithTags("Mappings").WithSummary("List saved mapping presets");
         app.MapPost("/api/mappings", async (MappingRequest body, IImportStore store, CancellationToken ct) =>
         {
             var id = await store.SaveMappingAsync("admin", body.RealmId, body.Name, body.Region, body.Fields, ct);
             return id is null ? Results.NotFound() : Results.Ok(new { Id = id.Value });
-        });
+        }).WithTags("Mappings").WithSummary("Save a mapping preset");
     }
 
     private static async Task<IResult> Preview(HttpRequest request, PreviewInvoices preview, IImportStore store, CancellationToken ct)
@@ -122,5 +134,7 @@ public static class ApiRoutes
 
 public sealed record SubmitRequest(string RealmId, int PreviewVersion, string[] RefNumbers);
 public sealed record MappingRequest(string RealmId, string Name, string Region, Dictionary<string,string> Fields);
+public sealed record PreviewUploadForm(string RealmId, string Region, IFormFile File,
+    string? SheetName, string? MappingJson, Guid? PresetId);
 
 

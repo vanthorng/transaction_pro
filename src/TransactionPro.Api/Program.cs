@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
+using Scalar.AspNetCore;
 using TransactionPro.Application;
 using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
@@ -15,7 +16,7 @@ if (string.IsNullOrWhiteSpace(builder.Configuration["Operator:ApiKey"]))
     throw new InvalidOperationException("Operator:ApiKey is required");
 var qboOptions = builder.Configuration.GetSection("Qbo").Get<QboOptions>() ?? new QboOptions();
 var tokenCipher = new TokenCipher(qboOptions);
-builder.Services.AddOpenApi();
+builder.Services.AddTransactionProOpenApi();
 builder.Services.AddDbContext<ImportDbContext>(o => o.UseNpgsql(connectionString));
 builder.Services.AddSingleton(qboOptions);
 builder.Services.AddSingleton(tokenCipher);
@@ -30,7 +31,12 @@ builder.Services.AddHostedService<InvoiceImportWorker>();
 var app = builder.Build();
 using (var scope = app.Services.CreateScope())
     await scope.ServiceProvider.GetRequiredService<ImportDbContext>().Database.MigrateAsync();
-if (app.Environment.IsDevelopment()) app.MapOpenApi();
+if (app.Environment.IsDevelopment())
+{
+    app.MapOpenApi();
+    app.MapScalarApiReference();
+    app.MapGet("/", () => Results.Redirect("/scalar/v1")).ExcludeFromDescription();
+}
 app.MapTransactionProRoutes(builder.Configuration);
 app.Run();
 

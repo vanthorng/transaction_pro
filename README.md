@@ -34,10 +34,21 @@ Copy the two output lines into `.env`. Choose a separate `POSTGRES_PASSWORD`. Co
 ```powershell
 docker compose up --build -d
 Invoke-RestMethod http://localhost:5000/health
-docker compose down
 ```
 
-`docker compose down` keeps the named PostgreSQL volume. The API applies migrations on startup and runs the import worker in the same container. `docker compose down -v` deletes local jobs and encrypted QBO tokens. Rebuild after code edits with `docker compose up --build -d`. PostgreSQL is also available on the host at `127.0.0.1:5433` for local database tools. Dummy QBO IDs can start the local API for health checks, but connecting a company and importing require real sandbox credentials.
+Leave the stack running while using the interactive page below. When finished, run `docker compose down`; it keeps the named PostgreSQL volume. The API applies migrations on startup and runs the import worker in the same container. `docker compose down -v` deletes local jobs and encrypted QBO tokens. Rebuild after code edits with `docker compose up --build -d`. PostgreSQL is also available on the host at `127.0.0.1:5433` for local database tools. Dummy QBO IDs can start the local API for health checks, but connecting a company and importing require real sandbox credentials.
+
+### Use the interactive API page
+
+Keep the Compose stack running and open `http://localhost:5000/` (or `http://localhost:5000/scalar/v1`). The page is available in Development only and lets you fill forms and send requests without writing a script. Its OpenAPI document is at `/openapi/v1.json`.
+
+1. In the page's authentication control, select **ApiKey** and paste the `OPERATOR_API_KEY` value from `.env`. This sends it as `X-Api-Key` to `/api/*` requests.
+2. Run **Start QBO authorization**. Open the returned `authorizationUrl` in a browser and approve your sandbox company. Then run **List connected QBO companies** and copy its `realmId`.
+3. Run **Preview a CSV or XLSX invoice file**. Enter that `realmId`, choose `US` or `NonUS`, select a file, and use `Invoices` as `sheetName` for either supplied multi-sheet workbook. Leave `mappingJson` and `presetId` empty when headers already match.
+4. Check every invoice's `issues` and the `ignoredHeaders` list. Copy `jobId` and `previewVersion`, then run **Submit selected preview invoices** with JSON such as `{"realmId":"123","previewVersion":1,"refNumbers":["INV-1"]}`.
+5. Run **Get import status and invoice results** with the `jobId` and `realmId`; use the CSV result endpoint for a downloadable report. An invoice in `NeedsReview` requires checking QBO before retrying.
+
+The interactive page is an API testing tool. It does not automatically choose invoices or submit them after preview.
 
 To inspect the Compose database in Navicat, connect to host `127.0.0.1`, port `5433`, database `transaction_pro`, user `postgres`, and the exact `POSTGRES_PASSWORD` value from `.env`. The database port is bound to the local machine only. `OPERATOR_API_KEY` is for the HTTP API's `X-Api-Key` header; it is not the database password. If the PostgreSQL volume was initialized with an older password, keep using that original password or change it inside PostgreSQL; changing `.env` alone does not update an existing database user.
 
