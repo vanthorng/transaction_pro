@@ -9,6 +9,7 @@ using Intuit.Ipp.QueryFilter;
 using Intuit.Ipp.Security;
 using Microsoft.EntityFrameworkCore;
 using TransactionPro.Core;
+using TransactionPro.Domain;
 using Task = System.Threading.Tasks.Task;
 
 namespace TransactionPro.Infrastructure;
@@ -190,3 +191,4 @@ public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : I
 }
 
 public sealed class QboRejectedException(string message, Exception inner) : Exception(message, inner);
+

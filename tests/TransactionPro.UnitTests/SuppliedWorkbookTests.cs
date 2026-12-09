@@ -1,4 +1,5 @@
 using TransactionPro.Core;
+using TransactionPro.Domain;
 
 namespace TransactionPro.UnitTests;
 
@@ -20,3 +21,4 @@ public class SuppliedWorkbookTests
         Assert.All(invoices, x => Assert.Empty(x.Issues));
     }
 }
+

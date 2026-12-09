@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using TransactionPro.Core;
+using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
 
 public static class ApiRoutes
@@ -150,3 +151,4 @@ public static class ApiRoutes
 
 public sealed record SubmitRequest(string RealmId, int PreviewVersion, string[] RefNumbers);
 public sealed record MappingRequest(string RealmId, string Name, string Region, Dictionary<string,string> Fields);
+

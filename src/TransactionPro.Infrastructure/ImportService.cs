@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using TransactionPro.Core;
+using TransactionPro.Domain;
 
 namespace TransactionPro.Infrastructure;
 
@@ -110,3 +111,4 @@ public sealed class ImportService(ImportDbContext db, IQboGateway qbo)
         return true;
     }
 }
+

@@ -1,6 +1,6 @@
 using System.Globalization;
 
-namespace TransactionPro.Core;
+namespace TransactionPro.Domain;
 
 public enum Region { US, NonUS }
 public enum IssueSeverity { Warning, Error }
@@ -69,3 +69,4 @@ public static class InvoiceNormalizer
         return result;
     }
 }
+

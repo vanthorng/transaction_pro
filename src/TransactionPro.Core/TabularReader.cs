@@ -1,3 +1,4 @@
+using TransactionPro.Domain;
 using System.Globalization;
 using System.IO.Compression;
 using System.Text;
@@ -108,3 +109,4 @@ public sealed record InvoiceMap(IReadOnlyDictionary<string, string> Fields)
         return new(known.Where(x => document.Headers.Contains(x, StringComparer.OrdinalIgnoreCase)).ToDictionary(x => x, x => x, StringComparer.OrdinalIgnoreCase));
     }
 }
+

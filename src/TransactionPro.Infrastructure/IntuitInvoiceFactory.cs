@@ -1,5 +1,6 @@
 using Intuit.Ipp.Data;
 using TransactionPro.Core;
+using TransactionPro.Domain;
 
 namespace TransactionPro.Infrastructure;
 
@@ -47,3 +48,4 @@ public static class IntuitInvoiceFactory
         };
     }
 }
+

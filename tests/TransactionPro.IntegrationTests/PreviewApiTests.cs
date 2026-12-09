@@ -9,6 +9,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Testcontainers.PostgreSql;
 using TransactionPro.Core;
+using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
 
 namespace TransactionPro.IntegrationTests;
@@ -113,3 +114,4 @@ public class PreviewApiTests
         public Task<string> CreateInvoiceAsync(string realmId, PreparedInvoice invoice, CancellationToken ct = default) => Task.FromResult("3");
     }
 }
+

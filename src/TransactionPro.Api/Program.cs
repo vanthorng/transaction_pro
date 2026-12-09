@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using TransactionPro.Core;
+using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -20,3 +21,4 @@ app.MapTransactionProRoutes(builder.Configuration);
 app.Run();
 
 public partial class Program { }
+

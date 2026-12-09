@@ -1,3 +1,4 @@
+using TransactionPro.Domain;
 namespace TransactionPro.Core;
 
 public sealed record PreparedLine(string ItemId, string Description, decimal Quantity, decimal Rate, decimal Amount, string TaxCode, int SourceRow);
@@ -51,3 +52,4 @@ public static class InvoicePreflight
         return new(candidate.RefNumber, customerId ?? "", candidate.Date, candidate.Region, lines, candidate.SourceRows, issues, candidate.AmountsInclTax);
     }
 }
+

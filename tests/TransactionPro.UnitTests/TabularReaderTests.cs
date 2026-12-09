@@ -1,6 +1,7 @@
 using ClosedXML.Excel;
 using System.IO.Compression;
 using TransactionPro.Core;
+using TransactionPro.Domain;
 
 namespace TransactionPro.UnitTests;
 
@@ -65,3 +66,4 @@ public class TabularReaderTests
         Assert.Contains("expanded", error.Message);
     }
 }
+
