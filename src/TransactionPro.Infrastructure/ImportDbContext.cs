@@ -20,6 +20,44 @@ public sealed class Organization
     public bool IsClaimed { get; set; } = true;
 }
 
+public sealed class OrganizationSubscription
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid OrganizationId { get; set; }
+    public string PlanKey { get; set; } = "";
+    public string Interval { get; set; } = "";
+    public string Status { get; set; } = "";
+    public DateTimeOffset? StartedAt { get; set; }
+    public DateTimeOffset? EndsAt { get; set; }
+    public Guid? CreatedByUserId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class TrialClaim
+{
+    public string ProviderSubject { get; set; } = "";
+    public Guid OrganizationId { get; set; }
+    public Guid UserId { get; set; }
+}
+
+public sealed class IntuitSignInState
+{
+    public string StateHash { get; set; } = "";
+    public string NonceHash { get; set; } = "";
+    public Guid? LinkingUserId { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
+    public DateTimeOffset? ConsumedAt { get; set; }
+}
+
+public sealed class IntuitHandoff
+{
+    public string CodeHash { get; set; } = "";
+    public Guid UserId { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
+    public DateTimeOffset? ConsumedAt { get; set; }
+}
+
 public sealed class Membership
 {
     public Guid Id { get; set; } = Guid.NewGuid();
@@ -161,6 +199,10 @@ public sealed class ExportSchedule
 public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) : IdentityDbContext<AppUser, IdentityRole<Guid>, Guid>(options)
 {
     public DbSet<Organization> Organizations => Set<Organization>();
+    public DbSet<OrganizationSubscription> OrganizationSubscriptions => Set<OrganizationSubscription>();
+    public DbSet<TrialClaim> TrialClaims => Set<TrialClaim>();
+    public DbSet<IntuitSignInState> IntuitSignInStates => Set<IntuitSignInState>();
+    public DbSet<IntuitHandoff> IntuitHandoffs => Set<IntuitHandoff>();
     public DbSet<Membership> Memberships => Set<Membership>();
     public DbSet<CompanyGrant> CompanyGrants => Set<CompanyGrant>();
     public DbSet<Invitation> Invitations => Set<Invitation>();
@@ -183,6 +225,18 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
             TrialStartedAt = new DateTimeOffset(2026, 12, 9, 0, 0, 0, TimeSpan.Zero),
             TrialEndsAt = new DateTimeOffset(2027, 1, 8, 0, 0, 0, TimeSpan.Zero)
         });
+        modelBuilder.Entity<OrganizationSubscription>().HasKey(x => x.Id);
+        modelBuilder.Entity<OrganizationSubscription>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
+        modelBuilder.Entity<OrganizationSubscription>().HasIndex(x => new { x.OrganizationId, x.PlanKey }).IsUnique().HasFilter("\"PlanKey\" = 'trial'");
+        modelBuilder.Entity<OrganizationSubscription>().HasIndex(x => new { x.OrganizationId, x.Status }).IsUnique().HasFilter("\"Status\" = 'PendingBilling'");
+        modelBuilder.Entity<TrialClaim>().HasKey(x => x.ProviderSubject);
+        modelBuilder.Entity<TrialClaim>().HasIndex(x => x.OrganizationId).IsUnique();
+        modelBuilder.Entity<TrialClaim>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
+        modelBuilder.Entity<TrialClaim>().HasOne<AppUser>().WithMany().HasForeignKey(x => x.UserId);
+        modelBuilder.Entity<IntuitSignInState>().HasKey(x => x.StateHash);
+        modelBuilder.Entity<IntuitSignInState>().HasOne<AppUser>().WithMany().HasForeignKey(x => x.LinkingUserId);
+        modelBuilder.Entity<IntuitHandoff>().HasKey(x => x.CodeHash);
+        modelBuilder.Entity<IntuitHandoff>().HasOne<AppUser>().WithMany().HasForeignKey(x => x.UserId);
         modelBuilder.Entity<Membership>().HasKey(x => x.Id);
         modelBuilder.Entity<Membership>().HasIndex(x => new { x.OrganizationId, x.UserId }).IsUnique();
         modelBuilder.Entity<Membership>().HasIndex(x => x.OrganizationId).IsUnique().HasFilter("\"Role\" = 'Owner'");

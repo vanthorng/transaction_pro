@@ -456,6 +456,52 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.ToTable("ImportJobs");
                 });
 
+            modelBuilder.Entity("TransactionPro.Infrastructure.IntuitHandoff", b =>
+                {
+                    b.Property<string>("CodeHash")
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset?>("ConsumedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("CodeHash");
+
+                    b.HasIndex("UserId");
+
+                    b.ToTable("IntuitHandoffs");
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.IntuitSignInState", b =>
+                {
+                    b.Property<string>("StateHash")
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset?>("ConsumedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("LinkingUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("NonceHash")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("StateHash");
+
+                    b.HasIndex("LinkingUserId");
+
+                    b.ToTable("IntuitSignInStates");
+                });
+
             modelBuilder.Entity("TransactionPro.Infrastructure.Invitation", b =>
                 {
                     b.Property<Guid>("Id")
@@ -673,6 +719,55 @@ namespace TransactionPro.Infrastructure.Migrations
                         });
                 });
 
+            modelBuilder.Entity("TransactionPro.Infrastructure.OrganizationSubscription", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("EndsAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Interval")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("OrganizationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("PlanKey")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset?>("StartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("OrganizationId", "PlanKey")
+                        .IsUnique()
+                        .HasFilter("\"PlanKey\" = 'trial'");
+
+                    b.HasIndex("OrganizationId", "Status")
+                        .IsUnique()
+                        .HasFilter("\"Status\" = 'PendingBilling'");
+
+                    b.ToTable("OrganizationSubscriptions");
+                });
+
             modelBuilder.Entity("TransactionPro.Infrastructure.RealmConnection", b =>
                 {
                     b.Property<string>("RealmId")
@@ -711,6 +806,27 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.HasIndex("OrganizationId");
 
                     b.ToTable("RealmConnections");
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.TrialClaim", b =>
+                {
+                    b.Property<string>("ProviderSubject")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("OrganizationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("ProviderSubject");
+
+                    b.HasIndex("OrganizationId")
+                        .IsUnique();
+
+                    b.HasIndex("UserId");
+
+                    b.ToTable("TrialClaims");
                 });
 
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRoleClaim<System.Guid>", b =>
@@ -821,6 +937,22 @@ namespace TransactionPro.Infrastructure.Migrations
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("TransactionPro.Infrastructure.IntuitHandoff", b =>
+                {
+                    b.HasOne("TransactionPro.Infrastructure.AppUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.IntuitSignInState", b =>
+                {
+                    b.HasOne("TransactionPro.Infrastructure.AppUser", null)
+                        .WithMany()
+                        .HasForeignKey("LinkingUserId");
+                });
+
             modelBuilder.Entity("TransactionPro.Infrastructure.Invitation", b =>
                 {
                     b.HasOne("TransactionPro.Infrastructure.Organization", null)
@@ -874,11 +1006,35 @@ namespace TransactionPro.Infrastructure.Migrations
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("TransactionPro.Infrastructure.OrganizationSubscription", b =>
+                {
+                    b.HasOne("TransactionPro.Infrastructure.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("TransactionPro.Infrastructure.RealmConnection", b =>
                 {
                     b.HasOne("TransactionPro.Infrastructure.Organization", null)
                         .WithMany()
                         .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.TrialClaim", b =>
+                {
+                    b.HasOne("TransactionPro.Infrastructure.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("TransactionPro.Infrastructure.AppUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
