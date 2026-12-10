@@ -14,22 +14,19 @@ The .NET 10 SDK installed locally under `.dotnet/` during development is ignored
 
 ### Docker Compose (recommended for local development)
 
-Copy `.env.example` to `.env`, fill in all five values, and generate separate API and encryption keys. These commands work in Windows PowerShell 5.1 and PowerShell 7:
+Copy `.env.example` to `.env`, fill in the required values and generate a token encryption key. These commands work in Windows PowerShell 5.1 and PowerShell 7:
 
 ```powershell
 Copy-Item .env.example .env
 $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
 $bytes = New-Object byte[] 32
 $rng.GetBytes($bytes)
-$apiKey = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
-$rng.GetBytes($bytes)
 $tokenKey = [Convert]::ToBase64String($bytes)
 $rng.Dispose()
-"OPERATOR_API_KEY=$apiKey"
 "QBO_TOKEN_ENCRYPTION_KEY=$tokenKey"
 ```
 
-Copy the two output lines into `.env`. Choose a separate `POSTGRES_PASSWORD`. Configure your Intuit sandbox app's redirect URI as `http://localhost:5000/oauth/callback`. Start the stack and check the API:
+Copy the output line into `.env`. Choose a separate `POSTGRES_PASSWORD`. Configure your Intuit sandbox app's redirect URI as `http://localhost:5000/oauth/callback`. Start the stack and check the API:
 
 ```powershell
 docker compose up --build -d
@@ -42,14 +39,14 @@ Leave the stack running while using the interactive page below. When finished, r
 
 Keep the Compose stack running and open `http://localhost:5000/` (or `http://localhost:5000/scalar/v1`). The page is available in Development only and lets you fill forms and send requests without writing a script. Its OpenAPI document is at `/openapi/v1.json`.
 
-1. Open `/api/auth/intuit/start` in a browser with sign-in configured as described below. After Intuit sign-in, redeem the returned code at `POST /api/auth/intuit/exchange` with `{"code":"..."}`. Select **Bearer** in Scalar and enter the returned `accessToken`. Existing password accounts can still sign in at `POST /api/auth/login`.
+1. Open `/api/auth/intuit/start` in a browser with sign-in configured as described below. After Intuit sign-in, redeem the returned code at `POST /api/auth/intuit/exchange` with `{"code":"..."}`. Select **Bearer** in Scalar and enter the returned `accessToken`.
 2. Create an organization using `POST /api/organizations` with `{"name":"My firm"}`. Send its ID as `X-Organization-Id`. Review `GET /api/plans` and activate the free trial with `POST /api/subscriptions/trial`. Use `GET /api/subscriptions` for active, expired, and pending records, and `GET /api/entitlements` for current access and company usage.
 3. Run **Start QBO authorization**. Open the returned `authorizationUrl` and approve your sandbox company. Then list connections and copy the `realmId`. The OAuth callback links the company to the selected organization.
 4. Preview a CSV or XLSX invoice file. Enter that `realmId`, choose `US` or `NonUS`, select a file, and use `Invoices` as `sheetName` for either supplied multi-sheet workbook. Leave `mappingJson` and `presetId` empty when headers already match.
 5. Check every invoice's `issues` and `ignoredHeaders`, then submit selected `refNumbers` with the returned `jobId` and `previewVersion`. Check status and download results. `NeedsReview` requires checking QBO before retrying.
 6. For exports, inspect `GET /api/exports/capabilities`, preview with `POST /api/exports/preview`, run `POST /api/exports`, and download `/api/exports/{jobId}/download`. The first exporter supports `Invoice` and `Customer`. Create schedules with `POST /api/schedules` using `OneTime`, `Daily`, `Weekly`, or `Monthly`; view them with `GET /api/schedules` and pause or resume with `PATCH /api/schedules/{id}`.
 
-To add a team member, the owner or admin creates a code with `POST /api/organizations/{id}/invitations` (`email`, `role`). The recipient registers, logs in, and calls `POST /api/invitations/accept` with that single-use code. Grant access to a QBO company with `POST /api/companies/{realmId}/grants` (`userId`). Share the invitation code through a private channel; local development does not send email. `DELETE /api/companies/{realmId}` disconnects a company, erases locally stored QBO tokens, and pauses its schedules. Reconnect through the QBO authorization flow in the same organization. Moving a QBO company to another organization is not yet supported.
+An owner or admin creates an invitation at POST /api/organizations/{id}/invitations using the Intuit email and role of the recipient. Share the returned link privately, or share the one-time code if the client URL is unconfigured. The recipient signs in with Intuit and submits the code to POST /api/invitations/accept. The client can save the invitation fragment before sign-in and submit it after exchanging the sign-in code. Acceptance joins the existing subscription. Use POST /api/companies/{realmId}/grants to grant an ordinary member access to a company.
 
 The interactive page is an API testing tool. It does not automatically choose invoices or submit them after preview.
 
@@ -71,9 +68,9 @@ Each export has a 50,000-row technical ceiling. Narrow the invoice date range if
 
 Set `INTUIT_SIGNIN_CLIENT_ID`, `INTUIT_SIGNIN_CLIENT_SECRET`, `INTUIT_SIGNIN_REDIRECT_URI`, and `INTUIT_SIGNIN_SUBSCRIPTION_URL` in `.env`. Register the exact HTTPS API callback ending in `/api/auth/intuit/callback` with Intuit. Set the subscription URL to an HTTPS route on your client app, with no query or fragment. For Docker development, put the API behind a local HTTPS reverse proxy to support the browser's secure sign-in cookie. The Accounting callback remains `/oauth/callback`. For host development, use the equivalent `IntuitSignIn__*` environment variables from `compose.yaml`.
 
-The client reads the one-time code from the redirect fragment (`#code=...`), removes it from the URL, and posts it to the exchange endpoint within two minutes. The exchange response includes `nextAction` and the user's organization IDs. An existing user can call `POST /api/auth/intuit/link` with their bearer token, then navigate to the returned `authorizationUrl` in the same browser. Use a same-site HTTPS client and API for reliable browser cookie handling. Existing organizations keep their original trial periods during migration. New trial activation requires a linked Intuit owner and can be used once per Intuit identity.
+The client reads the one-time code from the redirect fragment (`#code=...`), removes it from the URL, and posts it to the exchange endpoint within two minutes. The exchange response includes `nextAction` and the user's organization IDs. To renew the API session, post the refreshToken to /api/auth/intuit/refresh. Use a same-site HTTPS client and API for reliable browser cookie handling. Existing organizations keep their original trial periods during migration. New trial activation requires a linked Intuit owner and can be used once per Intuit identity.
 
-To inspect the Compose database in Navicat, connect to host `127.0.0.1`, port `5433`, database `transaction_pro`, user `postgres`, and the exact `POSTGRES_PASSWORD` value from `.env`. The database port is bound to the local machine only. `OPERATOR_API_KEY` is for the HTTP API's `X-Api-Key` header; it is not the database password. If the PostgreSQL volume was initialized with an older password, keep using that original password or change it inside PostgreSQL; changing `.env` alone does not update an existing database user.
+To inspect the Compose database in Navicat, connect to host `127.0.0.1`, port `5433`, database `transaction_pro`, user `postgres`, and the exact `POSTGRES_PASSWORD` value from `.env`. The database port is bound to the local machine only. If the PostgreSQL volume was initialized with an older password, keep using that original password or change it inside PostgreSQL; changing `.env` alone does not update an existing database user.
 
 ### Run API on the host
 
@@ -83,11 +80,10 @@ Start PostgreSQL, for example:
 docker run --name transaction-pro-db -e POSTGRES_PASSWORD=local-dev-only -e POSTGRES_DB=transaction_pro -p 5432:5432 -d postgres:16-alpine
 ```
 
-Set environment variables in your shell. Generate fresh random values for the API key and token encryption key. Do not commit either value.
+Set environment variables in your shell. Generate a fresh token encryption key and keep it out of Git.
 
 ```powershell
 $env:ConnectionStrings__Postgres = 'Host=localhost;Port=5432;Database=transaction_pro;Username=postgres;Password=local-dev-only'
-$env:Operator__ApiKey = '<random-secret>'
 $env:Qbo__ClientId = '<Intuit sandbox client ID>'
 $env:Qbo__ClientSecret = '<Intuit sandbox client secret>'
 $env:Qbo__RedirectUri = 'http://localhost:5000/oauth/callback'
@@ -100,7 +96,7 @@ The application applies EF Core migrations on startup. Persist the token encrypt
 
 ## API workflow
 
-New API callers use `Authorization: Bearer <accessToken>` and select an organization with `X-Organization-Id`. The old `X-Api-Key` works only in Development for legacy data migration. To claim existing `admin` data locally, call `POST /api/bootstrap/code` with the operator key and `{"email":"owner@example.com"}`; the owner then registers, logs in, and posts the returned code to `/api/bootstrap/claim`. The code expires after 30 minutes and works once. The claim gives that organization a fresh 30-day trial. The OAuth callback validates a one-time state parameter and needs no API key.
+Send Authorization: Bearer <accessToken> and X-Organization-Id for organization work. Sign in with Intuit is the account entry point. The separate QBO company OAuth callback validates its own one-time state.
 
 1. `GET /api/connections/start`: receive `authorizationUrl`, visit it, and authorize a sandbox company. Intuit returns to `/oauth/callback`; then `GET /api/connections` lists connected realm IDs. Only owners and admins can start a connection.
 2. `POST /api/imports/preview` as multipart form data: `realmId`, `region` (`US` or `NonUS`), `sheetName` (`Invoices` for a multi-sheet workbook), and `file`. Optional `mappingJson` maps canonical field names to source headers; alternatively provide a saved `presetId`.

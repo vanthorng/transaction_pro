@@ -7,12 +7,10 @@ using TransactionPro.Domain;
 
 public static class ApiRoutes
 {
-    public static void MapTransactionProRoutes(this WebApplication app, IConfiguration configuration)
+    public static void MapTransactionProRoutes(this WebApplication app)
     {
-        var apiKey = configuration["Operator:ApiKey"];
-        if (string.IsNullOrWhiteSpace(apiKey)) throw new InvalidOperationException("Operator:ApiKey is required");
         app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
-        app.Use((context, next) => RequestTenant.ResolveAsync(context, next, apiKey));
+        app.Use(RequestTenant.ResolveAsync);
         MapConnections(app);
         MapImports(app);
     }

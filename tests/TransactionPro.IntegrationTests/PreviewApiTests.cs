@@ -23,10 +23,9 @@ public class PreviewApiTests
         await postgres.StartAsync();
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var client = factory.CreateClient();
-        client.DefaultRequestHeaders.Add("X-Api-Key", "test-key");
+        await IntuitTestSession.UseImportOrganizationAsync(factory, client);
         using var content = new MultipartFormDataContent();
         content.Add(new StringContent("unknown"), "realmId");
         content.Add(new StringContent("invalid-region"), "region");
@@ -43,7 +42,6 @@ public class PreviewApiTests
         {
             services.RemoveAll<IQboGateway>(); services.AddScoped<IQboGateway, FakeQbo>();
         }).UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-          .UseSetting("Operator:ApiKey", "test-key")
           .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
@@ -52,7 +50,7 @@ public class PreviewApiTests
         db.MappingPresets.Add(preset);
         await db.SaveChangesAsync();
         using var client = factory.CreateClient();
-        client.DefaultRequestHeaders.Add("X-Api-Key", "test-key");
+        await IntuitTestSession.UseImportOrganizationAsync(factory, client);
         using var content = new MultipartFormDataContent();
         content.Add(new StringContent("realm"), "realmId"); content.Add(new StringContent("US"), "region");
         content.Add(new StringContent(preset.Id.ToString()), "presetId");
@@ -76,7 +74,6 @@ public class PreviewApiTests
             services.RemoveAll<IQboGateway>();
             services.AddScoped<IQboGateway, FakeQbo>();
         }).UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-          .UseSetting("Operator:ApiKey", "test-key")
           .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
@@ -94,7 +91,7 @@ public class PreviewApiTests
         }
         using var stream = new MemoryStream(); book.SaveAs(stream);
         using var client = factory.CreateClient();
-        client.DefaultRequestHeaders.Add("X-Api-Key", "test-key");
+        await IntuitTestSession.UseImportOrganizationAsync(factory, client);
         using var content = new MultipartFormDataContent();
         content.Add(new StringContent("realm"), "realmId");
         content.Add(new StringContent("US"), "region");

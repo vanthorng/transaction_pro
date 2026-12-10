@@ -1,5 +1,7 @@
 # Intuit sign-in and subscription API design
 
+> The [Intuit-only cutover](intuit-only-cutover.md) supersedes the password, account linking, and legacy operator access described in this design.
+
 ## Intent
 
 Give an API client the flow shown in the supplied Transaction Pro screenshots: a person signs in with Intuit, reaches a subscription choice, can start a free trial, and can see active and expired subscriptions. This is this product's own workflow and data model, not a copy of Rightworks code, branding, prices, or private endpoints. Keep the existing .NET 10 API, QBO SDK integration, PostgreSQL, Scalar reference, and local Docker setup.

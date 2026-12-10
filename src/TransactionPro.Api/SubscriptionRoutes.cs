@@ -1,5 +1,4 @@
 using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using TransactionPro.Application;
 using TransactionPro.Infrastructure;
@@ -8,7 +7,7 @@ public static class SubscriptionRoutes
 {
     public static void MapSubscriptionRoutes(this WebApplication app)
     {
-        var bearer = new AuthorizeAttribute { AuthenticationSchemes = IdentityConstants.BearerScheme };
+        var bearer = new AuthorizeAttribute { AuthenticationSchemes = IntuitSignInRoutes.SessionScheme };
         app.MapGet("/api/plans", () => Results.Ok(PlanCatalog.GetAll())).WithTags("Subscriptions")
             .WithSummary("List the free trial and upcoming paid plans");
 

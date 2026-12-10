@@ -26,7 +26,6 @@ public sealed class IntuitSignInTests
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .ConfigureServices(s => s.AddHttpClient("IntuitSignIn").ConfigurePrimaryHttpMessageHandler(() => provider))
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32]))
             .UseSetting("IntuitSignIn:ClientId", "intuit-client")
             .UseSetting("IntuitSignIn:ClientSecret", "intuit-secret")
@@ -68,41 +67,9 @@ public sealed class IntuitSignInTests
         using var replay = await client.PostAsJsonAsync("/api/auth/intuit/exchange", new { code });
         Assert.Equal(HttpStatusCode.BadRequest, replay.StatusCode);
 
-        client.DefaultRequestHeaders.Authorization = null;
-        using var anonymousLink = await client.PostAsync("/api/auth/intuit/link", null);
-        Assert.Equal(HttpStatusCode.Unauthorized, anonymousLink.StatusCode);
-        provider.Subject = "migrated-owner-subject";
-        provider.Email = "existing-owner@example.test";
-        const string password = "Strong-Passw0rd!";
-        using var registration = await client.PostAsJsonAsync("/api/auth/register", new { email = provider.Email, password });
-        registration.EnsureSuccessStatusCode();
-        using var conflict = await CallbackAsync(null);
-        Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
-        using var login = await client.PostAsJsonAsync("/api/auth/login", new { email = provider.Email, password });
-        login.EnsureSuccessStatusCode();
-        using var localToken = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
-            localToken.RootElement.GetProperty("accessToken").GetString());
-        using var organization = await client.PostAsJsonAsync("/api/organizations", new { name = "Migrated firm" });
-        organization.EnsureSuccessStatusCode();
-        using var orgBody = JsonDocument.Parse(await organization.Content.ReadAsStringAsync());
-        var orgId = orgBody.RootElement.GetProperty("id").GetGuid();
-        using var scope = factory.Services.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
-        db.OrganizationSubscriptions.Add(new OrganizationSubscription { OrganizationId = orgId, PlanKey = "trial",
-            StartedAt = DateTimeOffset.UtcNow.AddDays(-40), EndsAt = DateTimeOffset.UtcNow.AddDays(-10) });
-        await db.SaveChangesAsync();
-        using var link = await client.PostAsync("/api/auth/intuit/link", null);
-        link.EnsureSuccessStatusCode();
-        using var linkBody = JsonDocument.Parse(await link.Content.ReadAsStringAsync());
-        var authorization = new Uri(linkBody.RootElement.GetProperty("authorizationUrl").GetString()!);
-        var linkParameters = QueryHelpers.ParseQuery(authorization.Query);
-        provider.Nonce = linkParameters["nonce"].ToString();
-        using var linked = await client.GetAsync($"/api/auth/intuit/callback?state={linkParameters["state"]}&code=provider-code");
-        Assert.Equal(HttpStatusCode.Redirect, linked.StatusCode);
-        Assert.Empty(linked.Headers.Location!.Fragment);
-        Assert.Equal(orgId, await db.TrialClaims.Where(x => x.ProviderSubject == provider.Subject)
-            .Select(x => x.OrganizationId).SingleAsync());
+        var refreshToken = document.RootElement.GetProperty("refreshToken").GetString();
+        using var refreshed = await client.PostAsJsonAsync("/api/auth/intuit/refresh", new { refreshToken });
+        refreshed.EnsureSuccessStatusCode();
     }
 
     private sealed class IntuitProvider : HttpMessageHandler
@@ -156,7 +123,6 @@ public sealed class IntuitSignInTests
         await postgres.StartAsync();
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32]))
             .UseSetting("IntuitSignIn:ClientId", "intuit-client")
             .UseSetting("IntuitSignIn:ClientSecret", "intuit-secret")
@@ -188,7 +154,6 @@ public sealed class IntuitSignInTests
         await postgres.StartAsync();
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32]))
             .UseSetting("IntuitSignIn:ClientId", "intuit-client")
             .UseSetting("IntuitSignIn:ClientSecret", "intuit-secret"));
@@ -196,5 +161,10 @@ public sealed class IntuitSignInTests
         using var response = await client.GetAsync("/api/auth/intuit/start");
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         Assert.Contains("intuit_signin_unavailable", await response.Content.ReadAsStringAsync());
+        foreach (var path in new[] { "/api/auth/register", "/api/auth/login", "/api/auth/forgotPassword", "/api/auth/intuit/link" })
+        {
+            using var retired = await client.PostAsJsonAsync(path, new { email = "person@example.test", password = "Sample-password-112!" });
+            Assert.Equal(HttpStatusCode.NotFound, retired.StatusCode);
+        }
     }
 }

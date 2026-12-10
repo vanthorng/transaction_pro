@@ -24,15 +24,9 @@ public sealed class ExportApiTests
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .ConfigureServices(services => { services.RemoveAll<IExportGateway>(); services.AddScoped<IExportGateway, FakeExportGateway>(); })
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var client = factory.CreateClient();
-        using var register = await client.PostAsJsonAsync("/api/auth/register", new { email = "export@example.com", password = "Strong-Passw0rd!" });
-        register.EnsureSuccessStatusCode();
-        using var login = await client.PostAsJsonAsync("/api/auth/login", new { email = "export@example.com", password = "Strong-Passw0rd!" });
-        login.EnsureSuccessStatusCode();
-        using var token = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.RootElement.GetProperty("accessToken").GetString());
+        await IntuitTestSession.AuthorizeAsync(factory, client, "export@example.com");
         using var created = await client.PostAsJsonAsync("/api/organizations", new { name = "Export org" });
         using var body = JsonDocument.Parse(await created.Content.ReadAsStringAsync());
         var orgId = body.RootElement.GetProperty("id").GetGuid();
@@ -43,7 +37,7 @@ public sealed class ExportApiTests
             await db.SaveChangesAsync();
         }
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
-        await ActivateTrialAsync(factory, client, "export@example.com", "export-subject");
+        using (var trial = await client.PostAsync("/api/subscriptions/trial", null)) trial.EnsureSuccessStatusCode();
         using var response = await client.PostAsJsonAsync("/api/exports", new { realmId = "export-realm", entity = "Customer", fields = new[] { "DisplayName", "Id" } });
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
@@ -65,14 +59,9 @@ public sealed class ExportApiTests
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .ConfigureServices(services => { services.RemoveAll<IExportGateway>(); services.AddScoped<IExportGateway, FakeExportGateway>(); })
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var client = factory.CreateClient();
-        using var register = await client.PostAsJsonAsync("/api/auth/register", new { email = "schedule@example.com", password = "Strong-Passw0rd!" });
-        register.EnsureSuccessStatusCode();
-        using var login = await client.PostAsJsonAsync("/api/auth/login", new { email = "schedule@example.com", password = "Strong-Passw0rd!" });
-        using var token = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.RootElement.GetProperty("accessToken").GetString());
+        await IntuitTestSession.AuthorizeAsync(factory, client, "schedule@example.com");
         using var created = await client.PostAsJsonAsync("/api/organizations", new { name = "Schedule org" });
         using var body = JsonDocument.Parse(await created.Content.ReadAsStringAsync());
         var orgId = body.RootElement.GetProperty("id").GetGuid();
@@ -83,7 +72,7 @@ public sealed class ExportApiTests
             await db.SaveChangesAsync();
         }
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
-        await ActivateTrialAsync(factory, client, "schedule@example.com", "schedule-subject");
+        using (var trial = await client.PostAsync("/api/subscriptions/trial", null)) trial.EnsureSuccessStatusCode();
         using var scheduled = await client.PostAsJsonAsync("/api/schedules", new
         {
             realmId = "schedule-realm", entity = "Customer", fields = new[] { "Id", "DisplayName" },
@@ -113,7 +102,6 @@ public sealed class ExportApiTests
         await postgres.StartAsync();
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         Guid jobId;
         Guid directJobId;
@@ -157,7 +145,6 @@ public sealed class ExportApiTests
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .ConfigureServices(services => { services.RemoveAll<IExportGateway>(); services.AddScoped<IExportGateway, FakeExportGateway>(); })
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         Guid jobId;
         using (var scope = factory.Services.CreateScope())
@@ -191,19 +178,6 @@ public sealed class ExportApiTests
             if (job?.Status == "Failed") { error = job.Error; break; }
         }
         Assert.Equal("company_access_removed", error);
-    }
-
-    private static async Task ActivateTrialAsync(WebApplicationFactory<Program> factory, HttpClient client, string email, string subject)
-    {
-        using (var scope = factory.Services.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
-            var userId = await db.Users.Where(x => x.Email == email).Select(x => x.Id).SingleAsync();
-            db.UserLogins.Add(new IdentityUserLogin<Guid> { UserId = userId, LoginProvider = "Intuit", ProviderKey = subject, ProviderDisplayName = "Intuit" });
-            await db.SaveChangesAsync();
-        }
-        using var response = await client.PostAsync("/api/subscriptions/trial", null);
-        response.EnsureSuccessStatusCode();
     }
 
     private sealed class FakeExportGateway : IExportGateway

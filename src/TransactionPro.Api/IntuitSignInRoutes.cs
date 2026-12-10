@@ -1,10 +1,10 @@
-using System.Security.Claims;
+
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.BearerToken;
 using Microsoft.AspNetCore.Identity;
-using Microsoft.AspNetCore.WebUtilities;
+
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -12,6 +12,7 @@ using TransactionPro.Infrastructure;
 
 public static class IntuitSignInRoutes
 {
+    public const string SessionScheme = "TransactionPro.Intuit";
     private const string BrowserCookie = "__Host-transactionpro-intuit";
     private static CookieOptions BrowserOptions() => new()
     {
@@ -24,19 +25,9 @@ public static class IntuitSignInRoutes
         routes.MapGet("/start", async (HttpContext context, IntuitSignInService service, IntuitSignInOptions options, CancellationToken ct) =>
         {
             if (!options.IsConfigured) return Results.Json(new { error = "intuit_signin_unavailable" }, statusCode: 503);
-            var url = await BeginAsync(context, service, null, ct);
+            var url = await BeginAsync(context, service, ct);
             return Results.Redirect(url.ToString());
         }).WithSummary("Start Sign in with Intuit without QBO Accounting access");
-
-        routes.MapPost("/link", async (HttpContext context, IntuitSignInService service, IntuitSignInOptions options, CancellationToken ct) =>
-        {
-            if (!Guid.TryParse(context.User.FindFirstValue(ClaimTypes.NameIdentifier), out var userId))
-                return Results.Unauthorized();
-            if (!options.IsConfigured) return Results.Json(new { error = "intuit_signin_unavailable" }, statusCode: 503);
-            return Results.Ok(new { authorizationUrl = await BeginAsync(context, service, userId, ct) });
-        }).RequireAuthorization(new Microsoft.AspNetCore.Authorization.AuthorizeAttribute
-            { AuthenticationSchemes = IdentityConstants.BearerScheme })
-            .RequireCors("IntuitClient").WithSummary("Link Intuit to the currently authenticated account");
 
         routes.MapGet("/callback", async (string? state, string? code, HttpContext context,
             IntuitSignInService service, IntuitSignInOptions options, CancellationToken ct) =>
@@ -50,9 +41,7 @@ public static class IntuitSignInRoutes
             try
             {
                 var handoff = await service.CompleteAsync(state, code, browser, ct);
-                var url = handoff is null ? QueryHelpers.AddQueryString(options.ClientSubscriptionUrl, "linked", "true")
-                    : options.ClientSubscriptionUrl + "#code=" + handoff;
-                return Results.Redirect(url);
+                return Results.Redirect(options.ClientSubscriptionUrl + "#code=" + handoff);
             }
             catch (IntuitSignInException ex)
             {
@@ -77,33 +66,55 @@ public static class IntuitSignInRoutes
             DoNotCache(context);
             var user = request.Code is { Length: 64 } ? await service.RedeemAsync(request.Code, ct) : null;
             if (user is null) return Results.BadRequest(new { error = "invalid_signin_code" });
-            if (!await signIn.CanSignInAsync(user) || await users.IsLockedOutAsync(user) || await users.GetTwoFactorEnabledAsync(user))
+            if (!await signIn.CanSignInAsync(user) || await users.IsLockedOutAsync(user) ||
+                !await db.UserLogins.AnyAsync(x => x.UserId == user.Id && x.LoginProvider == "Intuit", ct))
                 return Results.Json(new { error = "intuit_signin_restricted" }, statusCode: 403);
-            var ids = await db.Memberships.Where(x => x.UserId == user.Id).Select(x => x.OrganizationId).OrderBy(x => x).ToListAsync(ct);
-            var active = ids.Count > 0 && await SubscriptionStore.ActiveTrials(db, DateTimeOffset.UtcNow)
-                .AnyAsync(x => ids.Contains(x.OrganizationId), ct);
-            var principal = await signIn.CreateUserPrincipalAsync(user);
-            var scheme = IdentityConstants.BearerScheme;
-            var settings = tokens.Get(scheme);
-            var now = (settings.TimeProvider ?? TimeProvider.System).GetUtcNow();
-            return Results.Ok(new
-            {
-                tokenType = "Bearer",
-                accessToken = settings.BearerTokenProtector.Protect(new AuthenticationTicket(principal,
-                    new AuthenticationProperties { ExpiresUtc = now + settings.BearerTokenExpiration }, scheme + ":AccessToken")),
-                expiresIn = (long)settings.BearerTokenExpiration.TotalSeconds,
-                refreshToken = settings.RefreshTokenProtector.Protect(new AuthenticationTicket(principal,
-                    new AuthenticationProperties { ExpiresUtc = now + settings.RefreshTokenExpiration }, scheme + ":RefreshToken")),
-                nextAction = ids.Count == 0 ? "ChooseOrganization" : active ? "OpenApp" : "ChooseSubscription",
-                organizationIds = ids
-            });
+            return await IssueSessionAsync(user, signIn, db, tokens.Get(SessionScheme), ct);
         }).RequireCors("IntuitClient").WithSummary("Exchange the one-time sign-in code for API credentials");
+
+        routes.MapPost("/refresh", async (RefreshRequest request, HttpContext context, SignInManager<AppUser> signIn,
+            UserManager<AppUser> users, ImportDbContext db, IOptionsMonitor<BearerTokenOptions> tokens, CancellationToken ct) =>
+        {
+            DoNotCache(context);
+            var settings = tokens.Get(SessionScheme);
+            var now = (settings.TimeProvider ?? TimeProvider.System).GetUtcNow();
+            var ticket = request.RefreshToken is { Length: > 0 and <= 8192 }
+                ? settings.RefreshTokenProtector.Unprotect(request.RefreshToken) : null;
+            if (ticket?.Properties.ExpiresUtc is not { } expires || expires <= now) return Results.Unauthorized();
+            var user = await signIn.ValidateSecurityStampAsync(ticket.Principal);
+            if (user is null || !await signIn.CanSignInAsync(user) || await users.IsLockedOutAsync(user) ||
+                !await db.UserLogins.AnyAsync(x => x.UserId == user.Id && x.LoginProvider == "Intuit", ct))
+                return Results.Unauthorized();
+            return await IssueSessionAsync(user, signIn, db, settings, ct);
+        }).RequireCors("IntuitClient").WithSummary("Refresh a session created by Sign in with Intuit");
     }
 
-    private static async Task<Uri> BeginAsync(HttpContext context, IntuitSignInService service, Guid? linker, CancellationToken ct)
+    private static async Task<IResult> IssueSessionAsync(AppUser user, SignInManager<AppUser> signIn, ImportDbContext db,
+        BearerTokenOptions settings, CancellationToken ct)
+    {
+        var ids = await db.Memberships.Where(x => x.UserId == user.Id).Select(x => x.OrganizationId).OrderBy(x => x).ToListAsync(ct);
+        var active = ids.Count > 0 && await SubscriptionStore.ActiveTrials(db, DateTimeOffset.UtcNow)
+            .AnyAsync(x => ids.Contains(x.OrganizationId), ct);
+        var principal = await signIn.CreateUserPrincipalAsync(user);
+        var scheme = SessionScheme;
+        var now = (settings.TimeProvider ?? TimeProvider.System).GetUtcNow();
+        return Results.Ok(new
+        {
+            tokenType = "Bearer",
+            accessToken = settings.BearerTokenProtector.Protect(new AuthenticationTicket(principal,
+                new AuthenticationProperties { ExpiresUtc = now + settings.BearerTokenExpiration }, scheme + ":AccessToken")),
+            expiresIn = (long)settings.BearerTokenExpiration.TotalSeconds,
+            refreshToken = settings.RefreshTokenProtector.Protect(new AuthenticationTicket(principal,
+                new AuthenticationProperties { ExpiresUtc = now + settings.RefreshTokenExpiration }, scheme + ":RefreshToken")),
+            nextAction = ids.Count == 0 ? "ChooseOrganization" : active ? "OpenApp" : "ChooseSubscription",
+            organizationIds = ids
+        });
+    }
+
+    private static async Task<Uri> BeginAsync(HttpContext context, IntuitSignInService service, CancellationToken ct)
     {
         var browser = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        var url = await service.BeginAsync(browser, linker, ct);
+        var url = await service.BeginAsync(browser, ct);
         context.Response.Cookies.Append(BrowserCookie, browser, BrowserOptions());
         DoNotCache(context);
         return url;
@@ -116,4 +127,5 @@ public static class IntuitSignInRoutes
     }
 
     public sealed record ExchangeRequest(string? Code);
+    public sealed record RefreshRequest(string? RefreshToken);
 }

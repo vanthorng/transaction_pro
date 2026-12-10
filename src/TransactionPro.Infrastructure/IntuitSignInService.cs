@@ -31,14 +31,14 @@ public sealed class IntuitSignInService(ImportDbContext db, IntuitSignInOptions 
 {
     private const string AuthorizationEndpoint = "https://appcenter.intuit.com/connect/oauth2";
 
-    public async Task<Uri> BeginAsync(string browser, Guid? linkingUserId, CancellationToken ct)
+    public async Task<Uri> BeginAsync(string browser, CancellationToken ct)
     {
         if (!options.IsConfigured) throw new InvalidOperationException("intuit_signin_unavailable");
         var state = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         db.IntuitSignInStates.Add(new IntuitSignInState
         {
-            StateHash = Hash(state + ":" + browser), NonceHash = Hash(nonce), LinkingUserId = linkingUserId,
+            StateHash = Hash(state + ":" + browser), NonceHash = Hash(nonce),
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(10)
         });
         await db.SaveChangesAsync(ct);
@@ -46,7 +46,7 @@ public sealed class IntuitSignInService(ImportDbContext db, IntuitSignInOptions 
         return new Uri($"{AuthorizationEndpoint}?{query}");
     }
 
-    public async Task<string?> CompleteAsync(string state, string code, string browser, CancellationToken ct)
+    public async Task<string> CompleteAsync(string state, string code, string browser, CancellationToken ct)
     {
         var hash = Hash(state + ":" + browser);
         var now = DateTimeOffset.UtcNow;
@@ -93,7 +93,7 @@ public sealed class IntuitSignInService(ImportDbContext db, IntuitSignInOptions 
         var subject = jwt.Subject;
         var linked = await users.FindByLoginAsync("Intuit", subject);
         string? email = null;
-        if (linked is null && pending.LinkingUserId is null)
+        if (linked is null)
         {
             if (jwt.TryGetPayloadValue<bool>("email_verified", out var verified) && verified)
                 jwt.TryGetPayloadValue("email", out email);
@@ -114,27 +114,6 @@ public sealed class IntuitSignInService(ImportDbContext db, IntuitSignInOptions 
         }
 
         await using var tx = await db.Database.BeginTransactionAsync(ct);
-        if (pending.LinkingUserId is Guid linker)
-        {
-            var owner = await users.FindByIdAsync(linker.ToString()) ?? throw new IntuitSignInException("invalid_signin_state");
-            await db.Database.ExecuteSqlInterpolatedAsync($"""SELECT 1 FROM "AspNetUsers" WHERE "Id" = {linker} FOR UPDATE""", ct);
-            if ((linked is not null && linked.Id != linker) ||
-                (await users.GetLoginsAsync(owner)).Any(x => x.LoginProvider == "Intuit" && x.ProviderKey != subject))
-                throw new IntuitSignInException("intuit_account_conflict");
-            if (linked is null && !(await users.AddLoginAsync(owner, new UserLoginInfo("Intuit", subject, "Intuit"))).Succeeded)
-                throw new IntuitSignInException("intuit_account_conflict");
-            var migrated = await db.OrganizationSubscriptions.Where(x => x.PlanKey == "trial" && x.CreatedByUserId == null &&
-                db.Memberships.Any(m => m.OrganizationId == x.OrganizationId && m.UserId == linker && m.Role == "Owner"))
-                .OrderBy(x => x.StartedAt).Select(x => (Guid?)x.OrganizationId).FirstOrDefaultAsync(ct);
-            if (migrated is Guid organizationId)
-                await db.Database.ExecuteSqlInterpolatedAsync($"""
-                    INSERT INTO "TrialClaims" ("ProviderSubject", "OrganizationId", "UserId")
-                    VALUES ({subject}, {organizationId}, {linker}) ON CONFLICT ("ProviderSubject") DO NOTHING
-                    """, ct);
-            await tx.CommitAsync(ct);
-            return null;
-        }
-
         if (linked is null)
         {
             if (await users.FindByNameAsync(email!) is not null ||

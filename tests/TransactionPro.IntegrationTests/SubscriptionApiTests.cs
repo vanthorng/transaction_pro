@@ -215,7 +215,6 @@ public sealed class SubscriptionApiTests
             await postgres.StartAsync();
             var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
                 .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-                .UseSetting("Operator:ApiKey", "test-key")
                 .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
             _ = factory.CreateClient();
             return new ApiHarness(postgres, factory);
@@ -224,12 +223,7 @@ public sealed class SubscriptionApiTests
         public async Task<HttpClient> CreateUserAsync(string email)
         {
             var client = Factory.CreateClient();
-            using var register = await client.PostAsJsonAsync("/api/auth/register", new { email, password = "Strong-Passw0rd!" });
-            register.EnsureSuccessStatusCode();
-            using var login = await client.PostAsJsonAsync("/api/auth/login", new { email, password = "Strong-Passw0rd!" });
-            login.EnsureSuccessStatusCode();
-            using var body = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", body.RootElement.GetProperty("accessToken").GetString());
+            await IntuitTestSession.AuthorizeAsync(Factory, client, email);
             return client;
         }
 
@@ -246,6 +240,7 @@ public sealed class SubscriptionApiTests
             using var scope = Factory.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
             var id = await db.Users.Where(x => x.Email == email).Select(x => x.Id).SingleAsync();
+            await db.UserLogins.Where(x => x.UserId == id && x.LoginProvider == "Intuit").ExecuteDeleteAsync();
             db.UserLogins.Add(new IdentityUserLogin<Guid> { UserId = id, LoginProvider = "Intuit", ProviderKey = subject, ProviderDisplayName = "Intuit" });
             await db.SaveChangesAsync();
         }

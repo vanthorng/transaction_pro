@@ -20,18 +20,12 @@ public sealed class OrganizationApiTests
         await postgres.StartAsync();
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var client = factory.CreateClient();
         using var denied = await client.GetAsync("/api/organizations");
         Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
 
-        using var register = await client.PostAsJsonAsync("/api/auth/register", new { email = "owner@example.com", password = "Strong-Passw0rd!" });
-        Assert.True(register.IsSuccessStatusCode);
-        using var login = await client.PostAsJsonAsync("/api/auth/login", new { email = "owner@example.com", password = "Strong-Passw0rd!" });
-        login.EnsureSuccessStatusCode();
-        using var tokenBody = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokenBody.RootElement.GetProperty("accessToken").GetString());
+        await IntuitTestSession.AuthorizeAsync(factory, client, "owner@example.com");
 
         using var created = await client.PostAsJsonAsync("/api/organizations", new { name = "Acme" });
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
@@ -56,15 +50,9 @@ public sealed class OrganizationApiTests
         await postgres.StartAsync();
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var client = factory.CreateClient();
-        using var register = await client.PostAsJsonAsync("/api/auth/register", new { email = "owner2@example.com", password = "Strong-Passw0rd!" });
-        register.EnsureSuccessStatusCode();
-        using var login = await client.PostAsJsonAsync("/api/auth/login", new { email = "owner2@example.com", password = "Strong-Passw0rd!" });
-        login.EnsureSuccessStatusCode();
-        using var tokenBody = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokenBody.RootElement.GetProperty("accessToken").GetString());
+        await IntuitTestSession.AuthorizeAsync(factory, client, "owner2@example.com");
         using var first = await client.PostAsJsonAsync("/api/organizations", new { name = "First" });
         using var second = await client.PostAsJsonAsync("/api/organizations", new { name = "Second" });
         first.EnsureSuccessStatusCode(); second.EnsureSuccessStatusCode();
@@ -113,15 +101,9 @@ public sealed class OrganizationApiTests
         await postgres.StartAsync();
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var client = factory.CreateClient();
-        using var register = await client.PostAsJsonAsync("/api/auth/register", new { email = "expired@example.com", password = "Strong-Passw0rd!" });
-        register.EnsureSuccessStatusCode();
-        using var login = await client.PostAsJsonAsync("/api/auth/login", new { email = "expired@example.com", password = "Strong-Passw0rd!" });
-        login.EnsureSuccessStatusCode();
-        using var tokenBody = JsonDocument.Parse(await login.Content.ReadAsStringAsync());
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokenBody.RootElement.GetProperty("accessToken").GetString());
+        await IntuitTestSession.AuthorizeAsync(factory, client, "expired@example.com");
         using var created = await client.PostAsJsonAsync("/api/organizations", new { name = "Expired" });
         created.EnsureSuccessStatusCode();
         using var body = JsonDocument.Parse(await created.Content.ReadAsStringAsync());
@@ -150,17 +132,10 @@ public sealed class OrganizationApiTests
         await postgres.StartAsync();
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var client = factory.CreateClient();
-        foreach (var email in new[] { "owner3@example.com", "member3@example.com" })
-        {
-            using var registered = await client.PostAsJsonAsync("/api/auth/register", new { email, password = "Strong-Passw0rd!" });
-            registered.EnsureSuccessStatusCode();
-        }
-        using var ownerLogin = await client.PostAsJsonAsync("/api/auth/login", new { email = "owner3@example.com", password = "Strong-Passw0rd!" });
-        using var ownerToken = JsonDocument.Parse(await ownerLogin.Content.ReadAsStringAsync());
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", ownerToken.RootElement.GetProperty("accessToken").GetString());
+        var memberToken = await IntuitTestSession.AuthorizeAsync(factory, client, "member3@example.com");
+        var ownerToken = await IntuitTestSession.AuthorizeAsync(factory, client, "owner3@example.com");
         using var created = await client.PostAsJsonAsync("/api/organizations", new { name = "Shared" });
         using var createdBody = JsonDocument.Parse(await created.Content.ReadAsStringAsync());
         var orgId = createdBody.RootElement.GetProperty("id").GetGuid();
@@ -176,9 +151,9 @@ public sealed class OrganizationApiTests
         Assert.Equal(HttpStatusCode.Created, invited.StatusCode);
         using var inviteBody = JsonDocument.Parse(await invited.Content.ReadAsStringAsync());
         var code = inviteBody.RootElement.GetProperty("code").GetString();
-        using var memberLogin = await client.PostAsJsonAsync("/api/auth/login", new { email = "member3@example.com", password = "Strong-Passw0rd!" });
-        using var memberToken = JsonDocument.Parse(await memberLogin.Content.ReadAsStringAsync());
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", memberToken.RootElement.GetProperty("accessToken").GetString());
+        using var wrongEmail = await client.PostAsJsonAsync("/api/invitations/accept", new { code });
+        Assert.Equal(HttpStatusCode.BadRequest, wrongEmail.StatusCode);
+        client.DefaultRequestHeaders.Authorization = memberToken;
         using var accepted = await client.PostAsJsonAsync("/api/invitations/accept", new { code });
         Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
         using var replay = await client.PostAsJsonAsync("/api/invitations/accept", new { code });
@@ -190,13 +165,13 @@ public sealed class OrganizationApiTests
         Assert.Equal(HttpStatusCode.Forbidden, startDenied.StatusCode);
         using var forbiddenGrant = await client.PostAsJsonAsync("/api/companies/restricted/grants", new { userId = memberId });
         Assert.Equal(HttpStatusCode.Forbidden, forbiddenGrant.StatusCode);
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", ownerToken.RootElement.GetProperty("accessToken").GetString());
+        client.DefaultRequestHeaders.Authorization = ownerToken;
         using var granted = await client.PostAsJsonAsync("/api/companies/restricted/grants", new { userId = memberId });
         Assert.Equal(HttpStatusCode.Created, granted.StatusCode);
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", memberToken.RootElement.GetProperty("accessToken").GetString());
+        client.DefaultRequestHeaders.Authorization = memberToken;
         using var allowed = await client.GetAsync("/api/mappings?realmId=restricted");
         Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", ownerToken.RootElement.GetProperty("accessToken").GetString());
+        client.DefaultRequestHeaders.Authorization = ownerToken;
         using var transferred = await client.PostAsJsonAsync($"/api/organizations/{orgId}/transfer-owner", new { userId = memberId });
         Assert.Equal(HttpStatusCode.OK, transferred.StatusCode);
         using var members = await client.GetAsync($"/api/organizations/{orgId}/members");

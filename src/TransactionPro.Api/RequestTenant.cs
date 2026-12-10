@@ -1,6 +1,4 @@
 using System.Security.Claims;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.EntityFrameworkCore;
 using TransactionPro.Infrastructure;
 
@@ -32,13 +30,12 @@ public sealed class RequestTenant
         return CanManageCompanies || await db.CompanyGrants.AnyAsync(x => x.OrganizationId == OrganizationId && x.UserId == UserId && x.RealmId == realmId, ct);
     }
 
-    public static async Task ResolveAsync(HttpContext context, RequestDelegate next, string apiKey)
+    public static async Task ResolveAsync(HttpContext context, RequestDelegate next)
     {
         if (!context.Request.Path.StartsWithSegments("/api") ||
             context.Request.Path.StartsWithSegments("/api/auth") ||
             string.Equals(context.Request.Path.Value?.TrimEnd('/'), "/api/plans", StringComparison.OrdinalIgnoreCase) ||
             context.Request.Path.StartsWithSegments("/api/invitations") ||
-            context.Request.Path.StartsWithSegments("/api/bootstrap") ||
             context.Request.Path.StartsWithSegments("/api/organizations"))
         {
             await next(context);
@@ -69,16 +66,6 @@ public sealed class RequestTenant
                     return;
                 }
             }
-        }
-        else if (context.RequestServices.GetRequiredService<IWebHostEnvironment>().IsDevelopment())
-        {
-            var supplied = Encoding.UTF8.GetBytes(context.Request.Headers["X-Api-Key"].ToString());
-            var expected = Encoding.UTF8.GetBytes(apiKey);
-            if (supplied.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(supplied, expected))
-            { context.Response.StatusCode = 401; return; }
-            var db = context.RequestServices.GetRequiredService<ImportDbContext>();
-            if (await db.Organizations.AnyAsync(x => x.Id == TenantIds.Legacy && x.IsClaimed, context.RequestAborted))
-            { context.Response.StatusCode = 403; await context.Response.WriteAsJsonAsync(new { error = "legacy_operator_retired" }); return; }
         }
         else { context.Response.StatusCode = 401; return; }
 

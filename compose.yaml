@@ -26,7 +26,6 @@ services:
       ASPNETCORE_ENVIRONMENT: Development
       ConnectionStrings__Postgres: Host=db;Port=5432;Database=transaction_pro;Username=postgres
       ConnectionStrings__PostgresPassword: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-      Operator__ApiKey: ${OPERATOR_API_KEY:?Set OPERATOR_API_KEY in .env}
       Qbo__ClientId: ${QBO_CLIENT_ID:?Set QBO_CLIENT_ID in .env}
       Qbo__ClientSecret: ${QBO_CLIENT_SECRET:?Set QBO_CLIENT_SECRET in .env}
       Qbo__RedirectUri: http://localhost:5000/oauth/callback

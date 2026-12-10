@@ -14,8 +14,6 @@ if (builder.Configuration["ConnectionStrings:PostgresPassword"] is { } postgresP
     var connection = new NpgsqlConnectionStringBuilder(connectionString) { Password = postgresPassword };
     connectionString = connection.ConnectionString;
 }
-if (string.IsNullOrWhiteSpace(builder.Configuration["Operator:ApiKey"]))
-    throw new InvalidOperationException("Operator:ApiKey is required");
 var qboOptions = builder.Configuration.GetSection("Qbo").Get<QboOptions>() ?? new QboOptions();
 var tokenCipher = new TokenCipher(qboOptions);
 var intuitSignInOptions = builder.Configuration.GetSection("IntuitSignIn").Get<IntuitSignInOptions>() ?? new IntuitSignInOptions();
@@ -33,9 +31,9 @@ builder.Services.AddRateLimiter(rate =>
 });
 builder.Services.AddScoped<RequestTenant>();
 builder.Services.AddScoped<SubscriptionStore>();
-builder.Services.AddIdentityApiEndpoints<AppUser>()
+builder.Services.AddAuthentication(IntuitSignInRoutes.SessionScheme).AddBearerToken(IntuitSignInRoutes.SessionScheme);
+builder.Services.AddIdentityCore<AppUser>().AddSignInManager()
     .AddEntityFrameworkStores<ImportDbContext>();
-builder.Services.AddSingleton<IEmailSender<AppUser>, DevelopmentEmailSender>();
 builder.Services.AddSingleton(qboOptions);
 builder.Services.AddSingleton(tokenCipher);
 builder.Services.AddSingleton(intuitSignInOptions);
@@ -78,15 +76,13 @@ app.UseCors();
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
-app.MapGroup("/api/auth").MapIdentityApi<AppUser>();
 app.MapIntuitSignInRoutes();
 app.MapSubscriptionRoutes();
 app.MapOrganizationRoutes();
-app.MapBootstrapRoutes(builder.Configuration);
 app.MapCompanyRoutes();
 app.MapExportRoutes();
 app.MapExportScheduleRoutes();
-app.MapTransactionProRoutes(builder.Configuration);
+app.MapTransactionProRoutes();
 app.Run();
 
 public partial class Program { }

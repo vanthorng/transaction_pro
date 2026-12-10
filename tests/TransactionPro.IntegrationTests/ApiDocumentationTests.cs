@@ -8,14 +8,13 @@ namespace TransactionPro.IntegrationTests;
 public sealed class ApiDocumentationTests
 {
     [Fact]
-    public async Task DevelopmentReferenceDocumentsApiKeyAndInvoiceUpload()
+    public async Task DevelopmentReferenceDocumentsIntuitAndInvoiceUpload()
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
             .UseEnvironment("Development")
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-            .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var client = factory.CreateClient();
         using var reference = await client.GetAsync("/scalar/v1");
@@ -34,12 +33,12 @@ public sealed class ApiDocumentationTests
         Assert.Equal("binary", file.GetProperty("format").GetString());
         Assert.True(properties.TryGetProperty("realmId", out _));
         Assert.True(properties.TryGetProperty("region", out _));
-        var security = document.RootElement.GetProperty("components").GetProperty("securitySchemes").GetProperty("ApiKey");
-        Assert.Equal("X-Api-Key", security.GetProperty("name").GetString());
+        Assert.False(document.RootElement.GetProperty("components").GetProperty("securitySchemes").TryGetProperty("ApiKey", out _));
         var bearer = document.RootElement.GetProperty("components").GetProperty("securitySchemes").GetProperty("Bearer");
         Assert.Equal("bearer", bearer.GetProperty("scheme").GetString());
         Assert.True(preview.GetProperty("security").GetArrayLength() > 0);
-        Assert.False(paths.GetProperty("/api/auth/register").GetProperty("post").TryGetProperty("security", out _));
+        Assert.False(paths.TryGetProperty("/api/auth/register", out _));
+        Assert.True(paths.TryGetProperty("/api/auth/intuit/start", out _));
         Assert.False(paths.GetProperty("/oauth/callback").GetProperty("get").TryGetProperty("security", out _));
     }
 }

@@ -80,7 +80,7 @@ public static class OrganizationRoutes
         }).WithSummary("Add an existing registered user to an organization");
 
         group.MapPost("/{organizationId:guid}/invitations", async (Guid organizationId, AddMemberRequest request,
-            ClaimsPrincipal user, ImportDbContext db, CancellationToken ct) =>
+            ClaimsPrincipal user, ImportDbContext db, IntuitSignInOptions signIn, CancellationToken ct) =>
         {
             if (!Guid.TryParse(user.FindFirstValue(ClaimTypes.NameIdentifier), out var actorId)) return Results.Unauthorized();
             var actor = await db.Memberships.SingleOrDefaultAsync(x => x.OrganizationId == organizationId && x.UserId == actorId, ct);
@@ -97,8 +97,9 @@ public static class OrganizationRoutes
             };
             db.Invitations.Add(invite);
             await db.SaveChangesAsync(ct);
+            var invitationUrl = signIn.IsConfigured ? signIn.ClientSubscriptionUrl + "#invite=" + code : null;
             return Results.Created($"/api/organizations/{organizationId}/invitations/{invite.Id}",
-                new { invite.Id, invite.ExpiresAt, code });
+                new { invite.Id, invite.ExpiresAt, code, invitationUrl });
         }).WithSummary("Create a single-use invitation code for a member");
 
         group.MapDelete("/{organizationId:guid}/members/{memberId:guid}", async (Guid organizationId, Guid memberId,
@@ -144,7 +145,9 @@ public static class OrganizationRoutes
             if (!Guid.TryParse(user.FindFirstValue(ClaimTypes.NameIdentifier), out var userId) ||
                 string.IsNullOrWhiteSpace(request.Code)) return Results.BadRequest();
             var current = await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Id == userId, ct);
-            if (current?.NormalizedEmail is null) return Results.Unauthorized();
+            if (current?.NormalizedEmail is null || !current.EmailConfirmed ||
+                !await db.UserLogins.AnyAsync(x => x.UserId == userId && x.LoginProvider == "Intuit", ct))
+                return Results.Forbid();
             var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(request.Code.Trim())));
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
             var invitation = await db.Invitations.AsNoTracking().SingleOrDefaultAsync(x => x.CodeHash == hash, ct);
@@ -167,10 +170,3 @@ public sealed record CreateOrganizationRequest(string? Name);
 public sealed record AddMemberRequest(string? Email, string? Role);
 public sealed record AcceptInvitationRequest(string? Code);
 public sealed record TransferOwnerRequest(Guid UserId);
-
-public sealed class DevelopmentEmailSender : IEmailSender<AppUser>
-{
-    public Task SendConfirmationLinkAsync(AppUser user, string email, string confirmationLink) => Task.CompletedTask;
-    public Task SendPasswordResetLinkAsync(AppUser user, string email, string resetLink) => Task.CompletedTask;
-    public Task SendPasswordResetCodeAsync(AppUser user, string email, string resetCode) => Task.CompletedTask;
-}
