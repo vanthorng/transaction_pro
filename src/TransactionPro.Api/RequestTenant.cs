@@ -71,6 +71,9 @@ public sealed class RequestTenant
             var expected = Encoding.UTF8.GetBytes(apiKey);
             if (supplied.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(supplied, expected))
             { context.Response.StatusCode = 401; return; }
+            var db = context.RequestServices.GetRequiredService<ImportDbContext>();
+            if (await db.Organizations.AnyAsync(x => x.Id == TenantIds.Legacy && x.IsClaimed, context.RequestAborted))
+            { context.Response.StatusCode = 403; await context.Response.WriteAsJsonAsync(new { error = "legacy_operator_retired" }); return; }
         }
         else { context.Response.StatusCode = 401; return; }
 

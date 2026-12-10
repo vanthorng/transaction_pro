@@ -112,6 +112,7 @@ public sealed class ExportApiTests
             .UseSetting("Operator:ApiKey", "test-key")
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         Guid jobId;
+        Guid directJobId;
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
@@ -121,8 +122,15 @@ public sealed class ExportApiTests
                 Status = "Running", ClaimedAt = DateTimeOffset.UtcNow.AddMinutes(-31)
             };
             db.ExportJobs.Add(job);
+            var directJob = new ExportJob
+            {
+                OrganizationId = TenantIds.Legacy, RealmId = "old", Entity = "Customer",
+                Status = "Running", CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-31)
+            };
+            db.ExportJobs.Add(directJob);
             await db.SaveChangesAsync();
             jobId = job.Id;
+            directJobId = directJob.Id;
         }
         var failed = false;
         for (var i = 0; i < 20; i++)
@@ -130,10 +138,55 @@ public sealed class ExportApiTests
             await Task.Delay(500);
             using var scope = factory.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
-            failed = (await db.ExportJobs.FindAsync(jobId))?.Status == "Failed";
+            failed = (await db.ExportJobs.FindAsync(jobId))?.Status == "Failed" &&
+                (await db.ExportJobs.FindAsync(directJobId))?.Status == "Failed";
             if (failed) break;
         }
         Assert.True(failed);
+    }
+
+    [Fact]
+    public async Task QueuedScheduleDoesNotExportAfterCreatorLosesAccess()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
+            .ConfigureServices(services => { services.RemoveAll<IExportGateway>(); services.AddScoped<IExportGateway, FakeExportGateway>(); })
+            .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Operator:ApiKey", "test-key")
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        Guid jobId;
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            db.RealmConnections.Add(new RealmConnection { RealmId = "revoked", OperatorId = "admin" });
+            var schedule = new ExportSchedule
+            {
+                OrganizationId = TenantIds.Legacy, CreatedByUserId = Guid.NewGuid(),
+                RealmId = "revoked", Entity = "Customer", FieldsJson = "[\"Id\"]",
+                Active = false, NextRunAt = DateTimeOffset.UtcNow.AddHours(1)
+            };
+            db.ExportSchedules.Add(schedule);
+            var job = new ExportJob
+            {
+                OrganizationId = TenantIds.Legacy, RealmId = "revoked", Entity = "Customer",
+                FieldsJson = "[\"Id\"]", Status = "Queued", ScheduleId = schedule.Id,
+                ScheduledAt = DateTimeOffset.UtcNow.AddMinutes(-1)
+            };
+            db.ExportJobs.Add(job);
+            await db.SaveChangesAsync();
+            jobId = job.Id;
+        }
+        string? error = null;
+        for (var i = 0; i < 20; i++)
+        {
+            await Task.Delay(500);
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            var job = await db.ExportJobs.FindAsync(jobId);
+            if (job?.Status == "Failed") { error = job.Error; break; }
+        }
+        Assert.Equal("company_access_removed", error);
     }
 
     private sealed class FakeExportGateway : IExportGateway

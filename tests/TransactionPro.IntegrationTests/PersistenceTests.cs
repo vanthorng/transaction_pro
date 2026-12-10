@@ -213,6 +213,59 @@ public class PersistenceTests
     }
 
     [Fact]
+    public async Task OAuthCallbackRejectsRemovedInitiatorBeforeTokenExchange()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var db = new ImportDbContext(options);
+        await db.Database.MigrateAsync();
+        var org = new Organization { Name = "Test", TrialStartedAt = DateTimeOffset.UtcNow,
+            TrialEndsAt = DateTimeOffset.UtcNow.AddDays(30) };
+        db.Organizations.Add(org);
+        db.OAuthStates.Add(new OAuthState { State = "removed-user", OrganizationId = org.Id,
+            OperatorId = org.Id.ToString(), InitiatedByUserId = Guid.NewGuid(), ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5) });
+        await db.SaveChangesAsync();
+        var qboOptions = new QboOptions { ClientId = "id", ClientSecret = "secret", RedirectUri = "http://localhost/callback",
+            TokenEncryptionKey = Convert.ToBase64String(new byte[32]) };
+        var handler = new TokenHandler();
+        var oauth = new OAuthService(db, new HttpClient(handler), qboOptions, new TokenCipher(qboOptions));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => oauth.CompleteAsync("removed-user", "code", "realm", CancellationToken.None));
+        Assert.Equal(0, handler.Calls);
+        Assert.False(await db.RealmConnections.AnyAsync());
+    }
+
+    [Fact]
+    public async Task OAuthCallbackRejectsAnotherOrganizationsRealmBeforeTokenExchange()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var db = new ImportDbContext(options);
+        await db.Database.MigrateAsync();
+        var owner = new AppUser { UserName = "owner@example.test", Email = "owner@example.test" };
+        var org = new Organization { Name = "New owner", TrialStartedAt = DateTimeOffset.UtcNow,
+            TrialEndsAt = DateTimeOffset.UtcNow.AddDays(30) };
+        var previousOrg = new Organization { Name = "Previous owner", TrialStartedAt = DateTimeOffset.UtcNow,
+            TrialEndsAt = DateTimeOffset.UtcNow.AddDays(30) };
+        db.Users.Add(owner);
+        db.Organizations.AddRange(org, previousOrg);
+        db.Memberships.Add(new Membership { OrganizationId = org.Id, UserId = owner.Id, Role = "Owner" });
+        db.RealmConnections.Add(new RealmConnection { RealmId = "realm", OrganizationId = previousOrg.Id,
+            OperatorId = previousOrg.Id.ToString(), IsConnected = false });
+        db.OAuthStates.Add(new OAuthState { State = "other-org", OrganizationId = org.Id,
+            OperatorId = org.Id.ToString(), InitiatedByUserId = owner.Id, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5) });
+        await db.SaveChangesAsync();
+        var qboOptions = new QboOptions { ClientId = "id", ClientSecret = "secret", RedirectUri = "http://localhost/callback",
+            TokenEncryptionKey = Convert.ToBase64String(new byte[32]) };
+        var handler = new TokenHandler();
+        var oauth = new OAuthService(db, new HttpClient(handler), qboOptions, new TokenCipher(qboOptions));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => oauth.CompleteAsync("other-org", "code", "realm", CancellationToken.None));
+        Assert.Equal(0, handler.Calls);
+        Assert.True(await db.OAuthStates.AnyAsync(x => x.State == "other-org"));
+    }
+
+    [Fact]
     public async Task ExpiredWorkingAttemptRequiresReviewWithoutAnotherCreate()
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();

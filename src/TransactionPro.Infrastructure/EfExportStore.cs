@@ -12,7 +12,8 @@ public sealed class EfExportStore(ImportDbContext db) : IExportStore
         {
             OrganizationId = command.OrganizationId, RealmId = command.RealmId,
             Entity = command.Spec.Entity, FieldsJson = JsonSerializer.Serialize(command.Spec.Fields),
-            From = command.From, To = command.To, ScheduleId = command.ScheduleId
+            From = command.From, To = command.To, ScheduleId = command.ScheduleId,
+            ClaimedAt = DateTimeOffset.UtcNow
         };
         db.ExportJobs.Add(job);
         await db.SaveChangesAsync(ct);

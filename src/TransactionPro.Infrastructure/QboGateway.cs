@@ -76,6 +76,18 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
     {
         var pending = await db.OAuthStates.SingleOrDefaultAsync(x => x.State == state, ct);
         if (pending is null || pending.ExpiresAt <= DateTimeOffset.UtcNow) throw new InvalidOperationException("Invalid or expired OAuth state");
+        if (pending.InitiatedByUserId is Guid userId)
+        {
+            var authorized = await db.Organizations.AnyAsync(x => x.Id == pending.OrganizationId && x.IsClaimed && x.TrialEndsAt > DateTimeOffset.UtcNow, ct) &&
+                await db.Memberships.AnyAsync(x => x.OrganizationId == pending.OrganizationId && x.UserId == userId &&
+                    (x.Role == "Owner" || x.Role == "Admin"), ct);
+            if (!authorized) throw new InvalidOperationException("OAuth initiator no longer has company access");
+        }
+        else if (pending.OperatorId != "admin" ||
+            await db.Organizations.AnyAsync(x => x.Id == TenantIds.Legacy && x.IsClaimed, ct))
+            throw new InvalidOperationException("Legacy OAuth state is no longer valid");
+        if (await db.RealmConnections.AnyAsync(x => x.RealmId == realmId && x.OrganizationId != pending.OrganizationId, ct))
+            throw new InvalidOperationException("QBO company belongs to another organization");
         db.OAuthStates.Remove(pending);
         await db.SaveChangesAsync(ct);
         var tokens = await ExchangeAsync(new Dictionary<string,string> { ["grant_type"]="authorization_code", ["code"]=code, ["redirect_uri"]=options.RedirectUri }, ct);

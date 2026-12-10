@@ -47,5 +47,9 @@ public sealed class BootstrapClaimTests
         client.DefaultRequestHeaders.Remove("X-Organization-Id");
         using var replay = await client.PostAsJsonAsync("/api/bootstrap/claim", new { code });
         Assert.Equal(HttpStatusCode.Conflict, replay.StatusCode);
+        client.DefaultRequestHeaders.Authorization = null;
+        client.DefaultRequestHeaders.Add("X-Api-Key", "test-key");
+        using var legacyAccess = await client.GetAsync("/api/connections");
+        Assert.Equal(HttpStatusCode.Forbidden, legacyAccess.StatusCode);
     }
 }

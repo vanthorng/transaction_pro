@@ -16,7 +16,8 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
                 var worked = await QueueDueAsync(db, stoppingToken);
                 worked |= await RunQueuedAsync(db, scope.ServiceProvider.GetRequiredService<ExportWorkflow>(), stoppingToken);
                 var cutoff = DateTimeOffset.UtcNow.AddMinutes(-30);
-                await db.ExportJobs.Where(x => x.Status == "Running" && x.ClaimedAt < cutoff)
+                await db.ExportJobs.Where(x => x.Status == "Running" &&
+                    (x.ClaimedAt < cutoff || (x.ClaimedAt == null && x.CreatedAt < cutoff)))
                     .ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Failed")
                         .SetProperty(j => j.Error, "worker_interrupted")
                         .SetProperty(j => j.CompletedAt, DateTimeOffset.UtcNow), stoppingToken);
@@ -87,6 +88,20 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
         var claimed = await db.ExportJobs.Where(x => x.Id == job.Id && x.Status == "Queued")
             .ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Running").SetProperty(j => j.ClaimedAt, DateTimeOffset.UtcNow), ct);
         if (claimed == 0) return true;
+        var connected = await db.RealmConnections.AnyAsync(x => x.RealmId == job.RealmId && x.OrganizationId == job.OrganizationId && x.IsConnected, ct);
+        if (!connected) { await FailQueuedAsync(db, job.Id, "company_disconnected", ct); return true; }
+        if (job.ScheduleId is Guid scheduleId)
+        {
+            var schedule = await db.ExportSchedules.AsNoTracking().SingleOrDefaultAsync(x => x.Id == scheduleId && x.OrganizationId == job.OrganizationId, ct);
+            if (schedule is null) { await FailQueuedAsync(db, job.Id, "schedule_not_found", ct); return true; }
+            if (schedule.CreatedByUserId is Guid userId)
+            {
+                var allowed = await db.Memberships.AnyAsync(x => x.OrganizationId == job.OrganizationId && x.UserId == userId &&
+                    (x.Role == "Owner" || x.Role == "Admin" || db.CompanyGrants.Any(g =>
+                        g.OrganizationId == job.OrganizationId && g.UserId == userId && g.RealmId == job.RealmId)), ct);
+                if (!allowed) { await FailQueuedAsync(db, job.Id, "company_access_removed", ct); return true; }
+            }
+        }
         var fields = JsonSerializer.Deserialize<string[]>(job.FieldsJson) ?? [];
         if (!ExportSpec.TryCreate(job.Entity, fields, out var spec))
         {
@@ -97,4 +112,9 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
         await workflow.RunExistingAsync(job.Id, new ExportCommand(job.OrganizationId, job.RealmId, spec!, job.From, job.To, job.ScheduleId), ct);
         return true;
     }
+
+    private static Task FailQueuedAsync(ImportDbContext db, Guid id, string reason, CancellationToken ct) =>
+        db.ExportJobs.Where(x => x.Id == id && x.Status == "Running")
+            .ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Failed")
+                .SetProperty(j => j.Error, reason).SetProperty(j => j.CompletedAt, DateTimeOffset.UtcNow), ct);
 }
