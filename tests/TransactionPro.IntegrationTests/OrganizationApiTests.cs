@@ -14,7 +14,7 @@ namespace TransactionPro.IntegrationTests;
 public sealed class OrganizationApiTests
 {
     [Fact]
-    public async Task RegisteredUserCanCreateOrganizationWithThirtyDayUnlimitedTrial()
+    public async Task RegisteredUserCanCreateOrganizationBeforeStartingTrial()
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
@@ -38,14 +38,14 @@ public sealed class OrganizationApiTests
         using var body = JsonDocument.Parse(await created.Content.ReadAsStringAsync());
         Assert.Equal("Acme", body.RootElement.GetProperty("name").GetString());
         Assert.Equal(JsonValueKind.Null, body.RootElement.GetProperty("monthlyRecordLimit").ValueKind);
-        var started = body.RootElement.GetProperty("trialStartedAt").GetDateTimeOffset();
-        var ends = body.RootElement.GetProperty("trialEndsAt").GetDateTimeOffset();
-        Assert.Equal(TimeSpan.FromDays(30), ends - started);
+        Assert.Equal(DateTimeOffset.UnixEpoch, body.RootElement.GetProperty("trialStartedAt").GetDateTimeOffset());
+        Assert.Equal(DateTimeOffset.UnixEpoch, body.RootElement.GetProperty("trialEndsAt").GetDateTimeOffset());
         client.DefaultRequestHeaders.Add("X-Organization-Id", body.RootElement.GetProperty("id").GetGuid().ToString());
         using var trialResponse = await client.GetAsync("/api/trial");
         trialResponse.EnsureSuccessStatusCode();
         using var trialBody = JsonDocument.Parse(await trialResponse.Content.ReadAsStringAsync());
         Assert.Equal("Trial", trialBody.RootElement.GetProperty("plan").GetString());
+        Assert.Equal("NotStarted", trialBody.RootElement.GetProperty("status").GetString());
         Assert.Equal(JsonValueKind.Null, trialBody.RootElement.GetProperty("monthlyRecordLimit").ValueKind);
     }
 

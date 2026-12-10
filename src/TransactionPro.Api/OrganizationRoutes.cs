@@ -10,16 +10,16 @@ public static class OrganizationRoutes
 {
     public static void MapOrganizationRoutes(this WebApplication app)
     {
-        app.MapGet("/api/trial", async (RequestTenant tenant, ImportDbContext db, CancellationToken ct) =>
+        app.MapGet("/api/trial", async (RequestTenant tenant, SubscriptionStore store, CancellationToken ct) =>
         {
-            var organization = await db.Organizations.AsNoTracking().SingleAsync(x => x.Id == tenant.OrganizationId, ct);
-            var now = DateTimeOffset.UtcNow;
+            var entitlement = await store.GetEntitlementsAsync(tenant.OrganizationId, ct);
+            var subscriptions = await store.ListAsync(tenant.OrganizationId, ct);
+            var trial = subscriptions.SingleOrDefault(x => x.PlanKey == "trial");
             return Results.Ok(new
             {
-                Plan = "Trial", Status = now < organization.TrialEndsAt ? "Active" : "Expired",
-                organization.TrialStartedAt, organization.TrialEndsAt,
-                MonthlyRecordLimit = (int?)null,
-                DaysRemaining = Math.Max(0, (int)Math.Ceiling((organization.TrialEndsAt - now).TotalDays))
+                Plan = "Trial", Status = entitlement.Status == "NotStarted" ? "NotStarted" : entitlement.CanStartWork ? "Active" : "Expired",
+                TrialStartedAt = trial?.StartedAt, TrialEndsAt = trial?.EndsAt,
+                entitlement.MonthlyRecordLimit, entitlement.DaysRemaining
             });
         }).WithTags("Trial").WithSummary("Get 30-day trial status and unlimited record allowance");
         var group = app.MapGroup("/api/organizations").RequireAuthorization().WithTags("Organizations");
@@ -38,17 +38,17 @@ public static class OrganizationRoutes
             if (!Guid.TryParse(user.FindFirstValue(ClaimTypes.NameIdentifier), out var userId)) return Results.Unauthorized();
             var name = request.Name?.Trim();
             if (string.IsNullOrWhiteSpace(name) || name.Length > 120) return Results.BadRequest(new { error = "Organization name must be 1-120 characters" });
-            var trial = TrialPolicy.Start(DateTimeOffset.UtcNow);
-            var organization = new Organization { Name = name, TrialStartedAt = trial.StartedAt, TrialEndsAt = trial.EndsAt };
+            var organization = new Organization { Name = name, TrialStartedAt = DateTimeOffset.UnixEpoch,
+                TrialEndsAt = DateTimeOffset.UnixEpoch };
             db.Organizations.Add(organization);
             db.Memberships.Add(new Membership { OrganizationId = organization.Id, UserId = userId, Role = "Owner" });
             await db.SaveChangesAsync(ct);
             return Results.Created($"/api/organizations/{organization.Id}", new
             {
                 organization.Id, organization.Name, organization.TrialStartedAt, organization.TrialEndsAt,
-                MonthlyRecordLimit = trial.MonthlyRecordLimit
+                MonthlyRecordLimit = (int?)null
             });
-        }).WithSummary("Create an organization with a 30-day trial");
+        }).WithSummary("Create an organization; its owner can then activate a 30-day trial");
 
         group.MapGet("/{organizationId:guid}/members", async (Guid organizationId, ClaimsPrincipal user, ImportDbContext db, CancellationToken ct) =>
         {

@@ -21,6 +21,7 @@ builder.Services.AddTransactionProOpenApi();
 builder.Services.AddDbContext<ImportDbContext>(o => o.UseNpgsql(connectionString));
 builder.Services.AddAuthorization();
 builder.Services.AddScoped<RequestTenant>();
+builder.Services.AddScoped<SubscriptionStore>();
 builder.Services.AddIdentityApiEndpoints<AppUser>()
     .AddEntityFrameworkStores<ImportDbContext>();
 builder.Services.AddSingleton<IEmailSender<AppUser>, DevelopmentEmailSender>();
@@ -50,6 +51,7 @@ if (app.Environment.IsDevelopment())
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapGroup("/api/auth").MapIdentityApi<AppUser>();
+app.MapSubscriptionRoutes();
 app.MapOrganizationRoutes();
 app.MapBootstrapRoutes(builder.Configuration);
 app.MapCompanyRoutes();

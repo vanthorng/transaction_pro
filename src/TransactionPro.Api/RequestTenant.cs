@@ -37,6 +37,7 @@ public sealed class RequestTenant
     {
         if (!context.Request.Path.StartsWithSegments("/api") ||
             context.Request.Path.StartsWithSegments("/api/auth") ||
+            context.Request.Path == "/api/plans" ||
             context.Request.Path.StartsWithSegments("/api/invitations") ||
             context.Request.Path.StartsWithSegments("/api/bootstrap") ||
             context.Request.Path.StartsWithSegments("/api/organizations"))

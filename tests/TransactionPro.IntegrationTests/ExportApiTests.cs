@@ -4,6 +4,8 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Testcontainers.PostgreSql;
@@ -41,6 +43,7 @@ public sealed class ExportApiTests
             await db.SaveChangesAsync();
         }
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
+        await ActivateTrialAsync(factory, client, "export@example.com", "export-subject");
         using var response = await client.PostAsJsonAsync("/api/exports", new { realmId = "export-realm", entity = "Customer", fields = new[] { "DisplayName", "Id" } });
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
@@ -80,6 +83,7 @@ public sealed class ExportApiTests
             await db.SaveChangesAsync();
         }
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
+        await ActivateTrialAsync(factory, client, "schedule@example.com", "schedule-subject");
         using var scheduled = await client.PostAsJsonAsync("/api/schedules", new
         {
             realmId = "schedule-realm", entity = "Customer", fields = new[] { "Id", "DisplayName" },
@@ -187,6 +191,19 @@ public sealed class ExportApiTests
             if (job?.Status == "Failed") { error = job.Error; break; }
         }
         Assert.Equal("company_access_removed", error);
+    }
+
+    private static async Task ActivateTrialAsync(WebApplicationFactory<Program> factory, HttpClient client, string email, string subject)
+    {
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            var userId = await db.Users.Where(x => x.Email == email).Select(x => x.Id).SingleAsync();
+            db.UserLogins.Add(new IdentityUserLogin<Guid> { UserId = userId, LoginProvider = "Intuit", ProviderKey = subject, ProviderDisplayName = "Intuit" });
+            await db.SaveChangesAsync();
+        }
+        using var response = await client.PostAsync("/api/subscriptions/trial", null);
+        response.EnsureSuccessStatusCode();
     }
 
     private sealed class FakeExportGateway : IExportGateway
