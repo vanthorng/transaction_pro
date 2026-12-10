@@ -1,3 +1,5 @@
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using TransactionPro.Application;
 using TransactionPro.Infrastructure;
@@ -6,14 +8,15 @@ public static class SubscriptionRoutes
 {
     public static void MapSubscriptionRoutes(this WebApplication app)
     {
+        var bearer = new AuthorizeAttribute { AuthenticationSchemes = IdentityConstants.BearerScheme };
         app.MapGet("/api/plans", () => Results.Ok(PlanCatalog.GetAll())).WithTags("Subscriptions")
             .WithSummary("List the free trial and upcoming paid plans");
 
         app.MapGet("/api/entitlements", async (RequestTenant tenant, SubscriptionStore store, CancellationToken ct) =>
             Results.Ok(await store.GetEntitlementsAsync(tenant.OrganizationId, ct)))
-            .RequireAuthorization().WithTags("Subscriptions");
+            .RequireAuthorization(bearer).WithTags("Subscriptions");
 
-        var group = app.MapGroup("/api/subscriptions").RequireAuthorization().WithTags("Subscriptions");
+        var group = app.MapGroup("/api/subscriptions").RequireAuthorization(bearer).WithTags("Subscriptions");
         group.MapGet("/", async (RequestTenant tenant, SubscriptionStore store, CancellationToken ct) =>
         {
             var subscriptions = await store.ListAsync(tenant.OrganizationId, ct);
@@ -40,8 +43,12 @@ public static class SubscriptionRoutes
         group.MapDelete("/selection", async (RequestTenant tenant, SubscriptionStore store, CancellationToken ct) =>
         {
             if (tenant.UserId is not Guid userId || tenant.Role != "Owner") return Results.Forbid();
-            await store.WithdrawPendingAsync(tenant.OrganizationId, userId, ct);
-            return Results.NoContent();
+            try
+            {
+                await store.WithdrawPendingAsync(tenant.OrganizationId, userId, ct);
+                return Results.NoContent();
+            }
+            catch (SubscriptionException ex) { return Failure(ex); }
         }).WithSummary("Withdraw a pending paid plan choice");
     }
 

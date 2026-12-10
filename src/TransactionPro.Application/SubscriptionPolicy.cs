@@ -1,16 +1,20 @@
 namespace TransactionPro.Application;
 
 public sealed record PlanDefinition(string Key, string Availability, int CompanyLimit,
-    int? MonthlyRecordLimit, decimal? Price, IReadOnlyList<string> Intervals);
+    int? MonthlyRecordLimit, decimal? Price, IReadOnlyList<string> Intervals, IReadOnlyList<string> Features);
 
 public static class PlanCatalog
 {
+    public const int TrialCompanyLimit = 1;
+    private static readonly IReadOnlyList<string> Features =
+        ["InvoiceImport", "InvoiceExport", "CustomerExport", "ExportSchedules", "TeamManagement"];
+
     private static readonly IReadOnlyList<PlanDefinition> Plans =
     [
-        new("trial", "Available", 1, null, 0m, ["Trial"]),
-        new("essentials", "ComingSoon", 1, null, null, ["Monthly", "Annual"]),
-        new("growth", "ComingSoon", 3, null, null, ["Monthly", "Annual"]),
-        new("premium", "ComingSoon", 5, null, null, ["Monthly", "Annual"])
+        new("trial", "Available", TrialCompanyLimit, null, 0m, ["Trial"], Features),
+        new("essentials", "ComingSoon", 1, null, null, ["Monthly", "Annual"], Features),
+        new("growth", "ComingSoon", 3, null, null, ["Monthly", "Annual"], Features),
+        new("premium", "ComingSoon", 5, null, null, ["Monthly", "Annual"], Features)
     ];
 
     public static IReadOnlyList<PlanDefinition> GetAll() => Plans;

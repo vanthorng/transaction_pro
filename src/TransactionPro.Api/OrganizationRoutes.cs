@@ -118,11 +118,12 @@ public static class OrganizationRoutes
         }).WithSummary("Remove an organization member and their company grants");
 
         group.MapPost("/{organizationId:guid}/transfer-owner", async (Guid organizationId, TransferOwnerRequest request,
-            ClaimsPrincipal user, ImportDbContext db, CancellationToken ct) =>
+            ClaimsPrincipal user, ImportDbContext db, SubscriptionStore subscriptions, CancellationToken ct) =>
         {
             if (!Guid.TryParse(user.FindFirstValue(ClaimTypes.NameIdentifier), out var actorId)) return Results.Unauthorized();
             if (request.UserId == actorId) return Results.BadRequest(new { error = "Select another member" });
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            await subscriptions.LockOrganizationAsync(organizationId, ct);
             var owner = await db.Memberships.AsNoTracking().SingleOrDefaultAsync(x => x.OrganizationId == organizationId && x.UserId == actorId, ct);
             if (owner is null) return Results.NotFound();
             if (owner.Role != "Owner") return Results.Forbid();

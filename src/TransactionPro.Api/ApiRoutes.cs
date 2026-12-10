@@ -38,6 +38,7 @@ public static class ApiRoutes
         {
             if (error is not null || state is null || code is null || realmId is null) return Results.BadRequest(new { error = "OAuth was not completed" });
             try { await oauth.CompleteAsync(state, code, realmId, ct); return Results.Ok(new { realmId, connected = true }); }
+            catch (SubscriptionException ex) { return Results.Conflict(new { error = ex.Code }); }
             catch (InvalidOperationException) { return Results.BadRequest(new { error = "Invalid or expired OAuth state" }); }
         });
     }

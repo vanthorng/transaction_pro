@@ -74,23 +74,40 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
 
     public async Task CompleteAsync(string state, string code, string realmId, CancellationToken ct)
     {
-        var pending = await db.OAuthStates.SingleOrDefaultAsync(x => x.State == state, ct);
+        var pending = await db.OAuthStates.AsNoTracking().SingleOrDefaultAsync(x => x.State == state, ct);
         if (pending is null || pending.ExpiresAt <= DateTimeOffset.UtcNow) throw new InvalidOperationException("Invalid or expired OAuth state");
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""SELECT 1 FROM "Organizations" WHERE "Id" = {pending.OrganizationId} FOR UPDATE""", ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({realmId}, 48397))", ct);
         if (pending.InitiatedByUserId is Guid userId)
         {
-            var authorized = await db.Organizations.AnyAsync(x => x.Id == pending.OrganizationId && x.IsClaimed && x.TrialEndsAt > DateTimeOffset.UtcNow, ct) &&
+            var authorized = await SubscriptionStore.ActiveTrials(db, DateTimeOffset.UtcNow)
+                .AnyAsync(x => x.OrganizationId == pending.OrganizationId, ct) &&
                 await db.Memberships.AnyAsync(x => x.OrganizationId == pending.OrganizationId && x.UserId == userId &&
                     (x.Role == "Owner" || x.Role == "Admin"), ct);
             if (!authorized) throw new InvalidOperationException("OAuth initiator no longer has company access");
+            var connected = db.RealmConnections.Where(x => x.OrganizationId == pending.OrganizationId && x.IsConnected);
+            if (!await connected.AnyAsync(x => x.RealmId == realmId, ct) &&
+                await connected.CountAsync(ct) >= PlanCatalog.TrialCompanyLimit)
+                throw new SubscriptionException("company_limit_reached");
         }
         else if (pending.OperatorId != "admin" ||
             await db.Organizations.AnyAsync(x => x.Id == TenantIds.Legacy && x.IsClaimed, ct))
             throw new InvalidOperationException("Legacy OAuth state is no longer valid");
         if (await db.RealmConnections.AnyAsync(x => x.RealmId == realmId && x.OrganizationId != pending.OrganizationId, ct))
             throw new InvalidOperationException("QBO company belongs to another organization");
-        db.OAuthStates.Remove(pending);
-        await db.SaveChangesAsync(ct);
+        if (await db.OAuthStates.Where(x => x.State == state && x.ExpiresAt > DateTimeOffset.UtcNow).ExecuteDeleteAsync(ct) != 1)
+            throw new InvalidOperationException("Invalid or expired OAuth state");
         var tokens = await ExchangeAsync(new Dictionary<string,string> { ["grant_type"]="authorization_code", ["code"]=code, ["redirect_uri"]=options.RedirectUri }, ct);
+        var access = tokens.GetProperty("access_token").GetString()!;
+        var host = options.Sandbox ? "sandbox-quickbooks.api.intuit.com" : "quickbooks.api.intuit.com";
+        var escapedRealm = Uri.EscapeDataString(realmId);
+        using var companyRequest = new HttpRequestMessage(HttpMethod.Get, $"https://{host}/v3/company/{escapedRealm}/companyinfo/{escapedRealm}");
+        companyRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access);
+        companyRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        using var company = await http.SendAsync(companyRequest, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!company.IsSuccessStatusCode)
+            throw new InvalidOperationException("The QBO token could not be verified for the requested company");
         var connection = await db.RealmConnections.FindAsync([realmId], ct) ?? new RealmConnection { RealmId = realmId };
         if (db.Entry(connection).State != EntityState.Detached && connection.OrganizationId != pending.OrganizationId)
             throw new InvalidOperationException("QBO company is connected to another organization");
@@ -98,11 +115,12 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
         connection.OperatorId = pending.OperatorId;
         connection.IsSandbox = options.Sandbox;
         connection.IsConnected = true;
-        connection.AccessTokenCipher = cipher.Encrypt(tokens.GetProperty("access_token").GetString()!);
+        connection.AccessTokenCipher = cipher.Encrypt(access);
         connection.RefreshTokenCipher = cipher.Encrypt(tokens.GetProperty("refresh_token").GetString()!);
         connection.AccessExpiresAt = DateTimeOffset.UtcNow.AddSeconds(tokens.GetProperty("expires_in").GetInt32() - 60);
         if (db.Entry(connection).State == EntityState.Detached) db.RealmConnections.Add(connection);
         await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
     }
 
     public async Task<string> GetAccessTokenAsync(string realmId, CancellationToken ct)

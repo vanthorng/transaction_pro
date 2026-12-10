@@ -1,6 +1,6 @@
 # QBO transaction API
 
-An ASP.NET Core 10 API for managing organizations, members, QuickBooks Online companies, invoice imports, customer and invoice exports, and recurring export schedules. It uses Intuit's official .NET Accounting SDK. Each new organization receives a **30-day trial with unlimited records**. Subscription and billing features are intentionally deferred. There is no frontend; Scalar is the interactive API reference. Invoice imports currently support the `Invoices` sheet in the supplied US and Non-US examples.
+An ASP.NET Core 10 API for organizations, team members, QuickBooks Online companies, invoice imports, customer and invoice exports, and scheduled exports. Sign in with Intuit to activate a **30-day trial with one QBO company and unlimited monthly records**. Paid plan selections are stored as pending. Scalar provides the interactive API reference. Invoice imports support the `Invoices` sheet in the supplied US and Non-US examples.
 
 ## Prerequisites
 
@@ -42,8 +42,8 @@ Leave the stack running while using the interactive page below. When finished, r
 
 Keep the Compose stack running and open `http://localhost:5000/` (or `http://localhost:5000/scalar/v1`). The page is available in Development only and lets you fill forms and send requests without writing a script. Its OpenAPI document is at `/openapi/v1.json`.
 
-1. Run `POST /api/auth/register` with an email and strong password, then `POST /api/auth/login` to obtain `accessToken`. Select **Bearer** in Scalar and enter the token.
-2. Run `POST /api/organizations` with `{"name":"My firm"}`. Copy its `id` and send it as `X-Organization-Id` for company, import, export, schedule, and trial requests. `GET /api/trial` shows the trial end date and `monthlyRecordLimit: null`.
+1. Open `/api/auth/intuit/start` in a browser with sign-in configured as described below. After Intuit sign-in, redeem the returned code at `POST /api/auth/intuit/exchange` with `{"code":"..."}`. Select **Bearer** in Scalar and enter the returned `accessToken`. Existing password accounts can still sign in at `POST /api/auth/login`.
+2. Create an organization using `POST /api/organizations` with `{"name":"My firm"}`. Send its ID as `X-Organization-Id`. Review `GET /api/plans` and activate the free trial with `POST /api/subscriptions/trial`. Use `GET /api/subscriptions` for active, expired, and pending records, and `GET /api/entitlements` for current access and company usage.
 3. Run **Start QBO authorization**. Open the returned `authorizationUrl` and approve your sandbox company. Then list connections and copy the `realmId`. The OAuth callback links the company to the selected organization.
 4. Preview a CSV or XLSX invoice file. Enter that `realmId`, choose `US` or `NonUS`, select a file, and use `Invoices` as `sheetName` for either supplied multi-sheet workbook. Leave `mappingJson` and `presetId` empty when headers already match.
 5. Check every invoice's `issues` and `ignoredHeaders`, then submit selected `refNumbers` with the returned `jobId` and `previewVersion`. Check status and download results. `NeedsReview` requires checking QBO before retrying.
@@ -62,9 +62,16 @@ The interactive page is an API testing tool. It does not automatically choose in
 | Schedule | One-time, daily, weekly, and monthly exports; pause/resume |
 | Company | OAuth connect/reconnect, list, disconnect, member grants |
 | Team | Register/login, organization create, single-use invitation codes, remove member, transfer owner |
-| Trial | 30 days per organization, unlimited monthly records, status endpoint |
+| Trial | 30 days from activation, one company, unlimited monthly records, status endpoint |
+| Paid plans | Essentials, Growth, Premium catalog and monthly or annual pending selections |
 
-Each export currently has a technical ceiling of 50,000 rows; narrow an invoice date range if that ceiling is reached. This is not a monthly trial quota. Import types beyond invoices, scheduled imports, QBO deletion, subscriptions, and billing are not implemented. Export artifacts remain downloadable for seven days; export metadata is retained for 90 days. A live Intuit sandbox test is still needed to verify the real export payloads and OAuth flow.
+Each export has a 50,000-row technical ceiling. Narrow the invoice date range if you reach it. Export artifacts remain downloadable for seven days and export metadata is retained for 90 days. Paid plans have no prices or checkout and do not grant access. Use `PUT /api/subscriptions/selection` with `{"planKey":"growth","interval":"Annual"}` to record interest, or `DELETE /api/subscriptions/selection` to withdraw it.
+
+### Configure Sign in with Intuit
+
+Set `INTUIT_SIGNIN_CLIENT_ID`, `INTUIT_SIGNIN_CLIENT_SECRET`, `INTUIT_SIGNIN_REDIRECT_URI`, and `INTUIT_SIGNIN_SUBSCRIPTION_URL` in `.env`. Register the exact HTTPS API callback ending in `/api/auth/intuit/callback` with Intuit. Set the subscription URL to an HTTPS route on your client app, with no query or fragment. For Docker development, put the API behind a local HTTPS reverse proxy to support the browser's secure sign-in cookie. The Accounting callback remains `/oauth/callback`. For host development, use the equivalent `IntuitSignIn__*` environment variables from `compose.yaml`.
+
+The client reads the one-time code from the redirect fragment (`#code=...`), removes it from the URL, and posts it to the exchange endpoint within two minutes. The exchange response includes `nextAction` and the user's organization IDs. An existing user can call `POST /api/auth/intuit/link` with their bearer token, then navigate to the returned `authorizationUrl` in the same browser. Use a same-site HTTPS client and API for reliable browser cookie handling. Existing organizations keep their original trial periods during migration. New trial activation requires a linked Intuit owner and can be used once per Intuit identity.
 
 To inspect the Compose database in Navicat, connect to host `127.0.0.1`, port `5433`, database `transaction_pro`, user `postgres`, and the exact `POSTGRES_PASSWORD` value from `.env`. The database port is bound to the local machine only. `OPERATOR_API_KEY` is for the HTTP API's `X-Api-Key` header; it is not the database password. If the PostgreSQL volume was initialized with an older password, keep using that original password or change it inside PostgreSQL; changing `.env` alone does not update an existing database user.
 

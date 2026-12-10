@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity;
+using System.Threading.RateLimiting;
 using Npgsql;
 using Scalar.AspNetCore;
 using TransactionPro.Application;
@@ -17,9 +18,19 @@ if (string.IsNullOrWhiteSpace(builder.Configuration["Operator:ApiKey"]))
     throw new InvalidOperationException("Operator:ApiKey is required");
 var qboOptions = builder.Configuration.GetSection("Qbo").Get<QboOptions>() ?? new QboOptions();
 var tokenCipher = new TokenCipher(qboOptions);
+var intuitSignInOptions = builder.Configuration.GetSection("IntuitSignIn").Get<IntuitSignInOptions>() ?? new IntuitSignInOptions();
 builder.Services.AddTransactionProOpenApi();
 builder.Services.AddDbContext<ImportDbContext>(o => o.UseNpgsql(connectionString));
 builder.Services.AddAuthorization();
+builder.Services.AddRateLimiter(rate =>
+{
+    rate.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    rate.AddPolicy("IntuitSignIn", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "local", _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 60, Window = TimeSpan.FromMinutes(1)
+        }));
+});
 builder.Services.AddScoped<RequestTenant>();
 builder.Services.AddScoped<SubscriptionStore>();
 builder.Services.AddIdentityApiEndpoints<AppUser>()
@@ -27,7 +38,22 @@ builder.Services.AddIdentityApiEndpoints<AppUser>()
 builder.Services.AddSingleton<IEmailSender<AppUser>, DevelopmentEmailSender>();
 builder.Services.AddSingleton(qboOptions);
 builder.Services.AddSingleton(tokenCipher);
-builder.Services.AddHttpClient<OAuthService>();
+builder.Services.AddSingleton(intuitSignInOptions);
+builder.Services.AddSingleton(sp => new IntuitDiscovery(intuitSignInOptions,
+    sp.GetRequiredService<IHttpClientFactory>().CreateClient("IntuitSignIn")));
+builder.Services.AddHttpClient("IntuitSignIn", client => client.Timeout = TimeSpan.FromSeconds(15))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddScoped(sp => new IntuitSignInService(sp.GetRequiredService<ImportDbContext>(),
+    intuitSignInOptions, sp.GetRequiredService<IHttpClientFactory>().CreateClient("IntuitSignIn"),
+    sp.GetRequiredService<UserManager<AppUser>>(), sp.GetRequiredService<IntuitDiscovery>()));
+builder.Services.AddCors(cors => cors.AddPolicy("IntuitClient", policy =>
+{
+    if (intuitSignInOptions.IsConfigured)
+        policy.WithOrigins(new Uri(intuitSignInOptions.ClientSubscriptionUrl).GetLeftPart(UriPartial.Authority))
+            .WithMethods("POST").WithHeaders("Content-Type", "Authorization").AllowCredentials();
+}));
+builder.Services.AddHttpClient<OAuthService>(client => client.Timeout = TimeSpan.FromSeconds(15))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddScoped<IConnectionService>(sp => sp.GetRequiredService<OAuthService>());
 builder.Services.AddScoped<IQboGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IExportGateway, IntuitExportGateway>();
@@ -48,9 +74,12 @@ if (app.Environment.IsDevelopment())
     app.MapScalarApiReference();
     app.MapGet("/", () => Results.Redirect("/scalar/v1")).ExcludeFromDescription();
 }
+app.UseCors();
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapGroup("/api/auth").MapIdentityApi<AppUser>();
+app.MapIntuitSignInRoutes();
 app.MapSubscriptionRoutes();
 app.MapOrganizationRoutes();
 app.MapBootstrapRoutes(builder.Configuration);

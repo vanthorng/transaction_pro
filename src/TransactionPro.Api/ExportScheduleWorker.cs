@@ -7,12 +7,20 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var nextSignInCleanup = DateTimeOffset.UtcNow;
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 using var scope = scopes.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+                var now = DateTimeOffset.UtcNow;
+                if (now >= nextSignInCleanup)
+                {
+                    await db.IntuitSignInStates.Where(x => x.ExpiresAt <= now).ExecuteDeleteAsync(stoppingToken);
+                    await db.IntuitHandoffs.Where(x => x.ExpiresAt <= now).ExecuteDeleteAsync(stoppingToken);
+                    nextSignInCleanup = now.AddMinutes(15);
+                }
                 var worked = await QueueDueAsync(db, stoppingToken);
                 worked |= await RunQueuedAsync(db, scope.ServiceProvider.GetRequiredService<ExportWorkflow>(), stoppingToken);
                 var cutoff = DateTimeOffset.UtcNow.AddMinutes(-30);
@@ -42,13 +50,13 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
         var schedule = await db.ExportSchedules.AsNoTracking().Where(x => x.Active && x.NextRunAt <= now)
             .OrderBy(x => x.NextRunAt).FirstOrDefaultAsync(ct);
         if (schedule is null) return false;
-        var organization = await db.Organizations.AsNoTracking().SingleAsync(x => x.Id == schedule.OrganizationId, ct);
+        var entitled = await HasAccessAsync(db, schedule.OrganizationId, ct);
         var connected = await db.RealmConnections.AnyAsync(x => x.RealmId == schedule.RealmId && x.OrganizationId == schedule.OrganizationId && x.IsConnected, ct);
         var memberAllowed = schedule.CreatedByUserId is null || await db.Memberships.AnyAsync(x =>
             x.OrganizationId == schedule.OrganizationId && x.UserId == schedule.CreatedByUserId &&
             (x.Role == "Owner" || x.Role == "Admin" || db.CompanyGrants.Any(g =>
                 g.OrganizationId == x.OrganizationId && g.UserId == x.UserId && g.RealmId == schedule.RealmId)), ct);
-        var blocked = organization.TrialEndsAt <= now ? "trial_expired" : !connected ? "company_disconnected" : !memberAllowed ? "company_access_removed" : null;
+        var blocked = !entitled ? "trial_expired" : !connected ? "company_disconnected" : !memberAllowed ? "company_access_removed" : null;
         if (blocked is not null)
         {
             await db.ExportSchedules.Where(x => x.Id == schedule.Id && x.Active && x.NextRunAt == schedule.NextRunAt)
@@ -90,6 +98,11 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
         if (claimed == 0) return true;
         var connected = await db.RealmConnections.AnyAsync(x => x.RealmId == job.RealmId && x.OrganizationId == job.OrganizationId && x.IsConnected, ct);
         if (!connected) { await FailQueuedAsync(db, job.Id, "company_disconnected", ct); return true; }
+        if (!await HasAccessAsync(db, job.OrganizationId, ct))
+        {
+            await FailQueuedAsync(db, job.Id, "trial_expired", ct);
+            return true;
+        }
         if (job.ScheduleId is Guid scheduleId)
         {
             var schedule = await db.ExportSchedules.AsNoTracking().SingleOrDefaultAsync(x => x.Id == scheduleId && x.OrganizationId == job.OrganizationId, ct);
@@ -112,6 +125,10 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
         await workflow.RunExistingAsync(job.Id, new ExportCommand(job.OrganizationId, job.RealmId, spec!, job.From, job.To, job.ScheduleId), ct);
         return true;
     }
+
+    private static async Task<bool> HasAccessAsync(ImportDbContext db, Guid organizationId, CancellationToken ct) =>
+        await SubscriptionStore.ActiveTrials(db, DateTimeOffset.UtcNow).AnyAsync(x => x.OrganizationId == organizationId, ct) ||
+        organizationId == TenantIds.Legacy && await db.Organizations.AnyAsync(x => x.Id == organizationId && !x.IsClaimed, ct);
 
     private static Task FailQueuedAsync(ImportDbContext db, Guid id, string reason, CancellationToken ct) =>
         db.ExportJobs.Where(x => x.Id == id && x.Status == "Running")

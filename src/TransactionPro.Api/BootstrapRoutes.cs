@@ -47,6 +47,9 @@ public static class BootstrapRoutes
                 .ExecuteUpdateAsync(x => x.SetProperty(o => o.IsClaimed, true)
                     .SetProperty(o => o.TrialStartedAt, now).SetProperty(o => o.TrialEndsAt, now.AddDays(30)), ct);
             if (claimed == 0) return Results.Conflict(new { error = "Legacy organization is already claimed" });
+            await db.OrganizationSubscriptions.Where(x => x.OrganizationId == TenantIds.Legacy && x.PlanKey == "trial")
+                .ExecuteUpdateAsync(x => x.SetProperty(s => s.StartedAt, now).SetProperty(s => s.EndsAt, now.AddDays(30))
+                    .SetProperty(s => s.Status, "TrialActive").SetProperty(s => s.UpdatedAt, now), ct);
             await db.Invitations.Where(x => x.Id == invitation.Id && x.AcceptedAt == null)
                 .ExecuteUpdateAsync(x => x.SetProperty(i => i.AcceptedAt, now), ct);
             var operatorId = TenantIds.Legacy.ToString();

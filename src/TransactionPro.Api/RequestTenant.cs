@@ -2,7 +2,6 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
-using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
 
 public sealed class RequestTenant
@@ -16,8 +15,8 @@ public sealed class RequestTenant
     public async Task<bool> CanStartWorkAsync(ImportDbContext db, CancellationToken ct)
     {
         if (UserId is null) return true;
-        var end = await db.Organizations.Where(x => x.Id == OrganizationId).Select(x => x.TrialEndsAt).SingleAsync(ct);
-        return DateTimeOffset.UtcNow < end;
+        return await SubscriptionStore.ActiveTrials(db, DateTimeOffset.UtcNow)
+            .AnyAsync(x => x.OrganizationId == OrganizationId, ct);
     }
 
     public async Task<bool> CanUseCompanyAsync(ImportDbContext db, string realmId, CancellationToken ct)
@@ -37,7 +36,7 @@ public sealed class RequestTenant
     {
         if (!context.Request.Path.StartsWithSegments("/api") ||
             context.Request.Path.StartsWithSegments("/api/auth") ||
-            context.Request.Path == "/api/plans" ||
+            string.Equals(context.Request.Path.Value?.TrimEnd('/'), "/api/plans", StringComparison.OrdinalIgnoreCase) ||
             context.Request.Path.StartsWithSegments("/api/invitations") ||
             context.Request.Path.StartsWithSegments("/api/bootstrap") ||
             context.Request.Path.StartsWithSegments("/api/organizations"))
@@ -61,9 +60,14 @@ public sealed class RequestTenant
             tenant.Role = member.Role;
             if (IsNewWork(context.Request))
             {
-                var organization = await db.Organizations.AsNoTracking().SingleAsync(x => x.Id == organizationId, context.RequestAborted);
-                if (!new TrialPolicy(organization.TrialStartedAt, organization.TrialEndsAt).CanStartWork(DateTimeOffset.UtcNow))
-                { context.Response.StatusCode = 403; await context.Response.WriteAsJsonAsync(new { error = "trial_expired" }); return; }
+                if (!await tenant.CanStartWorkAsync(db, context.RequestAborted))
+                {
+                    var pending = await db.OrganizationSubscriptions.AnyAsync(x => x.OrganizationId == organizationId &&
+                        x.Status == "PendingBilling", context.RequestAborted);
+                    context.Response.StatusCode = 403;
+                    await context.Response.WriteAsJsonAsync(new { error = pending ? "paid_plan_pending" : "trial_expired" });
+                    return;
+                }
             }
         }
         else if (context.RequestServices.GetRequiredService<IWebHostEnvironment>().IsDevelopment())
@@ -83,7 +87,7 @@ public sealed class RequestTenant
 
     private static bool IsNewWork(HttpRequest request) =>
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/imports")) ||
-        (request.Method == "GET" && request.Path == "/api/connections/start") ||
+        (request.Method == "GET" && string.Equals(request.Path.Value?.TrimEnd('/'), "/api/connections/start", StringComparison.OrdinalIgnoreCase)) ||
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/exports")) ||
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/schedules"));
 }

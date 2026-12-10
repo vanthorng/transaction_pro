@@ -11,9 +11,14 @@ public sealed class SubscriptionException(string code) : Exception(code)
 
 public sealed class SubscriptionStore(ImportDbContext db)
 {
+    public static IQueryable<OrganizationSubscription> ActiveTrials(ImportDbContext db, DateTimeOffset now) =>
+        db.OrganizationSubscriptions.Where(x => x.PlanKey == "trial" && x.StartedAt <= now && x.EndsAt > now);
+
     public async Task<OrganizationSubscription> StartTrialAsync(Guid organizationId, Guid ownerUserId,
         string intuitSubject, CancellationToken ct)
     {
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await LockOrganizationAsync(organizationId, ct);
         if (!await IsOwnerAsync(organizationId, ownerUserId, ct)) throw new SubscriptionException("forbidden");
         if (!await db.UserLogins.AnyAsync(x => x.UserId == ownerUserId && x.LoginProvider == "Intuit" &&
             x.ProviderKey == intuitSubject, ct)) throw new SubscriptionException("intuit_link_required");
@@ -34,18 +39,18 @@ public sealed class SubscriptionStore(ImportDbContext db)
         organization.TrialEndsAt = now.AddDays(30);
         db.OrganizationSubscriptions.Add(subscription);
         db.TrialClaims.Add(new TrialClaim { ProviderSubject = intuitSubject, OrganizationId = organizationId, UserId = ownerUserId });
+        Audit(organizationId, ownerUserId, "TrialStarted");
         try
         {
             await db.SaveChangesAsync(ct);
             await db.Entry(subscription).ReloadAsync(ct);
+            await tx.CommitAsync(ct);
             return subscription;
         }
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
         {
+            await tx.RollbackAsync(ct);
             db.ChangeTracker.Clear();
-            var winner = await db.OrganizationSubscriptions.AsNoTracking()
-                .SingleOrDefaultAsync(x => x.OrganizationId == organizationId && x.PlanKey == "trial", ct);
-            if (winner is not null) return winner;
             throw new SubscriptionException("trial_already_used");
         }
     }
@@ -53,10 +58,13 @@ public sealed class SubscriptionStore(ImportDbContext db)
     public async Task<OrganizationSubscription> SelectPaidAsync(Guid organizationId, Guid ownerUserId,
         string planKey, string interval, CancellationToken ct)
     {
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await LockOrganizationAsync(organizationId, ct);
         if (!await IsOwnerAsync(organizationId, ownerUserId, ct)) throw new SubscriptionException("forbidden");
         if (!PlanCatalog.IsPaidSelection(planKey, interval)) throw new SubscriptionException("invalid_plan");
         var pending = await db.OrganizationSubscriptions.SingleOrDefaultAsync(
             x => x.OrganizationId == organizationId && x.Status == "PendingBilling", ct);
+        if (pending?.PlanKey == planKey && pending.Interval == interval) return pending;
         if (pending is null)
         {
             pending = new OrganizationSubscription { OrganizationId = organizationId, CreatedByUserId = ownerUserId,
@@ -67,16 +75,26 @@ public sealed class SubscriptionStore(ImportDbContext db)
         pending.Interval = interval;
         pending.Status = "PendingBilling";
         pending.UpdatedAt = DateTimeOffset.UtcNow;
+        Audit(organizationId, ownerUserId, "PaidPlanSelected");
         await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
         return pending;
     }
 
     public async Task WithdrawPendingAsync(Guid organizationId, Guid ownerUserId, CancellationToken ct)
     {
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await LockOrganizationAsync(organizationId, ct);
         if (!await IsOwnerAsync(organizationId, ownerUserId, ct)) throw new SubscriptionException("forbidden");
-        await db.OrganizationSubscriptions.Where(x => x.OrganizationId == organizationId && x.Status == "PendingBilling")
+        var changed = await db.OrganizationSubscriptions.Where(x => x.OrganizationId == organizationId && x.Status == "PendingBilling")
             .ExecuteUpdateAsync(x => x.SetProperty(s => s.Status, "Withdrawn")
                 .SetProperty(s => s.UpdatedAt, DateTimeOffset.UtcNow), ct);
+        if (changed > 0)
+        {
+            Audit(organizationId, ownerUserId, "PaidPlanWithdrawn");
+            await db.SaveChangesAsync(ct);
+        }
+        await tx.CommitAsync(ct);
     }
 
     public Task<List<OrganizationSubscription>> ListAsync(Guid organizationId, CancellationToken ct) =>
@@ -92,9 +110,15 @@ public sealed class SubscriptionStore(ImportDbContext db)
         var active = trial?.StartedAt <= now && trial.EndsAt > now;
         var status = trial is null ? "NotStarted" : active ? "TrialActive" : "TrialExpired";
         var remaining = active ? Math.Max(0, (int)Math.Ceiling((trial!.EndsAt!.Value - now).TotalDays)) : 0;
-        return new EntitlementSnapshot(status, active, count, 1, null, trial?.EndsAt, remaining);
+        return new EntitlementSnapshot(status, active, count, PlanCatalog.TrialCompanyLimit, null, trial?.EndsAt, remaining);
     }
 
     private Task<bool> IsOwnerAsync(Guid organizationId, Guid userId, CancellationToken ct) =>
         db.Memberships.AnyAsync(x => x.OrganizationId == organizationId && x.UserId == userId && x.Role == "Owner", ct);
+
+    public Task LockOrganizationAsync(Guid id, CancellationToken ct) =>
+        db.Database.ExecuteSqlInterpolatedAsync($"""SELECT 1 FROM "Organizations" WHERE "Id" = {id} FOR UPDATE""", ct);
+
+    private void Audit(Guid org, Guid actor, string action) =>
+        db.AuditEvents.Add(new AuditEvent { OrganizationId = org, OperatorId = actor.ToString(), Action = action });
 }

@@ -32,6 +32,11 @@ services:
       Qbo__RedirectUri: http://localhost:5000/oauth/callback
       Qbo__Sandbox: "true"
       Qbo__TokenEncryptionKey: ${QBO_TOKEN_ENCRYPTION_KEY:?Set QBO_TOKEN_ENCRYPTION_KEY in .env}
+      IntuitSignIn__ClientId: ${INTUIT_SIGNIN_CLIENT_ID:-}
+      IntuitSignIn__ClientSecret: ${INTUIT_SIGNIN_CLIENT_SECRET:-}
+      IntuitSignIn__RedirectUri: ${INTUIT_SIGNIN_REDIRECT_URI:-}
+      IntuitSignIn__ClientSubscriptionUrl: ${INTUIT_SIGNIN_SUBSCRIPTION_URL:-}
+      IntuitSignIn__DiscoveryUrl: ${INTUIT_SIGNIN_DISCOVERY_URL:-https://developer.api.intuit.com/.well-known/openid_sandbox_configuration}
     ports:
       - "127.0.0.1:5000:8080"
 

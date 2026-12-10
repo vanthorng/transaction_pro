@@ -131,6 +131,19 @@ public sealed class SubscriptionApiTests
         using var subscriptions = await owner.GetAsync("/api/subscriptions");
         subscriptions.EnsureSuccessStatusCode();
         Assert.Contains("PendingBilling", await subscriptions.Content.ReadAsStringAsync());
+        using var connection = await owner.GetAsync("/api/connections/start/");
+        Assert.Equal(HttpStatusCode.Forbidden, connection.StatusCode);
+        Assert.Contains("paid_plan_pending", await connection.Content.ReadAsStringAsync());
+        foreach (var path in new[] { "/api/exports/preview", "/api/imports/preview", "/api/schedules" })
+        {
+            using var work = await owner.PostAsJsonAsync(path, new { });
+            Assert.Equal(HttpStatusCode.Forbidden, work.StatusCode);
+            Assert.Contains("paid_plan_pending", await work.Content.ReadAsStringAsync());
+        }
+        using var withdraw = await owner.DeleteAsync("/api/subscriptions/selection");
+        Assert.Equal(HttpStatusCode.NoContent, withdraw.StatusCode);
+        using var history = await owner.GetAsync("/api/subscriptions");
+        Assert.Contains("Withdrawn", await history.Content.ReadAsStringAsync());
     }
 
     [Fact]
@@ -153,6 +166,23 @@ public sealed class SubscriptionApiTests
         using var selection = await member.PutAsJsonAsync("/api/subscriptions/selection", new { planKey = "premium", interval = "Monthly" });
         Assert.Equal(HttpStatusCode.Forbidden, trial.StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, selection.StatusCode);
+    }
+
+    [Fact]
+    public async Task MigratedTrialCanRetainClaimsForSuccessiveOwners()
+    {
+        await using var h = await ApiHarness.StartAsync();
+        using var first = await h.CreateUserAsync("first-claim@example.test");
+        using var second = await h.CreateUserAsync("second-claim@example.test");
+        var id = await h.CreateOrganizationAsync(first, "Migrated ownership");
+        using var scope = h.Factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+        var firstId = await db.Users.Where(x => x.Email == "first-claim@example.test").Select(x => x.Id).SingleAsync();
+        var secondId = await db.Users.Where(x => x.Email == "second-claim@example.test").Select(x => x.Id).SingleAsync();
+        db.TrialClaims.AddRange(new TrialClaim { OrganizationId = id, UserId = firstId, ProviderSubject = "first-claim" },
+            new TrialClaim { OrganizationId = id, UserId = secondId, ProviderSubject = "second-claim" });
+        await db.SaveChangesAsync();
+        Assert.Equal(2, await db.TrialClaims.CountAsync(x => x.OrganizationId == id));
     }
 
     [Fact]

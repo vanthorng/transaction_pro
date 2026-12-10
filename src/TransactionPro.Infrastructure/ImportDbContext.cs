@@ -230,12 +230,14 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<OrganizationSubscription>().HasIndex(x => new { x.OrganizationId, x.PlanKey }).IsUnique().HasFilter("\"PlanKey\" = 'trial'");
         modelBuilder.Entity<OrganizationSubscription>().HasIndex(x => new { x.OrganizationId, x.Status }).IsUnique().HasFilter("\"Status\" = 'PendingBilling'");
         modelBuilder.Entity<TrialClaim>().HasKey(x => x.ProviderSubject);
-        modelBuilder.Entity<TrialClaim>().HasIndex(x => x.OrganizationId).IsUnique();
+        modelBuilder.Entity<TrialClaim>().HasIndex(x => x.OrganizationId);
         modelBuilder.Entity<TrialClaim>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
         modelBuilder.Entity<TrialClaim>().HasOne<AppUser>().WithMany().HasForeignKey(x => x.UserId);
         modelBuilder.Entity<IntuitSignInState>().HasKey(x => x.StateHash);
+        modelBuilder.Entity<IntuitSignInState>().HasIndex(x => x.ExpiresAt);
         modelBuilder.Entity<IntuitSignInState>().HasOne<AppUser>().WithMany().HasForeignKey(x => x.LinkingUserId);
         modelBuilder.Entity<IntuitHandoff>().HasKey(x => x.CodeHash);
+        modelBuilder.Entity<IntuitHandoff>().HasIndex(x => x.ExpiresAt);
         modelBuilder.Entity<IntuitHandoff>().HasOne<AppUser>().WithMany().HasForeignKey(x => x.UserId);
         modelBuilder.Entity<Membership>().HasKey(x => x.Id);
         modelBuilder.Entity<Membership>().HasIndex(x => new { x.OrganizationId, x.UserId }).IsUnique();

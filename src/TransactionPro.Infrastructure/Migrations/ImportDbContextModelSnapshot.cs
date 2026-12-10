@@ -17,7 +17,7 @@ namespace TransactionPro.Infrastructure.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.0")
+                .HasAnnotation("ProductVersion", "10.0.16")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -472,6 +472,8 @@ namespace TransactionPro.Infrastructure.Migrations
 
                     b.HasKey("CodeHash");
 
+                    b.HasIndex("ExpiresAt");
+
                     b.HasIndex("UserId");
 
                     b.ToTable("IntuitHandoffs");
@@ -496,6 +498,8 @@ namespace TransactionPro.Infrastructure.Migrations
                         .HasColumnType("text");
 
                     b.HasKey("StateHash");
+
+                    b.HasIndex("ExpiresAt");
 
                     b.HasIndex("LinkingUserId");
 
@@ -821,8 +825,7 @@ namespace TransactionPro.Infrastructure.Migrations
 
                     b.HasKey("ProviderSubject");
 
-                    b.HasIndex("OrganizationId")
-                        .IsUnique();
+                    b.HasIndex("OrganizationId");
 
                     b.HasIndex("UserId");
 
