@@ -9,7 +9,8 @@ public static class PlanCatalog
     private static readonly IReadOnlyList<string> Features =
         ["InvoiceImport", "BillImport", "CustomerImport", "VendorImport", "ItemImport", "AccountImport", "InvoiceExport", "CustomerExport", "BillExport", "VendorExport",
             "ItemExport", "AccountExport", "InvoiceDelete", "BillDelete", "CustomerDeactivate", "VendorDeactivate", "ItemDeactivate",
-            "AccountDeactivate", "ExportSchedules", "ImportSchedules", "DeleteSchedules", "DeactivationSchedules", "TeamManagement"];
+            "AccountDeactivate", "CustomerReactivate", "VendorReactivate", "ItemReactivate", "AccountReactivate",
+            "ExportSchedules", "ImportSchedules", "DeleteSchedules", "DeactivationSchedules", "TeamManagement"];
 
     private static readonly IReadOnlyList<PlanDefinition> Plans =
     [

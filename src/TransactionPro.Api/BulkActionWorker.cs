@@ -27,9 +27,16 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
 
     private static async Task RunAsync(BulkActionJob job, BulkActionStore store, IServiceProvider services, CancellationToken ct)
     {
-        var deletion = BulkAction.IsDelete(job.Entity);
-        var delete = deletion ? services.GetRequiredService<IBulkDeleteGateway>() : null;
-        var deactivate = deletion ? null : services.GetRequiredService<IBulkDeactivationGateway>();
+        var operation = job.GetOperation();
+        var delete = operation == BulkOperation.Delete ? services.GetRequiredService<IBulkDeleteGateway>() : null;
+        var deactivate = operation == BulkOperation.Deactivate ? services.GetRequiredService<IBulkDeactivationGateway>() : null;
+        var reactivate = operation == BulkOperation.Reactivate ? services.GetRequiredService<IBulkReactivationGateway>() : null;
+        var (working, complete, unknown) = operation switch
+        {
+            BulkOperation.Delete => ("Deleting", "Deleted", "delete_outcome_unknown"),
+            BulkOperation.Deactivate => ("Deactivating", "Deactivated", "deactivation_outcome_unknown"),
+            _ => ("Reactivating", "Reactivated", "reactivation_outcome_unknown")
+        };
         var rows = job.ReadCandidates();
         for (var i = 0; i < rows.Length; i++)
         {
@@ -42,35 +49,29 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
 
             var candidate = rows[i];
             var id = candidate.Row.Id;
-            var issue = await RecheckAsync(job, candidate, delete, deactivate, ct);
-            if (issue == "already_inactive")
-                rows[i] = WithOutcome(candidate with { Row = candidate.Row with { Active = false } }, "Skipped", issue);
+            var issue = await RecheckAsync(job, candidate, delete, deactivate, reactivate, ct);
+            if (issue is "already_inactive" or "already_active")
+                rows[i] = WithOutcome(candidate with { Row = candidate.Row with { Active = issue == "already_active" } }, "Skipped", issue);
             else if (issue is not null) rows[i] = WithOutcome(candidate, "Skipped", issue);
-            else if (job.ScheduledAt is not null && !await store.CanExecuteAsync(job, ct))
+            else if ((job.ScheduledAt is not null || reactivate is not null) && !await store.CanExecuteAsync(job, ct))
             {
                 await SkipUnauthorizedAsync(job.Id, rows, i, store, ct);
                 return;
             }
             else
             {
-                rows[i] = candidate with { Row = candidate.Row with { Status = deletion ? "Deleting" : "Deactivating" } };
+                rows[i] = candidate with { Row = candidate.Row with { Status = working } };
                 if (!await store.CheckpointAsync(job.Id, rows, false, ct)) return;
                 try
                 {
-                    if (delete is not null)
-                    {
-                        await delete.DeleteAsync(job.RealmId, job.Entity, id, candidate.SyncToken!, ct);
-                        rows[i] = WithOutcome(candidate, "Deleted");
-                    }
-                    else
-                    {
-                        await deactivate!.DeactivateAsync(job.RealmId, job.Entity, id, candidate.SyncToken!, ct);
-                        rows[i] = WithOutcome(candidate with { Row = candidate.Row with { Active = false } }, "Deactivated");
-                    }
+                    if (delete is not null) await delete.DeleteAsync(job.RealmId, job.Entity, id, candidate.SyncToken!, ct);
+                    else if (deactivate is not null) await deactivate.DeactivateAsync(job.RealmId, job.Entity, id, candidate.SyncToken!, ct);
+                    else await reactivate!.ReactivateAsync(job.RealmId, job.Entity, id, candidate.SyncToken!, ct);
+                    rows[i] = WithOutcome(delete is not null ? candidate : candidate with { Row = candidate.Row with { Active = reactivate is not null } }, complete);
                 }
                 catch (QboRejectedException) { rows[i] = WithOutcome(candidate, "Rejected", "qbo_rejected"); }
                 catch (Exception ex) when (ex is not OperationCanceledException)
-                { rows[i] = WithOutcome(candidate, "NeedsReview", deletion ? "delete_outcome_unknown" : "deactivation_outcome_unknown"); }
+                { rows[i] = WithOutcome(candidate, "NeedsReview", unknown); }
             }
             if (!await store.CheckpointAsync(job.Id, rows, i == rows.Length - 1, ct)) return;
             if (i < rows.Length - 1) await Task.Delay(TimeSpan.FromSeconds(1), ct);
@@ -84,7 +85,7 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
     }
 
     private static async Task<string?> RecheckAsync(BulkActionJob job, BulkCandidate candidate, IBulkDeleteGateway? delete,
-        IBulkDeactivationGateway? deactivate, CancellationToken ct)
+        IBulkDeactivationGateway? deactivate, IBulkReactivationGateway? reactivate, CancellationToken ct)
     {
         try
         {
@@ -94,8 +95,13 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
                 var current = (await delete.ReadAsync(job.RealmId, job.Entity, [id], ct)).SingleOrDefault(x => x.Id == id);
                 return BulkDelete.EligibilityIssue(current) ?? CheckVersion(current!.SyncToken, candidate);
             }
-            var record = (await deactivate!.ReadAsync(job.RealmId, job.Entity, [id], ct)).SingleOrDefault(x => x.Id == id);
-            return BulkDeactivation.EligibilityIssue(record) ?? CheckVersion(record!.SyncToken, candidate);
+            if (deactivate is not null)
+            {
+                var current = (await deactivate.ReadAsync(job.RealmId, job.Entity, [id], ct)).SingleOrDefault(x => x.Id == id);
+                return BulkDeactivation.EligibilityIssue(current) ?? CheckVersion(current!.SyncToken, candidate);
+            }
+            var record = (await reactivate!.ReadAsync(job.RealmId, job.Entity, [id], ct)).SingleOrDefault(x => x.Id == id);
+            return BulkReactivation.EligibilityIssue(record) ?? CheckVersion(record!.SyncToken, candidate);
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { return "qbo_read_failed"; }
     }

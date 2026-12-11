@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 namespace TransactionPro.Application;
 
 public enum BulkEntity { Invoice = 0, Bill = 1, Customer = 2, Vendor = 3, Item = 4, Account = 5 }
+public enum BulkOperation { Delete, Deactivate, Reactivate }
 
 public sealed record DeleteTransaction(string Id, string SyncToken, string? DocumentNumber,
     DateOnly? Date, string? Payee, decimal? Total, decimal? Balance, string? Currency, bool HasLinks);

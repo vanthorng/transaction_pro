@@ -281,6 +281,9 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.Property<DateTimeOffset>("ExpiresAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<bool>("IsReactivation")
+                        .HasColumnType("boolean");
+
                     b.Property<Guid>("OrganizationId")
                         .HasColumnType("uuid");
 
@@ -300,12 +303,15 @@ namespace TransactionPro.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("Status", "ExpiresAt");
-
                     b.HasIndex("OrganizationId");
+
+                    b.HasIndex("Status", "ExpiresAt");
 
                     b.HasIndex("OrganizationId", "RealmId", "ConfirmedAt")
                         .HasFilter("\"ScheduledAt\" IS NOT NULL AND \"ConfirmedAt\" IS NOT NULL");
+
+                    b.HasIndex(new[] { "OrganizationId", "RealmId", "ConfirmedAt" }, "IX_BulkActionJobs_ReactivationHistory")
+                        .HasFilter("\"IsReactivation\" AND \"ConfirmedAt\" IS NOT NULL");
 
                     b.ToTable("BulkActionJobs");
                 });

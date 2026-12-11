@@ -88,11 +88,15 @@ public sealed partial class IntuitQboGateway : IBulkDeactivationGateway
     private static bool? ActiveFlag(bool active, bool specified) => specified ? active : null;
     private static string IdList(IEnumerable<string> ids) => string.Join(", ", ids.Select(id => $"'{id}'"));
 
-    public async Task DeactivateAsync(string realmId, BulkEntity entity, string id, string syncToken, CancellationToken ct)
+    public Task DeactivateAsync(string realmId, BulkEntity entity, string id, string syncToken, CancellationToken ct) =>
+        SetActiveAsync(realmId, entity, id, syncToken, false, ct);
+
+    private async Task SetActiveAsync(string realmId, BulkEntity entity, string id, string syncToken, bool requestedActive, CancellationToken ct)
     {
         var context = await Context(realmId, ct);
         var service = new DataService(context);
-        var update = CreateDeactivationUpdate(entity, id, syncToken);
+        var update = CreateActiveUpdate(entity, id, syncToken, requestedActive);
+        var action = requestedActive ? "reactivation" : "deactivation";
         try
         {
             var (returnedId, active) = await Task.Run(() => update switch
@@ -103,23 +107,23 @@ public sealed partial class IntuitQboGateway : IBulkDeactivationGateway
                 Account row => Result(service.Update(row), x => ActiveFlag(x.Active, x.ActiveSpecified)),
                 _ => throw new ArgumentOutOfRangeException(nameof(entity))
             }, ct);
-            if (returnedId != id || active != false) throw new InvalidOperationException("QuickBooks did not confirm deactivation");
+            if (returnedId != id || active != requestedActive) throw new InvalidOperationException($"QuickBooks did not confirm {action}");
         }
         catch (Intuit.Ipp.Exception.ValidationException ex)
-        { throw new QboRejectedException("QuickBooks rejected the deactivation", ex); }
+        { throw new QboRejectedException($"QuickBooks rejected the {action}", ex); }
 
         static (string?, bool?) Result<T>(T? row, Func<T, bool?> active) where T : IntuitEntity =>
             row is null ? (null, null) : (row.Id, active(row));
     }
 
-    internal static IntuitEntity CreateDeactivationUpdate(BulkEntity entity, string id, string syncToken)
+    private static IntuitEntity CreateActiveUpdate(BulkEntity entity, string id, string syncToken, bool active)
     {
         IntuitEntity row = entity switch
         {
-            BulkEntity.Customer => new Customer { Active = false, ActiveSpecified = true },
-            BulkEntity.Vendor => new Vendor { Active = false, ActiveSpecified = true },
-            BulkEntity.Item => new Item { Active = false, ActiveSpecified = true },
-            BulkEntity.Account => new Account { Active = false, ActiveSpecified = true },
+            BulkEntity.Customer => new Customer { Active = active, ActiveSpecified = true },
+            BulkEntity.Vendor => new Vendor { Active = active, ActiveSpecified = true },
+            BulkEntity.Item => new Item { Active = active, ActiveSpecified = true },
+            BulkEntity.Account => new Account { Active = active, ActiveSpecified = true },
             _ => throw new ArgumentOutOfRangeException(nameof(entity))
         };
         row.Id = id;

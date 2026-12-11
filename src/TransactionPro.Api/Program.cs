@@ -59,6 +59,7 @@ builder.Services.AddScoped<IContactGateway, IntuitQboGateway>();
 builder.Services.AddScoped<ICatalogGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IBulkDeleteGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IBulkDeactivationGateway, IntuitQboGateway>();
+builder.Services.AddScoped<IBulkReactivationGateway, IntuitQboGateway>();
 builder.Services.AddScoped<BulkActionStore>();
 builder.Services.AddScoped<IExportGateway, IntuitExportGateway>();
 builder.Services.AddScoped<IExportStore, EfExportStore>();
@@ -102,6 +103,7 @@ app.MapBulkDeleteRoutes();
 app.MapScheduledDeleteRoutes();
 app.MapBulkDeactivationRoutes();
 app.MapScheduledDeactivationRoutes();
+app.MapBulkReactivationRoutes();
 app.MapTransactionProRoutes();
 app.Run();
 
