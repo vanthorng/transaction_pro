@@ -14,7 +14,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
         db.RealmConnections.AnyAsync(x => x.RealmId == realmId && x.OperatorId == operatorId && x.OrganizationId == OrganizationFor(operatorId) && x.IsConnected, ct);
 
     public Task<string?> GetPresetFieldsJsonAsync(Guid id, string realmId, Region region, CancellationToken ct) =>
-        db.MappingPresets.Where(x => x.Id == id && x.RealmId == realmId && x.Region == region.ToString())
+        db.MappingPresets.Where(x => x.Id == id && x.RealmId == realmId && x.Region == region.ToString() && x.Entity == "Invoice")
             .Select(x => x.FieldsJson).SingleOrDefaultAsync(ct);
 
     public Task<(Guid JobId, int PreviewVersion)> SavePreviewAsync(string operatorId, string realmId, Region region,
@@ -51,9 +51,19 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
     }
 
     public async Task<ImportJobSnapshot> TrySubmitAsync(string operatorId, string realmId, Guid jobId, int expectedVersion,
-        IReadOnlyList<string> refs, CancellationToken ct)
+        IReadOnlyList<string> refs, CancellationToken ct, Guid? scheduleRunId = null)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (scheduleRunId is Guid runId)
+        {
+            var cutoff = DateTimeOffset.UtcNow.AddMinutes(-15);
+            var runClaimed = await db.ImportScheduleRuns.Where(x => x.Id == runId && x.ImportJobId == jobId &&
+                    x.Status == "Preparing" && x.StartedAt > cutoff)
+                .ExecuteUpdateAsync(x => x.SetProperty(r => r.Status, "Submitted").SetProperty(r => r.SourceBytes, (byte[]?)null), ct);
+            if (runClaimed != 1) throw new InvalidOperationException("The scheduled import is no longer available to submit");
+        }
+        else if (await db.ImportScheduleRuns.AnyAsync(x => x.ImportJobId == jobId, ct))
+            throw new InvalidOperationException("Scheduled previews are submitted by their schedule");
         var claimed = await db.ImportJobs.Where(x => x.Id == jobId && x.RealmId == realmId && x.OperatorId == operatorId &&
                 x.Status == "Preview" && x.PreviewVersion == expectedVersion)
             .ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Queued"), ct);
@@ -95,6 +105,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 throw new InvalidOperationException(message, ex);
             }
         }
+        if (scheduleRunId is not null && claimed != 1) throw new InvalidOperationException("The scheduled import preview was already submitted");
         await transaction.CommitAsync(ct);
         return Snapshot(await db.ImportJobs.AsNoTracking().SingleAsync(x => x.Id == jobId, ct));
     }
@@ -117,6 +128,8 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 .SetProperty(a => a.ErrorMessage, (string?)null).SetProperty(a => a.ClaimedAt, (DateTimeOffset?)null), ct);
         if (changed != 1) { await transaction.RollbackAsync(ct); return false; }
         await db.ImportJobs.Where(x => x.Id == jobId).ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Queued"), ct);
+        await db.ImportScheduleRuns.Where(x => x.ImportJobId == jobId && x.Status == "CompletedWithIssues")
+            .ExecuteUpdateAsync(x => x.SetProperty(r => r.Status, "Submitted").SetProperty(r => r.CompletedAt, (DateTimeOffset?)null), ct);
         var entity = await db.ImportJobs.Where(x => x.Id == jobId).Select(x => x.Entity).SingleAsync(ct);
         db.AuditEvents.Add(new AuditEvent { OrganizationId = OrganizationFor(operatorId), RealmId = realmId, OperatorId = operatorId, JobId = jobId, Action = entity + "Retried" });
         await db.SaveChangesAsync(ct);
@@ -142,7 +155,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
     public async Task<ClaimedInvoice?> ClaimNextAsync(CancellationToken ct)
     {
         var next = await db.InvoiceAttempts.AsNoTracking().Where(x => x.State == "Pending" &&
-            db.RealmConnections.Any(c => c.RealmId == x.RealmId && c.IsConnected))
+            (db.RealmConnections.Any(c => c.RealmId == x.RealmId && c.IsConnected) || db.ImportScheduleRuns.Any(r => r.ImportJobId == x.JobId)))
             .OrderBy(x => x.Job!.CreatedAt).FirstOrDefaultAsync(ct);
         if (next is null) return null;
         var claimedAt = DateTimeOffset.UtcNow;
@@ -152,6 +165,15 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
         var persistedClaimedAt = await db.InvoiceAttempts.AsNoTracking().Where(x => x.Id == next.Id)
             .Select(x => x.ClaimedAt).SingleAsync(ct) ?? throw new InvalidOperationException("Claim timestamp missing");
         var job = await db.ImportJobs.AsNoTracking().SingleAsync(x => x.Id == next.JobId, ct);
+        var schedule = await db.ImportScheduleRuns.AsNoTracking().Where(x => x.ImportJobId == job.Id)
+            .Select(x => new ImportSchedule { OrganizationId = x.Schedule.OrganizationId, RealmId = x.Schedule.RealmId,
+                CreatedByUserId = x.Schedule.CreatedByUserId }).SingleOrDefaultAsync(ct);
+        if (schedule is not null && await ImportScheduleAccess.BlockReasonAsync(db, schedule, ct) is { } blocked)
+        {
+            await CompleteAttemptAsync(new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null), "Failed", null,
+                blocked, "Scheduled import access changed before the QuickBooks write", ct);
+            return null;
+        }
         if (job.Entity == "Bill")
         {
             var bill = (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Single(x => x.RefNumber == next.RefNumber);
@@ -207,14 +229,15 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
     {
         if (!await RealmAllowedAsync(operatorId, realmId, ct)) return null;
         return await db.MappingPresets.Where(x => x.RealmId == realmId && x.OrganizationId == OrganizationFor(operatorId))
-            .Select(x => new MappingPresetSnapshot(x.Id, x.Name, x.Region, x.FieldsJson)).ToListAsync(ct);
+            .Select(x => new MappingPresetSnapshot(x.Id, x.Name, x.Region, x.FieldsJson, x.Entity)).ToListAsync(ct);
     }
 
     public async Task<Guid?> SaveMappingAsync(string operatorId, string realmId, string name, string region,
-        IReadOnlyDictionary<string, string> fields, CancellationToken ct)
+        IReadOnlyDictionary<string, string> fields, CancellationToken ct, string entity = "Invoice")
     {
         if (!await RealmAllowedAsync(operatorId, realmId, ct)) return null;
-        var preset = new MappingPreset { OrganizationId = OrganizationFor(operatorId), RealmId = realmId, Name = name, Region = region, FieldsJson = JsonSerializer.Serialize(fields) };
+        var preset = new MappingPreset { OrganizationId = OrganizationFor(operatorId), RealmId = realmId, Name = name, Region = region,
+            Entity = entity, FieldsJson = JsonSerializer.Serialize(fields) };
         db.MappingPresets.Add(preset);
         await db.SaveChangesAsync(ct);
         return preset.Id;

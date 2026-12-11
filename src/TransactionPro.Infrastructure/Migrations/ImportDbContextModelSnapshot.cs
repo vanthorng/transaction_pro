@@ -513,6 +513,132 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.ToTable("ImportJobs");
                 });
 
+            modelBuilder.Entity("TransactionPro.Infrastructure.ImportSchedule", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("Active")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid>("CreatedByUserId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("DayOfMonth")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Entity")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Frequency")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("MappingJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset>("NextRunAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("OrganizationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("PresetId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("RealmId")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Region")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<byte[]>("SourceBytes")
+                        .HasColumnType("bytea");
+
+                    b.Property<string>("SourceName")
+                        .HasColumnType("text");
+
+                    b.Property<string>("SourceSheet")
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset?>("SourceUploadedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("TimeZoneId")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("OrganizationId");
+
+                    b.HasIndex("Active", "NextRunAt");
+
+                    b.ToTable("ImportSchedules");
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.ImportScheduleRun", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Error")
+                        .HasColumnType("text");
+
+                    b.Property<Guid?>("ImportJobId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ScheduleId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("ScheduledAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<byte[]>("SourceBytes")
+                        .HasColumnType("bytea");
+
+                    b.Property<string>("SourceName")
+                        .HasColumnType("text");
+
+                    b.Property<string>("SourceSheet")
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset?>("StartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("ValidationJson")
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ImportJobId")
+                        .IsUnique();
+
+                    b.HasIndex("ScheduleId", "ScheduledAt")
+                        .IsUnique();
+
+                    b.HasIndex("Status", "ScheduledAt");
+
+                    b.ToTable("ImportScheduleRuns");
+                });
+
             modelBuilder.Entity("TransactionPro.Infrastructure.IntuitHandoff", b =>
                 {
                     b.Property<string>("CodeHash")
@@ -673,6 +799,12 @@ namespace TransactionPro.Infrastructure.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<string>("Entity")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("Invoice");
+
                     b.Property<string>("FieldsJson")
                         .IsRequired()
                         .HasColumnType("text");
@@ -696,7 +828,7 @@ namespace TransactionPro.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("OrganizationId", "RealmId", "Region", "Name")
+                    b.HasIndex("OrganizationId", "RealmId", "Region", "Name", "Entity")
                         .IsUnique();
 
                     b.ToTable("MappingPresets");
@@ -1017,6 +1149,32 @@ namespace TransactionPro.Infrastructure.Migrations
                         .HasForeignKey("OrganizationId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.ImportSchedule", b =>
+                {
+                    b.HasOne("TransactionPro.Infrastructure.Organization", null)
+                        .WithMany()
+                        .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.ImportScheduleRun", b =>
+                {
+                    b.HasOne("TransactionPro.Infrastructure.ImportJob", "ImportJob")
+                        .WithMany()
+                        .HasForeignKey("ImportJobId");
+
+                    b.HasOne("TransactionPro.Infrastructure.ImportSchedule", "Schedule")
+                        .WithMany()
+                        .HasForeignKey("ScheduleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("ImportJob");
+
+                    b.Navigation("Schedule");
                 });
 
             modelBuilder.Entity("TransactionPro.Infrastructure.IntuitHandoff", b =>

@@ -7,7 +7,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
     IContactGateway? contacts = null, ICatalogGateway? catalog = null)
 {
     public async Task<ImportJobSnapshot> SubmitAsync(string operatorId, string realmId, Guid jobId,
-        int expectedVersion, string[] selectedRefs, CancellationToken ct, string entity = "Invoice")
+        int expectedVersion, string[] selectedRefs, CancellationToken ct, string entity = "Invoice", Guid? scheduleRunId = null)
     {
         var job = await store.GetJobAsync(operatorId, realmId, jobId, ct)
             ?? throw new KeyNotFoundException("Import job not found");
@@ -32,7 +32,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
                 throw new InvalidOperationException($"{entity} {reference} is missing or has preview errors");
             refs.Add(candidate.RefNumber);
         }
-        return await store.TrySubmitAsync(operatorId, realmId, jobId, expectedVersion, refs, ct);
+        return await store.TrySubmitAsync(operatorId, realmId, jobId, expectedVersion, refs, ct, scheduleRunId);
     }
 
     public async Task RetryAsync(string operatorId, string realmId, Guid jobId, string refNumber, CancellationToken ct)

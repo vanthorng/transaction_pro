@@ -94,8 +94,19 @@ public static class ApiRoutes
         app.MapPost("/api/mappings", async (MappingRequest body, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
         {
             if (!await tenant.CanUseCompanyAsync(db, body.RealmId, ct)) return Results.NotFound();
-            var id = await store.SaveMappingAsync(tenant.OperatorId, body.RealmId, body.Name, body.Region, body.Fields, ct);
-            return id is null ? Results.NotFound() : Results.Ok(new { Id = id.Value });
+            var entity = body.Entity?.ToUpperInvariant() switch { null or "INVOICE" => "Invoice", "BILL" => "Bill", _ => null };
+            var region = body.Region?.ToUpperInvariant() switch { "US" => "US", "NONUS" => "NonUS", _ => null };
+            if (entity is null || region is null || string.IsNullOrWhiteSpace(body.Name) || body.Fields is null)
+                return Results.BadRequest(new { error = "Provide a name, US or NonUS region, fields, and Invoice or Bill entity" });
+            try
+            {
+                if (entity == "Bill") _ = ImportScheduleMapping.Parse(entity, JsonSerializer.Serialize(body.Fields));
+                var id = await store.SaveMappingAsync(tenant.OperatorId, body.RealmId, body.Name, region, body.Fields, ct, entity);
+                return id is null ? Results.NotFound() : Results.Ok(new { Id = id.Value });
+            }
+            catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
+            catch (DbUpdateException ex) when (ex.InnerException is Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.UniqueViolation })
+            { return Results.Conflict(new { error = "mapping_name_already_used" }); }
         }).WithTags("Mappings").WithSummary("Save a mapping preset");
     }
 
@@ -310,7 +321,7 @@ public static class ApiRoutes
 }
 
 public sealed record SubmitRequest(string RealmId, int PreviewVersion, string[] RefNumbers);
-public sealed record MappingRequest(string RealmId, string Name, string Region, Dictionary<string,string> Fields);
+public sealed record MappingRequest(string RealmId, string Name, string Region, Dictionary<string,string> Fields, string? Entity = null);
 public sealed record PreviewUploadForm(string RealmId, string Region, IFormFile File,
     string? SheetName, string? MappingJson, Guid? PresetId);
 public sealed record BillUploadForm(string RealmId, string Region, IFormFile File, string? SheetName);

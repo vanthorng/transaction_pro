@@ -5,7 +5,7 @@ using TransactionPro.Domain;
 namespace TransactionPro.Application;
 
 public sealed record PreviewCommand(string OperatorId, string RealmId, Region Region, string FileName,
-    Stream File, string? SheetName, string? MappingJson, Guid? PresetId);
+    Stream File, string? SheetName, string? MappingJson, Guid? PresetId, bool Scheduled = false);
 
 public sealed record PreviewResult(Guid JobId, int PreviewVersion, string[] SheetNames, string[] Headers,
     IReadOnlyDictionary<string, string> Mapping, string[] IgnoredHeaders, IReadOnlyList<PreparedInvoice> Invoices);
@@ -19,9 +19,15 @@ public sealed class PreviewInvoices(ITabularReader reader, IImportStore store, I
         await command.File.CopyToAsync(memory, ct);
         var hash = Convert.ToHexString(SHA256.HashData(memory.ToArray()));
         memory.Position = 0;
-        var document = reader.Read(memory, command.FileName, command.SheetName);
+        var document = command.Scheduled ? reader.Read(memory, command.FileName, command.SheetName, ImportScheduleMapping.MaxRows)
+            : reader.Read(memory, command.FileName, command.SheetName);
         InvoiceMap map;
-        if (!string.IsNullOrEmpty(command.MappingJson))
+        if (command.Scheduled)
+        {
+            map = new InvoiceMap(ImportScheduleMapping.Parse("Invoice", command.MappingJson!));
+            ImportScheduleMapping.ValidateDocument(document, map.Fields);
+        }
+        else if (!string.IsNullOrEmpty(command.MappingJson))
             map = new InvoiceMap(JsonSerializer.Deserialize<Dictionary<string, string>>(command.MappingJson) ?? []);
         else if (command.PresetId is Guid presetId)
         {
@@ -31,9 +37,7 @@ public sealed class PreviewInvoices(ITabularReader reader, IImportStore store, I
         }
         else map = InvoiceMap.FromMatchingHeaders(document);
 
-        var supportedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        { "RefNumber", "Customer", "TxnDate", "AmountsInclTax", "LineItem", "LineDesc", "LineQty", "LineUnitPrice", "LineAmount", "LineTaxCode", "LineTaxable" };
-        var consumedHeaders = map.Fields.Where(x => supportedTargets.Contains(x.Key)).Select(x => x.Value);
+        var consumedHeaders = map.Fields.Where(x => InvoiceMap.SupportedFields.Contains(x.Key)).Select(x => x.Value);
         var ignoredHeaders = document.Headers.Except(consumedHeaders, StringComparer.OrdinalIgnoreCase).ToArray();
         var candidates = InvoiceNormalizer.Normalize(map.Apply(document), command.Region);
         var prepared = new List<PreparedInvoice>();

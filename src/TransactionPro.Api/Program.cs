@@ -73,8 +73,10 @@ builder.Services.AddScoped<PreviewContacts>();
 builder.Services.AddScoped<PreviewBills>();
 builder.Services.AddScoped<PreviewInvoices>();
 builder.Services.AddScoped<ImportWorkflow>();
+builder.Services.AddScoped<ImportScheduleRunner>();
 builder.Services.AddHostedService<InvoiceImportWorker>();
 builder.Services.AddHostedService<ExportScheduleWorker>();
+builder.Services.AddHostedService<ImportScheduleWorker>();
 builder.Services.AddHostedService<BulkActionWorker>();
 var app = builder.Build();
 using (var scope = app.Services.CreateScope())
@@ -95,6 +97,7 @@ app.MapOrganizationRoutes();
 app.MapCompanyRoutes();
 app.MapExportRoutes();
 app.MapExportScheduleRoutes();
+app.MapImportScheduleRoutes();
 app.MapBulkDeleteRoutes();
 app.MapBulkDeactivationRoutes();
 app.MapTransactionProRoutes();

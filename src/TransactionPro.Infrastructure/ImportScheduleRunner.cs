@@ -1,0 +1,157 @@
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using TransactionPro.Application;
+using TransactionPro.Domain;
+
+namespace TransactionPro.Infrastructure;
+
+public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices invoices, PreviewBills bills, ImportWorkflow imports)
+{
+    public async Task<bool> TickAsync(CancellationToken ct)
+    {
+        await ReconcileAsync(ct);
+        var scheduled = await QueueDueAsync(ct);
+        return await ProcessQueuedAsync(ct) || scheduled;
+    }
+
+    private async Task<bool> QueueDueAsync(CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var candidateId = await db.ImportSchedules.Where(x => x.Active && x.NextRunAt <= now).OrderBy(x => x.NextRunAt)
+            .Select(x => (Guid?)x.Id).FirstOrDefaultAsync(ct);
+        if (candidateId is not Guid id) return false;
+
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var schedule = await db.ImportSchedules.FromSqlInterpolated($"SELECT * FROM \"ImportSchedules\" WHERE \"Id\" = {id} FOR UPDATE")
+            .SingleOrDefaultAsync(ct);
+        if (schedule is null || !schedule.Active || schedule.NextRunAt > now) return false;
+        var due = schedule.NextRunAt;
+        var next = ExportScheduleTime.Next(due, schedule.Frequency, schedule.TimeZoneId, schedule.DayOfMonth);
+        while (next <= now) next = ExportScheduleTime.Next(next.Value, schedule.Frequency, schedule.TimeZoneId, schedule.DayOfMonth);
+
+        var blocked = await ImportScheduleAccess.BlockReasonAsync(db, schedule, ct);
+        var previousRunActive = await db.ImportScheduleRuns.AnyAsync(x => x.ScheduleId == id &&
+            (x.Status == "Queued" || x.Status == "Preparing" || x.Status == "Submitted"), ct);
+        var status = blocked is not null ? "Blocked" : previousRunActive ? "Skipped" : schedule.SourceBytes is null ? "NoSource" : "Queued";
+        var run = new ImportScheduleRun
+        {
+            ScheduleId = id, ScheduledAt = due, Status = status, Error = blocked ?? (previousRunActive ? "previous_run_in_progress" : null),
+            CompletedAt = status == "Queued" ? null : now
+        };
+        if (status is "Queued" or "Blocked")
+        {
+            run.SourceName = schedule.SourceName;
+            run.SourceSheet = schedule.SourceSheet;
+            run.SourceBytes = status == "Queued" ? schedule.SourceBytes : null;
+            schedule.SourceName = null;
+            schedule.SourceSheet = null;
+            schedule.SourceBytes = null;
+            schedule.SourceUploadedAt = null;
+        }
+        schedule.Active = blocked is null && next is not null;
+        schedule.NextRunAt = next ?? due;
+        db.ImportScheduleRuns.Add(run);
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        // Subsequent worker steps update these rows directly with compare-and-set operations.
+        db.ChangeTracker.Clear();
+        return true;
+    }
+
+    private async Task<bool> ProcessQueuedAsync(CancellationToken ct)
+    {
+        var id = await db.ImportScheduleRuns.Where(x => x.Status == "Queued").OrderBy(x => x.ScheduledAt)
+            .Select(x => (Guid?)x.Id).FirstOrDefaultAsync(ct);
+        if (id is null) return false;
+        var changed = await db.ImportScheduleRuns.Where(x => x.Id == id && x.Status == "Queued")
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Preparing").SetProperty(x => x.StartedAt, DateTimeOffset.UtcNow), ct);
+        if (changed == 0) return true;
+        var run = await db.ImportScheduleRuns.AsNoTracking().SingleAsync(x => x.Id == id, ct);
+        var schedule = await db.ImportSchedules.Where(x => x.Id == run.ScheduleId).Select(x => new ImportSchedule
+        {
+            OrganizationId = x.OrganizationId, CreatedByUserId = x.CreatedByUserId, RealmId = x.RealmId,
+            Entity = x.Entity, Region = x.Region, MappingJson = x.MappingJson
+        }).SingleAsync(ct);
+
+        try
+        {
+            if (await ImportScheduleAccess.BlockReasonAsync(db, schedule, ct) is { } blocked)
+            {
+                await FinishAsync(run.Id, "Blocked", blocked, null, ct);
+                return true;
+            }
+
+            using var file = new MemoryStream(run.SourceBytes!, writable: false);
+            var operatorId = schedule.OrganizationId.ToString();
+            var region = Enum.Parse<Region>(schedule.Region);
+            Guid jobId;
+            int version;
+            (string RefNumber, IReadOnlyList<InvoiceIssue> Issues)[] documents;
+            if (schedule.Entity == "Bill")
+            {
+                var preview = await bills.ExecuteAsync(operatorId, schedule.RealmId, region, run.SourceName!, file, run.SourceSheet, ct, schedule.MappingJson);
+                (jobId, version) = (preview.JobId, preview.PreviewVersion);
+                documents = preview.Bills.Select(x => (x.RefNumber, x.Issues)).ToArray();
+            }
+            else
+            {
+                var preview = await invoices.ExecuteAsync(new(operatorId, schedule.RealmId, region, run.SourceName!,
+                    file, run.SourceSheet, schedule.MappingJson, null, Scheduled: true), ct);
+                if (preview is null)
+                {
+                    await FinishAsync(run.Id, "Blocked", "company_disconnected", null, ct);
+                    return true;
+                }
+                (jobId, version) = (preview.JobId, preview.PreviewVersion);
+                documents = preview.Invoices.Select(x => (x.RefNumber, x.Issues)).ToArray();
+            }
+
+            var attached = await db.ImportScheduleRuns.Where(x => x.Id == run.Id && x.Status == "Preparing")
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.ImportJobId, jobId), ct);
+            if (attached == 0) return true;
+            var failures = documents.Where(x => x.Issues.Any(i => i.Severity == IssueSeverity.Error))
+                .Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray();
+            if (failures.Length > 0)
+                await FinishAsync(run.Id, "ValidationFailed", "preview_errors", JsonSerializer.Serialize(failures), ct);
+            else if (await ImportScheduleAccess.BlockReasonAsync(db, schedule, ct) is { } lateBlock)
+                await FinishAsync(run.Id, "Blocked", lateBlock, null, ct);
+            else
+                await imports.SubmitAsync(operatorId, schedule.RealmId, jobId, version,
+                    documents.Select(x => x.RefNumber).ToArray(), ct, schedule.Entity, run.Id);
+        }
+        catch (InvalidDataException ex)
+        {
+            await FinishAsync(run.Id, "ValidationFailed", "invalid_source",
+                JsonSerializer.Serialize(new[] { new ScheduledValidationIssue("", [new("INVALID_SOURCE", ex.Message, [])]) }), ct);
+        }
+        catch (InvalidOperationException)
+        {
+            await FinishAsync(run.Id, "Failed", "could_not_submit_import", null, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await FinishAsync(run.Id, "Failed", "import_preparation_failed", null, ct);
+        }
+        return true;
+    }
+
+    private Task<int> FinishAsync(Guid id, string status, string error, string? validation, CancellationToken ct) =>
+        db.ImportScheduleRuns.Where(x => x.Id == id && x.Status == "Preparing").ExecuteUpdateAsync(s => s
+            .SetProperty(x => x.Status, status).SetProperty(x => x.Error, error).SetProperty(x => x.ValidationJson, validation)
+            .SetProperty(x => x.SourceBytes, (byte[]?)null).SetProperty(x => x.CompletedAt, DateTimeOffset.UtcNow), ct);
+
+    private async Task ReconcileAsync(CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var cutoff = now.AddMinutes(-15);
+        await db.ImportScheduleRuns.Where(x => x.Status == "Preparing" && x.StartedAt <= cutoff)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Failed").SetProperty(x => x.Error, "worker_interrupted")
+                .SetProperty(x => x.SourceBytes, (byte[]?)null).SetProperty(x => x.CompletedAt, now), ct);
+        var completed = db.ImportScheduleRuns.Where(x => x.Status == "Submitted" && x.ImportJob!.Status == "Completed");
+        await completed.Where(x => x.ImportJob!.Attempts.Any(a => a.State != "Succeeded"))
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "CompletedWithIssues").SetProperty(x => x.CompletedAt, now), ct);
+        await completed.ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Completed").SetProperty(x => x.CompletedAt, now), ct);
+    }
+}
+
+public sealed record ScheduledValidationIssue(string RefNumber, IReadOnlyList<InvoiceIssue> Issues);

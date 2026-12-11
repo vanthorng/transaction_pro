@@ -58,7 +58,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | Export | Invoice, Customer, Bill, Vendor, Item, and Account CSV with selected fields. Invoice and Bill support transaction date filters. |
 | Delete | Invoice and Bill bulk deletion by QuickBooks ID, with a preview, explicit confirmation, and per-record results. |
 | Deactivate | Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with a preview, explicit confirmation, and per-record results. |
-| Schedule | One-time, daily, weekly, and monthly exports; pause/resume |
+| Schedule | One-time, daily, weekly, and monthly exports and Invoice/Bill imports, with pause/resume and import run history. |
 | Company | OAuth connect/reconnect, list, disconnect, member grants |
 | Team | Sign in with Intuit, organization creation, single-use invitations, member removal, owner transfer |
 | Trial | 30 days from activation, one company, unlimited monthly records, status endpoint |
@@ -157,6 +157,35 @@ An organization owner or admin with an active trial can deactivate up to 25 reco
 3. Follow the `Location` header or call `GET /api/deactivations/{jobId}` for per-record results. The worker checks access, eligibility, and the QuickBooks version again before applying a sparse `Active=false` update. Records that changed or became inactive are skipped. Verify any `NeedsReview` outcome directly in QuickBooks before considering another job.
 
 Preview blocks inactive and missing records, customers and vendors with nonzero or unavailable balances, inventory with nonzero or unavailable stock, item categories, customer projects, and records with child records. It also blocks protected accounts, balance-sheet accounts without a confirmed zero balance, and accounts assigned to active products or services. QuickBooks may reject other dependencies when applying the update.
+
+### Schedule QBO Invoice and Bill imports
+
+Use an organization owner or admin session with an active trial and a connected QuickBooks company. Include the bearer token and `X-Organization-Id` header. Clients supply files through the API, one pending upload per schedule.
+
+1. Save a mapping with `POST /api/mappings`. For a Bill CSV with custom headers, use a body like the example below. Existing presets without an `entity` field are Invoice presets. Use `GET /api/mappings?realmId=<id>` to find their IDs.
+2. Create a schedule with `POST /api/import-schedules`. Set `name`, `realmId`, `entity`, `presetId`, `frequency`, `timeZoneId`, and a future `nextRunAt` in ISO 8601 format. Frequencies are `OneTime`, `Daily`, `Weekly`, and `Monthly`. The schedule saves the mapping and region from the preset as they were at creation time.
+3. Send `PUT /api/import-schedules/{scheduleId}/source` as multipart form data with one `file` and an optional `sheetName`. Specify the worksheet for a workbook with multiple sheets. A new valid upload replaces the pending file. Each occurrence consumes at most one file. For recurring schedules, upload a new file before each occurrence. An occurrence without a file records `NoSource`.
+4. Read `GET /api/import-schedules/{scheduleId}/runs` for history and `GET /api/import-schedules/{scheduleId}/runs/{runId}` for validation details and links to the import job and results CSV. History accepts `limit` and returns `nextBefore` for the next page. Use `PATCH /api/import-schedules/{scheduleId}` with `{"active":false}` or `{"active":true}` to pause or resume future runs, and `DELETE /api/import-schedules/{scheduleId}/source` to remove a pending file.
+
+```json
+{
+  "realmId": "<connected QBO company ID>",
+  "name": "Supplier bill spreadsheet",
+  "entity": "Bill",
+  "region": "US",
+  "fields": {
+    "RefNumber": "Document",
+    "Vendor": "Supplier",
+    "TxnDate": "Date",
+    "ExpenseAccount": "Ledger",
+    "ExpenseAmount": "Amount"
+  }
+}
+```
+
+Each CSV or XLSX file may contain up to 10 MB, 5,000 rows, and 500 documents. Map every populated source column to a supported field. The upload checks headers and file structure. At run time the existing previews check references, amounts, duplicates, and company settings. Any document with a validation error stops the entire automatic submission. A valid batch is queued through the existing import worker, which records individual QuickBooks outcomes. `CompletedWithIssues` means at least one submitted document failed or needs review.
+
+Source files are kept in PostgreSQL until they are replaced, removed, or processed. An occurrence missed during downtime can run when the service returns, but the scheduler skips additional missed occurrences and does not replay a consumed file.
 
 ### Configure Sign in with Intuit
 

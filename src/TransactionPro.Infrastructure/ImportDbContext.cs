@@ -109,6 +109,7 @@ public sealed class OAuthState
 
 public sealed class MappingPreset
 {
+    public string Entity { get; set; } = "Invoice";
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid OrganizationId { get; set; } = TenantIds.Legacy;
     public string RealmId { get; set; } = "";
@@ -218,6 +219,8 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
     public DbSet<ExportJob> ExportJobs => Set<ExportJob>();
     public DbSet<BulkActionJob> BulkActionJobs => Set<BulkActionJob>();
     public DbSet<ExportSchedule> ExportSchedules => Set<ExportSchedule>();
+    public DbSet<ImportSchedule> ImportSchedules => Set<ImportSchedule>();
+    public DbSet<ImportScheduleRun> ImportScheduleRuns => Set<ImportScheduleRun>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -268,7 +271,8 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<MappingPreset>().HasKey(x => x.Id);
         modelBuilder.Entity<MappingPreset>().Property(x => x.OrganizationId).HasDefaultValue(TenantIds.Legacy);
         modelBuilder.Entity<MappingPreset>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
-        modelBuilder.Entity<MappingPreset>().HasIndex(x => new { x.OrganizationId, x.RealmId, x.Region, x.Name }).IsUnique();
+        modelBuilder.Entity<MappingPreset>().Property(x => x.Entity).HasDefaultValue("Invoice");
+        modelBuilder.Entity<MappingPreset>().HasIndex(x => new { x.OrganizationId, x.RealmId, x.Region, x.Name, x.Entity }).IsUnique();
         modelBuilder.Entity<ImportJob>().HasKey(x => x.Id);
         modelBuilder.Entity<ImportJob>().Property(x => x.OrganizationId).HasDefaultValue(TenantIds.Legacy);
         modelBuilder.Entity<ImportJob>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
@@ -292,5 +296,12 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<ExportSchedule>().HasKey(x => x.Id);
         modelBuilder.Entity<ExportSchedule>().HasIndex(x => new { x.Active, x.NextRunAt });
         modelBuilder.Entity<ExportSchedule>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
+        modelBuilder.Entity<ImportSchedule>().HasIndex(x => new { x.Active, x.NextRunAt });
+        modelBuilder.Entity<ImportSchedule>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
+        modelBuilder.Entity<ImportScheduleRun>().HasIndex(x => new { x.ScheduleId, x.ScheduledAt }).IsUnique();
+        modelBuilder.Entity<ImportScheduleRun>().HasIndex(x => x.ImportJobId).IsUnique();
+        modelBuilder.Entity<ImportScheduleRun>().HasIndex(x => new { x.Status, x.ScheduledAt });
+        modelBuilder.Entity<ImportScheduleRun>().HasOne(x => x.Schedule).WithMany().HasForeignKey(x => x.ScheduleId);
+        modelBuilder.Entity<ImportScheduleRun>().HasOne(x => x.ImportJob).WithMany().HasForeignKey(x => x.ImportJobId);
     }
 }

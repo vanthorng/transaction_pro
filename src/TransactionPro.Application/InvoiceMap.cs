@@ -6,6 +6,11 @@ public sealed record TabularDocument(string[] SheetNames, string[] Headers, IRea
 
 public sealed record InvoiceMap(IReadOnlyDictionary<string, string> Fields)
 {
+    public static IReadOnlySet<string> SupportedFields { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "RefNumber", "Customer", "TxnDate", "AmountsInclTax", "LineItem", "LineDesc", "LineQty", "LineUnitPrice", "LineAmount", "LineTaxCode", "LineTaxable"
+    };
+
     public IReadOnlyList<SourceRow> Apply(TabularDocument document)
     {
         foreach (var field in new[] { "RefNumber", "Customer", "TxnDate", "LineItem" })
@@ -18,8 +23,7 @@ public sealed record InvoiceMap(IReadOnlyDictionary<string, string> Fields)
 
     public static InvoiceMap FromMatchingHeaders(TabularDocument document)
     {
-        var known = new[] { "RefNumber", "Customer", "TxnDate", "AmountsInclTax", "LineItem", "LineDesc", "LineQty", "LineUnitPrice", "LineAmount", "LineTaxCode", "LineTaxable" };
-        return new(known.Where(x => document.Headers.Contains(x, StringComparer.OrdinalIgnoreCase)).ToDictionary(x => x, x => x, StringComparer.OrdinalIgnoreCase));
+        return new(SupportedFields.Where(x => document.Headers.Contains(x, StringComparer.OrdinalIgnoreCase)).ToDictionary(x => x, x => x, StringComparer.OrdinalIgnoreCase));
     }
 }
 

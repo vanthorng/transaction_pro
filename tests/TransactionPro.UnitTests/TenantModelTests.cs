@@ -18,6 +18,6 @@ public sealed class TenantModelTests
         var mapping = db.Model.FindEntityType(typeof(MappingPreset));
         Assert.Contains(mapping!.GetIndexes(), index => index.IsUnique &&
             index.Properties.Select(p => p.Name).SequenceEqual(new[]
-            { nameof(MappingPreset.OrganizationId), nameof(MappingPreset.RealmId), nameof(MappingPreset.Region), nameof(MappingPreset.Name) }));
+            { nameof(MappingPreset.OrganizationId), nameof(MappingPreset.RealmId), nameof(MappingPreset.Region), nameof(MappingPreset.Name), nameof(MappingPreset.Entity) }));
     }
 }
