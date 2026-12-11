@@ -101,6 +101,7 @@ app.MapImportScheduleRoutes();
 app.MapBulkDeleteRoutes();
 app.MapScheduledDeleteRoutes();
 app.MapBulkDeactivationRoutes();
+app.MapScheduledDeactivationRoutes();
 app.MapTransactionProRoutes();
 app.Run();
 

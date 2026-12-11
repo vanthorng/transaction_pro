@@ -45,6 +45,7 @@ public sealed class BulkActionStore(ImportDbContext db)
     {
         var now = DateTimeOffset.UtcNow;
         var scheduled = job.ScheduledAt is not null;
+        var deletion = BulkAction.IsDelete(job.Entity);
         var expires = job.ScheduledAt?.AddMinutes(15) ?? job.ExpiresAt;
         var json = JsonSerializer.Serialize(selected.Select(x => x with { Row = x.Row with { Status = "Pending" } }).ToArray());
         await using var tx = await db.Database.BeginTransactionAsync(ct);
@@ -55,15 +56,20 @@ public sealed class BulkActionStore(ImportDbContext db)
                 .SetProperty(x => x.CandidatesJson, json), ct);
         if (count == 0) return false;
         db.AuditEvents.Add(new AuditEvent { OrganizationId = job.OrganizationId, RealmId = job.RealmId,
-            OperatorId = job.UserId.ToString(), Action = scheduled ? "ScheduledBulkDeleteConfirmed"
-                : BulkAction.IsDelete(job.Entity) ? "BulkDeleteConfirmed" : "BulkDeactivationConfirmed",
+            OperatorId = job.UserId.ToString(), Action = (scheduled, deletion) switch
+            {
+                (true, true) => "ScheduledBulkDeleteConfirmed",
+                (true, false) => "ScheduledBulkDeactivationConfirmed",
+                (false, true) => "BulkDeleteConfirmed",
+                _ => "BulkDeactivationConfirmed"
+            },
             JobId = job.Id, At = now });
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
         return true;
     }
 
-    public async Task<bool> CancelScheduledDeleteAsync(BulkActionJob job, Guid userId, CancellationToken ct)
+    public async Task<bool> CancelScheduledAsync(BulkActionJob job, Guid userId, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
         var rows = job.ReadCandidates().Select(x => WithOutcome(x, "Skipped", "cancelled")).ToArray();
@@ -74,7 +80,8 @@ public sealed class BulkActionStore(ImportDbContext db)
                 .SetProperty(x => x.CandidatesJson, json), ct);
         if (changed != 1) return false;
         db.AuditEvents.Add(new AuditEvent { OrganizationId = job.OrganizationId, RealmId = job.RealmId,
-            OperatorId = userId.ToString(), Action = "ScheduledBulkDeleteCancelled", JobId = job.Id, At = now });
+            OperatorId = userId.ToString(), Action = BulkAction.IsDelete(job.Entity) ? "ScheduledBulkDeleteCancelled" : "ScheduledBulkDeactivationCancelled",
+            JobId = job.Id, At = now });
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
         return true;

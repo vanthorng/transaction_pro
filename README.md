@@ -57,7 +57,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | Import | Invoice, Bill, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. Invoice and Bill support US and Non-US templates. |
 | Export | Invoice, Customer, Bill, Vendor, Item, and Account CSV with selected fields. Invoice and Bill support transaction date filters. |
 | Delete | Immediate and one-time scheduled Invoice and Bill bulk deletion by QuickBooks ID, with preview, confirmation, and per-record results. |
-| Deactivate | Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with a preview, explicit confirmation, and per-record results. |
+| Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Schedule | One-time, daily, weekly, and monthly exports and imports, with pause/resume and import run history. |
 | Company | OAuth connect/reconnect, list, disconnect, member grants |
 | Team | Sign in with Intuit, organization creation, single-use invitations, member removal, owner transfer |
@@ -168,6 +168,16 @@ An organization owner or admin with an active trial can deactivate up to 25 reco
 3. Follow the `Location` header or call `GET /api/deactivations/{jobId}` for per-record results. The worker checks access, eligibility, and the QuickBooks version again before applying a sparse `Active=false` update. Records that changed or became inactive are skipped. Verify any `NeedsReview` outcome directly in QuickBooks before considering another job.
 
 Preview blocks inactive and missing records, customers and vendors with nonzero or unavailable balances, inventory with nonzero or unavailable stock, item categories, customer projects, and records with child records. It also blocks protected accounts, balance-sheet accounts without a confirmed zero balance, and accounts assigned to active products or services. QuickBooks may reject other dependencies when applying the update.
+
+### Schedule bulk deactivation of QBO records
+
+An organization owner or admin with an active trial can schedule a one-time deactivation of up to 25 records of one type. Use QuickBooks IDs from the matching export. Supported entities are `Customer`, `Vendor`, `Item`, and `Account`.
+
+1. Send `POST /api/deactivation-schedules/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"Customer","ids":["221","222"],"scheduledAt":"2027-01-15T09:00:00+07:00"}`. Choose a future date, include the UTC offset, and review the returned time and eligibility.
+2. Send `POST /api/deactivation-schedules/{jobId}/confirm` as the same user before the scheduled time and within 15 minutes of preview. For example, use `{"realmId":"<id>","ids":["221"],"confirmation":"DEACTIVATE"}`. A confirmed job stays `Scheduled` until the worker claims it at or after the chosen time.
+3. Read `GET /api/deactivation-schedules/runs?realmId=<id>` for confirmed runs, or follow a run's `detailsUrl` to see individual outcomes. History accepts `limit` and `offset` and returns `nextOffset` when more runs are available. Use `DELETE /api/deactivation-schedules/{jobId}` to cancel a confirmed run before it starts. Cancelled runs stay in history.
+
+Before each update the worker rechecks access, eligibility, and the QuickBooks version from preview. Records that have changed or are already inactive are skipped, as are records that gain a balance, stock, or a protected dependency. A job expires if it cannot start within 15 minutes of its scheduled time. Uncertain writes appear as `NeedsReview` and require checking QuickBooks.
 
 ### Schedule QBO imports
 
