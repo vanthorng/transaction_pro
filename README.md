@@ -58,7 +58,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | Export | Invoice, Customer, Bill, Vendor, Item, and Account CSV with selected fields. Invoice and Bill support transaction date filters. |
 | Delete | Immediate and one-time scheduled Invoice and Bill bulk deletion by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
-| Reactivate | Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID with preview, confirmation, and run history. |
+| Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
 | Schedule | One-time, daily, weekly, and monthly exports and imports, with pause/resume and import run history. |
 | Company | OAuth connect/reconnect, list, disconnect, member grants |
 | Team | Sign in with Intuit, organization creation, single-use invitations, member removal, owner transfer |
@@ -189,6 +189,16 @@ An organization owner or admin with an active trial can reactivate up to 25 reco
 3. Read `GET /api/reactivations/runs?realmId=<id>` for confirmed runs, or call `GET /api/reactivations/{jobId}` for individual results. History accepts `limit` and `offset` and returns `nextOffset` when more results are available.
 
 The worker rechecks access, eligibility, and record versions before setting `Active=true`. Preview blocks already-active or missing records, inactive or missing parents, and items with unavailable or inactive linked accounts. Inventory items require a known zero quantity on hand. The API also blocks item categories and customer projects. Changed records are skipped. Verify any `NeedsReview` outcome directly in QuickBooks before starting another run. [Intuit's guidance on reactivating products and services](https://quickbooks.intuit.com/learn-support/en-us/help-article/small-business-processes/remove-merge-product-service/L3iSvRjH4_US_en_US)
+
+### Schedule bulk reactivation of QBO records
+
+An organization owner or admin with an active trial can schedule a one-time reactivation of up to 25 Customers, Vendors, Items, or Accounts of one type. Use the QuickBooks IDs from the matching export.
+
+1. Send `POST /api/reactivation-schedules/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"Customer","ids":["221","222"],"scheduledAt":"2027-01-15T09:00:00+07:00"}`. Choose a future date, include the UTC offset, and review the returned time and eligibility.
+2. Send `POST /api/reactivation-schedules/{jobId}/confirm` as the same user within 15 minutes of preview and before the scheduled time. For example, use `{"realmId":"<id>","ids":["221"],"confirmation":"REACTIVATE"}`. The confirmed job stays `Scheduled` until the worker claims it at or after the chosen time.
+3. View confirmed runs with `GET /api/reactivation-schedules/runs?realmId=<id>`. Follow the run's `detailsUrl` for individual outcomes. History accepts `limit` and `offset` and returns `nextOffset` when more runs are available. Use `DELETE /api/reactivation-schedules/{jobId}` to cancel a confirmed job before it starts. Cancelled and expired runs stay in history.
+
+The worker applies the same eligibility checks as immediate reactivation and rechecks access and the QuickBooks version before updating each record. A run expires if it cannot start within 15 minutes of its scheduled time. Review records reported as `NeedsReview` directly in QuickBooks.
 
 ### Schedule QBO imports
 

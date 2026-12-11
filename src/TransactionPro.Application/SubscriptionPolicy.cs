@@ -10,7 +10,7 @@ public static class PlanCatalog
         ["InvoiceImport", "BillImport", "CustomerImport", "VendorImport", "ItemImport", "AccountImport", "InvoiceExport", "CustomerExport", "BillExport", "VendorExport",
             "ItemExport", "AccountExport", "InvoiceDelete", "BillDelete", "CustomerDeactivate", "VendorDeactivate", "ItemDeactivate",
             "AccountDeactivate", "CustomerReactivate", "VendorReactivate", "ItemReactivate", "AccountReactivate",
-            "ExportSchedules", "ImportSchedules", "DeleteSchedules", "DeactivationSchedules", "TeamManagement"];
+            "ExportSchedules", "ImportSchedules", "DeleteSchedules", "DeactivationSchedules", "ReactivationSchedules", "TeamManagement"];
 
     private static readonly IReadOnlyList<PlanDefinition> Plans =
     [

@@ -20,7 +20,7 @@ public static class BulkDeleteRoutes
             IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct) =>
             PreviewDeleteAsync(new(request.RealmId, request.Entity, request.Ids), request.ScheduledAt.ToUniversalTime(), tenant, db, gateway, store, ct))
             .WithSummary("Preview a one-time permanent deletion at a specified time");
-        MapScheduleEndpoints(group, "/api/delete-schedules", deletion: true);
+        MapScheduleEndpoints(group, "/api/delete-schedules", BulkOperation.Delete);
     }
 
     public static void MapScheduledDeactivationRoutes(this WebApplication app)
@@ -30,15 +30,24 @@ public static class BulkDeleteRoutes
             IBulkDeactivationGateway gateway, BulkActionStore store, CancellationToken ct) =>
             PreviewDeactivationAsync(new(request.RealmId, request.Entity, request.Ids), request.ScheduledAt.ToUniversalTime(), tenant, db, gateway, store, ct))
             .WithSummary("Preview a one-time deactivation at a specified time");
-        MapScheduleEndpoints(group, "/api/deactivation-schedules", deletion: false);
+        MapScheduleEndpoints(group, "/api/deactivation-schedules", BulkOperation.Deactivate);
     }
 
-    private static void MapScheduleEndpoints(RouteGroupBuilder group, string path, bool deletion)
+    public static void MapScheduledReactivationRoutes(this WebApplication app)
     {
-        var operation = deletion ? BulkOperation.Delete : BulkOperation.Deactivate;
+        const string path = "/api/reactivation-schedules";
+        var group = app.MapGroup(path).RequireAuthorization().WithTags("Scheduled bulk reactivation");
+        group.MapPost("/preview", (ScheduledReactivationPreviewRequest request, RequestTenant tenant, ImportDbContext db,
+            IBulkReactivationGateway gateway, BulkActionStore store, CancellationToken ct) =>
+            PreviewReactivationAsync(new(request.RealmId, request.Entity, request.Ids), request.ScheduledAt.ToUniversalTime(), tenant, db, gateway, store, ct))
+            .WithSummary("Preview a one-time reactivation at a specified time");
+        MapScheduleEndpoints(group, path, BulkOperation.Reactivate);
+    }
+
+    private static void MapScheduleEndpoints(RouteGroupBuilder group, string path, BulkOperation operation)
+    {
         MapJobEndpoints(group, path, operation, scheduled: true);
         MapRunHistory(group, path, operation, scheduled: true);
-        var action = deletion ? "deletion" : "deactivation";
         group.MapDelete("/{jobId:guid}", async (Guid jobId, RequestTenant tenant, ImportDbContext db, BulkActionStore store, CancellationToken ct) =>
         {
             if (tenant.UserId is not Guid userId || !tenant.CanManageCompanies) return Results.Forbid();
@@ -47,7 +56,7 @@ public static class BulkDeleteRoutes
             if (job.Status == "Cancelled" || await store.CancelScheduledAsync(job, userId, ct)) return Results.NoContent();
             var current = await store.FindAsync(tenant.OrganizationId, jobId, ct);
             return current?.Status == "Cancelled" ? Results.NoContent() : Results.Conflict(new { error = "schedule_not_cancellable" });
-        }).WithSummary($"Cancel a confirmed {action} before the worker claims it");
+        }).WithSummary($"Cancel a confirmed {ActionName(operation)} before the worker claims it");
     }
 
     private static void MapRunHistory(RouteGroupBuilder group, string path, BulkOperation operation, bool scheduled)
@@ -117,28 +126,35 @@ public static class BulkDeleteRoutes
     {
         const string path = "/api/reactivations";
         var group = app.MapGroup(path).RequireAuthorization().WithTags("Bulk reactivation");
-        group.MapPost("/preview", async (ReactivationPreviewRequest request, RequestTenant tenant, ImportDbContext db,
+        group.MapPost("/preview", (ReactivationPreviewRequest request, RequestTenant tenant, ImportDbContext db,
             IBulkReactivationGateway gateway, BulkActionStore store, CancellationToken ct) =>
-        {
-            if (tenant.UserId is not Guid userId || !tenant.CanManageCompanies) return Results.Forbid();
-            var entity = ParseListEntity(request.Entity);
-            if (entity is null || !BulkAction.TryValidateIds(request.Ids)) return InvalidSelection(deletion: false);
-            if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();
-            try
-            {
-                var ids = request.Ids!;
-                var records = (await gateway.ReadAsync(request.RealmId, entity.Value, ids, ct)).ToDictionary(x => x.Id);
-                var candidates = ids.Select(id => BulkReactivation.Preview(id, records.GetValueOrDefault(id))).ToArray();
-                var job = await store.SavePreviewAsync(tenant.OrganizationId, userId, request.RealmId, entity.Value, candidates, ct, reactivation: true);
-                return Results.Created(PathFor(path, job.Id), Response(job));
-            }
-            catch (InvalidDataException)
-            { return Results.UnprocessableEntity(new { error = "qbo_validation_limit" }); }
-            catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
-            { return Results.Problem("Could not read records from QuickBooks Online.", statusCode: 502); }
-        }).WithSummary("Preview reactivation of inactive QuickBooks customers, vendors, items, or accounts");
+            PreviewReactivationAsync(request, null, tenant, db, gateway, store, ct))
+            .WithSummary("Preview reactivation of inactive QuickBooks customers, vendors, items, or accounts");
         MapJobEndpoints(group, path, BulkOperation.Reactivate);
         MapRunHistory(group, path, BulkOperation.Reactivate, scheduled: false);
+    }
+
+    private static async Task<IResult> PreviewReactivationAsync(ReactivationPreviewRequest request, DateTimeOffset? scheduledAt,
+        RequestTenant tenant, ImportDbContext db, IBulkReactivationGateway gateway, BulkActionStore store, CancellationToken ct)
+    {
+        if (tenant.UserId is not Guid userId || !tenant.CanManageCompanies) return Results.Forbid();
+        var entity = ParseListEntity(request.Entity);
+        if (entity is null || !BulkAction.TryValidateIds(request.Ids)) return InvalidSelection(deletion: false);
+        if (!ValidScheduleTime(scheduledAt)) return Results.BadRequest(new { error = "ScheduledAt must be a valid future time" });
+        if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();
+        try
+        {
+            var ids = request.Ids!;
+            var records = (await gateway.ReadAsync(request.RealmId, entity.Value, ids, ct)).ToDictionary(x => x.Id);
+            var candidates = ids.Select(id => BulkReactivation.Preview(id, records.GetValueOrDefault(id))).ToArray();
+            if (scheduledAt <= DateTimeOffset.UtcNow) return Results.Conflict(new { error = "scheduled_time_passed" });
+            var job = await store.SavePreviewAsync(tenant.OrganizationId, userId, request.RealmId, entity.Value, candidates, ct, scheduledAt, reactivation: true);
+            return Results.Created(PathFor(scheduledAt is null ? "/api/reactivations" : "/api/reactivation-schedules", job.Id), Response(job));
+        }
+        catch (InvalidDataException)
+        { return Results.UnprocessableEntity(new { error = "qbo_validation_limit" }); }
+        catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
+        { return Results.Problem("Could not read records from QuickBooks Online.", statusCode: 502); }
     }
 
     private static async Task<IResult> PreviewDeactivationAsync(DeactivationPreviewRequest request, DateTimeOffset? scheduledAt,
@@ -248,3 +264,4 @@ public sealed record DeleteConfirmRequest(string RealmId, string[]? Ids, string?
 public sealed record DeactivationPreviewRequest(string RealmId, string Entity, string[]? Ids);
 public sealed record ScheduledDeactivationPreviewRequest(string RealmId, string Entity, string[]? Ids, DateTimeOffset ScheduledAt);
 public sealed record ReactivationPreviewRequest(string RealmId, string Entity, string[]? Ids);
+public sealed record ScheduledReactivationPreviewRequest(string RealmId, string Entity, string[]? Ids, DateTimeOffset ScheduledAt);

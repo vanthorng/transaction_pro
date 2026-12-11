@@ -15,8 +15,10 @@ namespace TransactionPro.IntegrationTests;
 
 public sealed class BulkReactivationApiTests
 {
-    [Fact]
-    public async Task ConfirmsAndReactivatesOnlyEligibleRecordsAndKeepsSeparateHistory()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConfirmsAndReactivatesOnlyEligibleRecordsAndKeepsSeparateHistory(bool scheduled)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
@@ -33,8 +35,12 @@ public sealed class BulkReactivationApiTests
         created.EnsureSuccessStatusCode();
         var orgId = (await ReadJsonAsync(created)).GetProperty("id").GetGuid();
         const string realm = "reactivate-test-realm";
-        const string path = "/api/reactivations";
+        var path = scheduled ? "/api/reactivation-schedules" : "/api/reactivations";
+        var otherModePath = scheduled ? "/api/reactivations" : "/api/reactivation-schedules";
+        var scheduledAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds())
+            .ToOffset(TimeSpan.FromHours(7));
         var previousJob = Guid.NewGuid();
+        var otherModeJob = Guid.NewGuid();
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
         member.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
         using (var scope = factory.Services.CreateScope())
@@ -46,14 +52,17 @@ public sealed class BulkReactivationApiTests
             db.CompanyGrants.Add(new CompanyGrant { OrganizationId = orgId, RealmId = realm, UserId = memberId });
             db.BulkActionJobs.Add(new BulkActionJob { Id = previousJob, OrganizationId = orgId, RealmId = realm, Entity = BulkEntity.Account,
                 Status = "Completed", CandidatesJson = "[]", ConfirmedAt = DateTimeOffset.UtcNow });
+            db.BulkActionJobs.Add(new BulkActionJob { Id = otherModeJob, OrganizationId = orgId, RealmId = realm, Entity = BulkEntity.Account,
+                IsReactivation = true, Status = "Completed", CandidatesJson = "[]", ConfirmedAt = DateTimeOffset.UtcNow.AddHours(-2),
+                ScheduledAt = scheduled ? null : DateTimeOffset.UtcNow.AddHours(-1) });
             await db.SaveChangesAsync();
         }
         using var trial = await client.PostAsync("/api/subscriptions/trial", null);
         trial.EnsureSuccessStatusCode();
 
-        using var forbidden = await member.PostAsJsonAsync($"{path}/preview", new ReactivationPreviewRequest(realm, "Item", ["1"]));
+        using var forbidden = await PostPreviewAsync(member, "Item", ["1"]);
         Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
-        using var wrongEntity = await client.PostAsJsonAsync($"{path}/preview", new ReactivationPreviewRequest(realm, "Bill", ["1"]));
+        using var wrongEntity = await PostPreviewAsync(client, "Bill", ["1"]);
         Assert.Equal(HttpStatusCode.BadRequest, wrongEntity.StatusCode);
         var blockers = new Dictionary<string, string>
         {
@@ -65,6 +74,11 @@ public sealed class BulkReactivationApiTests
         {
             var preview = await PreviewAsync(entity, entity == "Account" ? ["1", "2", "3", "4", "5", "6", "7", "8"] : ["1", "2", "3", "4"]);
             Assert.Equal("Preview", Field(preview, "status"));
+            if (scheduled)
+            {
+                Assert.Equal(scheduledAt, preview.GetProperty("scheduledAt").GetDateTimeOffset());
+                Assert.True(preview.GetProperty("expiresAt").GetDateTimeOffset() < scheduledAt);
+            }
             Assert.Equal("Eligible", Field(Row(preview, "1"), "status"));
             Assert.Equal("already_active", Field(Row(preview, "2"), "code"));
             Assert.Equal(blocker, Field(Row(preview, "3"), "code"));
@@ -77,6 +91,8 @@ public sealed class BulkReactivationApiTests
         var confirmation = new DeleteConfirmRequest(realm, ["1", "5", "6", "7", "8"], "REACTIVATE");
         using var oldRoute = await client.PostAsJsonAsync($"/api/deactivations/{account}/confirm", confirmation with { Confirmation = "DEACTIVATE" });
         Assert.Equal(HttpStatusCode.NotFound, oldRoute.StatusCode);
+        using var otherMode = await client.PostAsJsonAsync($"{otherModePath}/{account}/confirm", confirmation);
+        Assert.Equal(HttpStatusCode.NotFound, otherMode.StatusCode);
         using var oldJob = await client.PostAsJsonAsync($"{path}/{previousJob}/confirm", confirmation);
         Assert.Equal(HttpStatusCode.NotFound, oldJob.StatusCode);
         using var noPhrase = await client.PostAsJsonAsync($"{path}/{account}/confirm", confirmation with { Confirmation = "DEACTIVATE" });
@@ -102,6 +118,33 @@ public sealed class BulkReactivationApiTests
         using var different = await client.PostAsJsonAsync($"{path}/{account}/confirm", confirmation with { Ids = ["1"] });
         Assert.Equal(HttpStatusCode.Conflict, different.StatusCode);
 
+        Guid? cancelled = null;
+        Guid? expired = null;
+        if (scheduled)
+        {
+            using var past = await client.PostAsJsonAsync($"{path}/preview", new ScheduledReactivationPreviewRequest(realm,
+                "Item", ["1"], DateTimeOffset.UtcNow.AddMinutes(-1)));
+            Assert.Equal(HttpStatusCode.BadRequest, past.StatusCode);
+            var pending = await ReadAsync(account);
+            Assert.Equal("Scheduled", Field(pending, "status"));
+            Assert.Equal(scheduledAt.AddMinutes(15), pending.GetProperty("expiresAt").GetDateTimeOffset());
+            using (var scope = factory.Services.CreateScope())
+                Assert.Null(await scope.ServiceProvider.GetRequiredService<BulkActionStore>().ClaimAsync(default));
+            Assert.Empty(qbo.Attempts);
+
+            cancelled = await PreviewAndConfirmAsync("Vendor", "9");
+            using var cancel = await client.DeleteAsync($"{path}/{cancelled}");
+            Assert.Equal(HttpStatusCode.NoContent, cancel.StatusCode);
+            Assert.Equal("cancelled", Field(Row(await ReadAsync(cancelled.Value), "9"), "code"));
+            expired = await PreviewAndConfirmAsync("Customer", "10");
+            var now = DateTimeOffset.UtcNow;
+            await SetTimesAsync([.. jobs.Values, cancelled.Value], now.AddSeconds(-1), now.AddMinutes(14));
+            await SetTimesAsync([expired.Value, unconfirmed], now.AddMinutes(-20), now.AddMinutes(-5));
+            var expiredResult = await WaitAsync(expired.Value, "Expired");
+            Assert.Equal("execution_expired", Field(Row(expiredResult, "10"), "code"));
+            Assert.Equal("Expired", Field(await ReadAsync(unconfirmed), "status"));
+        }
+
         foreach (var (_, id) in jobs)
         {
             var result = await WaitAsync(id);
@@ -120,10 +163,18 @@ public sealed class BulkReactivationApiTests
 
         using var history = JsonDocument.Parse(await client.GetStringAsync($"{path}/runs?realmId={realm}"));
         var runs = history.RootElement.GetProperty("runs").EnumerateArray().ToDictionary(x => x.GetProperty("jobId").GetGuid());
-        Assert.Equal(4, runs.Count);
+        Assert.Equal(scheduled ? 6 : 4, runs.Count);
         Assert.DoesNotContain(unconfirmed, runs.Keys);
         Assert.DoesNotContain(previousJob, runs.Keys);
+        Assert.DoesNotContain(otherModeJob, runs.Keys);
         Assert.Equal($"{path}/{account}", Field(runs[account], "detailsUrl"));
+        if (scheduled)
+        {
+            Assert.Equal("Cancelled", Field(runs[cancelled!.Value], "status"));
+            Assert.Equal("Expired", Field(runs[expired!.Value], "status"));
+        }
+        using var separateHistory = JsonDocument.Parse(await client.GetStringAsync($"{otherModePath}/runs?realmId={realm}"));
+        Assert.Equal(otherModeJob, Assert.Single(separateHistory.RootElement.GetProperty("runs").EnumerateArray()).GetProperty("jobId").GetGuid());
         using var page = JsonDocument.Parse(await client.GetStringAsync($"{path}/runs?realmId={realm}&limit=2"));
         Assert.Equal(2, page.RootElement.GetProperty("nextOffset").GetInt32());
         using var deniedHistory = await member.GetAsync($"{path}/runs?realmId={realm}");
@@ -131,13 +182,29 @@ public sealed class BulkReactivationApiTests
 
         using var auditScope = factory.Services.CreateScope();
         var audit = auditScope.ServiceProvider.GetRequiredService<ImportDbContext>();
-        Assert.Equal(4, await audit.AuditEvents.CountAsync(x => x.OrganizationId == orgId && x.Action == "BulkReactivationConfirmed"));
+        var auditAction = scheduled ? "ScheduledBulkReactivationConfirmed" : "BulkReactivationConfirmed";
+        Assert.Equal(scheduled ? 6 : 4, await audit.AuditEvents.CountAsync(x => x.OrganizationId == orgId && x.Action == auditAction));
+        if (scheduled)
+            Assert.Equal(1, await audit.AuditEvents.CountAsync(x => x.JobId == cancelled && x.Action == "ScheduledBulkReactivationCancelled"));
+
+        Task<HttpResponseMessage> PostPreviewAsync(HttpClient session, string entity, string[] ids) => scheduled
+            ? session.PostAsJsonAsync($"{path}/preview", new ScheduledReactivationPreviewRequest(realm, entity, ids, scheduledAt))
+            : session.PostAsJsonAsync($"{path}/preview", new ReactivationPreviewRequest(realm, entity, ids));
 
         async Task<JsonElement> PreviewAsync(string entity, string[] ids)
         {
-            using var response = await client.PostAsJsonAsync($"{path}/preview", new ReactivationPreviewRequest(realm, entity, ids));
+            using var response = await PostPreviewAsync(client, entity, ids);
             Assert.Equal(HttpStatusCode.Created, response.StatusCode);
             return await ReadJsonAsync(response);
+        }
+
+        async Task<Guid> PreviewAndConfirmAsync(string entity, string recordId)
+        {
+            var preview = await PreviewAsync(entity, [recordId]);
+            var id = preview.GetProperty("jobId").GetGuid();
+            using var response = await client.PostAsJsonAsync($"{path}/{id}/confirm", confirmation with { Ids = [recordId] });
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+            return id;
         }
 
         async Task<JsonElement> ReadAsync(Guid id)
@@ -147,16 +214,24 @@ public sealed class BulkReactivationApiTests
             return await ReadJsonAsync(response);
         }
 
-        async Task<JsonElement> WaitAsync(Guid id)
+        async Task<JsonElement> WaitAsync(Guid id, string status = "Completed")
         {
             var result = await ReadAsync(id);
             for (var i = 0; i < 100; i++)
             {
-                if (Field(result, "status") == "Completed") return result;
+                if (Field(result, "status") == status) return result;
                 await Task.Delay(250);
                 result = await ReadAsync(id);
             }
-            throw new InvalidOperationException($"Expected Completed. Last response: {result.GetRawText()}");
+            throw new InvalidOperationException($"Expected {status}. Last response: {result.GetRawText()}");
+        }
+
+        async Task SetTimesAsync(Guid[] ids, DateTimeOffset due, DateTimeOffset expires)
+        {
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            await db.BulkActionJobs.Where(x => ids.Contains(x.Id)).ExecuteUpdateAsync(s => s.SetProperty(x => x.ScheduledAt, due)
+                .SetProperty(x => x.ExpiresAt, expires));
         }
     }
 

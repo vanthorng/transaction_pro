@@ -32,6 +32,7 @@ public sealed class BulkActionJob
     {
         BulkActionStore.ReactivationPreview => "Preview",
         BulkActionStore.ReactivationQueued => "Queued",
+        BulkActionStore.ReactivationScheduled => "Scheduled",
         BulkActionStore.ReactivationRunning => "Running",
         _ => status
     };
@@ -39,9 +40,10 @@ public sealed class BulkActionJob
 
 public sealed class BulkActionStore(ImportDbContext db)
 {
-    // Older API instances only claim the original statuses during mixed-version deployment.
+    // Older API instances must not claim newer reactivation modes during a deployment.
     public const string ReactivationPreview = "ReactivationPreview";
     public const string ReactivationQueued = "ReactivationQueued";
+    public const string ReactivationScheduled = "ReactivationScheduled";
     public const string ReactivationRunning = "ReactivationRunning";
 
     public async Task<BulkActionJob> SavePreviewAsync(Guid orgId, Guid userId, string realmId, BulkEntity entity,
@@ -65,9 +67,14 @@ public sealed class BulkActionStore(ImportDbContext db)
     {
         var now = DateTimeOffset.UtcNow;
         var scheduled = job.ScheduledAt is not null;
-        var deletion = BulkAction.IsDelete(job.Entity);
         var previewStatus = job.IsReactivation ? ReactivationPreview : "Preview";
-        var nextStatus = job.IsReactivation ? ReactivationQueued : scheduled ? "Scheduled" : "Queued";
+        var nextStatus = (job.IsReactivation, scheduled) switch
+        {
+            (true, true) => ReactivationScheduled,
+            (true, false) => ReactivationQueued,
+            (false, true) => "Scheduled",
+            _ => "Queued"
+        };
         var expires = job.ScheduledAt?.AddMinutes(15) ?? job.ExpiresAt;
         var json = JsonSerializer.Serialize(selected.Select(x => x with { Row = x.Row with { Status = "Pending" } }).ToArray());
         await using var tx = await db.Database.BeginTransactionAsync(ct);
@@ -78,11 +85,13 @@ public sealed class BulkActionStore(ImportDbContext db)
                 .SetProperty(x => x.CandidatesJson, json), ct);
         if (count == 0) return false;
         db.AuditEvents.Add(new AuditEvent { OrganizationId = job.OrganizationId, RealmId = job.RealmId,
-            OperatorId = job.UserId.ToString(), Action = job.IsReactivation ? "BulkReactivationConfirmed" : (scheduled, deletion) switch
+            OperatorId = job.UserId.ToString(), Action = (scheduled, job.GetOperation()) switch
             {
-                (true, true) => "ScheduledBulkDeleteConfirmed",
-                (true, false) => "ScheduledBulkDeactivationConfirmed",
-                (false, true) => "BulkDeleteConfirmed",
+                (true, BulkOperation.Reactivate) => "ScheduledBulkReactivationConfirmed",
+                (false, BulkOperation.Reactivate) => "BulkReactivationConfirmed",
+                (true, BulkOperation.Delete) => "ScheduledBulkDeleteConfirmed",
+                (true, BulkOperation.Deactivate) => "ScheduledBulkDeactivationConfirmed",
+                (false, BulkOperation.Delete) => "BulkDeleteConfirmed",
                 _ => "BulkDeactivationConfirmed"
             },
             JobId = job.Id, At = now });
@@ -94,15 +103,21 @@ public sealed class BulkActionStore(ImportDbContext db)
     public async Task<bool> CancelScheduledAsync(BulkActionJob job, Guid userId, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
+        var scheduledStatus = job.IsReactivation ? ReactivationScheduled : "Scheduled";
         var rows = job.ReadCandidates().Select(x => WithOutcome(x, "Skipped", "cancelled")).ToArray();
         var json = JsonSerializer.Serialize(rows);
         await using var tx = await db.Database.BeginTransactionAsync(ct);
-        var changed = await db.BulkActionJobs.Where(x => x.Id == job.Id && x.ScheduledAt != null && x.Status == "Scheduled" && x.ExpiresAt > now)
+        var changed = await db.BulkActionJobs.Where(x => x.Id == job.Id && x.ScheduledAt != null && x.Status == scheduledStatus && x.ExpiresAt > now)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Cancelled").SetProperty(x => x.CompletedAt, now)
                 .SetProperty(x => x.CandidatesJson, json), ct);
         if (changed != 1) return false;
         db.AuditEvents.Add(new AuditEvent { OrganizationId = job.OrganizationId, RealmId = job.RealmId,
-            OperatorId = userId.ToString(), Action = BulkAction.IsDelete(job.Entity) ? "ScheduledBulkDeleteCancelled" : "ScheduledBulkDeactivationCancelled",
+            OperatorId = userId.ToString(), Action = job.GetOperation() switch
+            {
+                BulkOperation.Delete => "ScheduledBulkDeleteCancelled",
+                BulkOperation.Reactivate => "ScheduledBulkReactivationCancelled",
+                _ => "ScheduledBulkDeactivationCancelled"
+            },
             JobId = job.Id, At = now });
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
@@ -114,7 +129,8 @@ public sealed class BulkActionStore(ImportDbContext db)
         var now = DateTimeOffset.UtcNow;
         var stale = now.AddMinutes(-15);
         var staleJobs = await db.BulkActionJobs.AsNoTracking()
-            .Where(x => ((x.Status == "Queued" || x.Status == "Scheduled" || x.Status == ReactivationQueued) && x.ExpiresAt <= now) ||
+            .Where(x => ((x.Status == "Queued" || x.Status == "Scheduled" || x.Status == ReactivationQueued ||
+                          x.Status == ReactivationScheduled) && x.ExpiresAt <= now) ||
                 ((x.Status == "Running" || x.Status == ReactivationRunning) && x.ClaimedAt <= stale))
             .OrderBy(x => x.CreatedAt).Take(25).ToListAsync(ct);
         foreach (var expired in staleJobs)
@@ -136,7 +152,8 @@ public sealed class BulkActionStore(ImportDbContext db)
 
         now = DateTimeOffset.UtcNow;
         var ready = db.BulkActionJobs.Where(x => x.ExpiresAt > now &&
-            ((x.IsReactivation && x.Status == ReactivationQueued) ||
+            ((x.IsReactivation && ((x.Status == ReactivationQueued && x.ScheduledAt == null) ||
+                                   (x.Status == ReactivationScheduled && x.ScheduledAt <= now))) ||
              (!x.IsReactivation && (x.Status == "Queued" || (x.Status == "Scheduled" && x.ScheduledAt <= now)))));
         var next = await ready.AsNoTracking()
             .OrderBy(x => x.ConfirmedAt).FirstOrDefaultAsync(ct);
