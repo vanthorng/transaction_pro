@@ -83,14 +83,15 @@ public static class ImportScheduleRoutes
     {
         if (tenant.UserId is not Guid userId || !tenant.CanManageCompanies) return Results.Forbid();
         if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();
-        var entity = request.Entity?.ToUpperInvariant() switch { "INVOICE" => "Invoice", "BILL" => "Bill", _ => null };
+        var entity = ImportScheduleMapping.NormalizeEntity(request.Entity);
         if (entity is null || request.Name?.Trim() is not { Length: > 0 and <= 120 } name ||
             request.Frequency is not ("OneTime" or "Daily" or "Weekly" or "Monthly"))
-            return Results.BadRequest(new { error = "Provide a schedule name, Invoice or Bill, and OneTime, Daily, Weekly, or Monthly" });
+            return Results.BadRequest(new { error = "Provide a schedule name, Invoice, Bill, Customer, Vendor, Item, or Account, and OneTime, Daily, Weekly, or Monthly" });
         var preset = await db.MappingPresets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == request.PresetId &&
             x.OrganizationId == tenant.OrganizationId && x.RealmId == request.RealmId && x.Entity == entity, ct);
         if (preset is null) return Results.NotFound(new { error = "mapping_preset_not_found" });
-        if (preset.Region is not ("US" or "NonUS")) return Results.BadRequest(new { error = "Mapping region must be US or NonUS" });
+        if (ImportScheduleMapping.RequiresRegion(entity) && preset.Region is not ("US" or "NonUS"))
+            return Results.BadRequest(new { error = "Mapping region must be US or NonUS" });
         var due = request.NextRunAt.ToUniversalTime();
         if (due <= DateTimeOffset.UtcNow) return Results.BadRequest(new { error = "NextRunAt must be in the future" });
         try
@@ -139,8 +140,8 @@ public static class ImportScheduleRoutes
             await file.CopyToAsync(fileData, ct);
             fileData.Position = 0;
             var sheetName = sheet.Length == 0 ? null : sheet;
-            var document = reader.Read(fileData, fileName, sheetName, ImportScheduleMapping.MaxRows);
-            ImportScheduleMapping.ValidateDocument(document, ImportScheduleMapping.Parse(schedule.Entity, schedule.MappingJson));
+            var document = reader.Read(fileData, fileName, sheetName, ImportScheduleMapping.RowLimit(schedule.Entity));
+            ImportScheduleMapping.ValidateDocument(schedule.Entity, document, ImportScheduleMapping.Parse(schedule.Entity, schedule.MappingJson));
             var uploadedAt = DateTimeOffset.UtcNow;
             var bytes = fileData.ToArray();
             var updated = await db.ImportSchedules.Where(x => x.Id == scheduleId && x.OrganizationId == tenant.OrganizationId &&

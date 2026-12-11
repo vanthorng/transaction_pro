@@ -5,7 +5,8 @@ using TransactionPro.Domain;
 
 namespace TransactionPro.Infrastructure;
 
-public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices invoices, PreviewBills bills, ImportWorkflow imports)
+public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices invoices, PreviewBills bills,
+    PreviewContacts contacts, PreviewCatalog catalog, ImportWorkflow imports)
 {
     public async Task<bool> TickAsync(CancellationToken ct)
     {
@@ -81,43 +82,24 @@ public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices inv
                 return true;
             }
 
-            using var file = new MemoryStream(run.SourceBytes!, writable: false);
-            var operatorId = schedule.OrganizationId.ToString();
-            var region = Enum.Parse<Region>(schedule.Region);
-            Guid jobId;
-            int version;
-            (string RefNumber, IReadOnlyList<InvoiceIssue> Issues)[] documents;
-            if (schedule.Entity == "Bill")
+            var prepared = await PrepareAsync(schedule, run, ct);
+            if (prepared is null)
             {
-                var preview = await bills.ExecuteAsync(operatorId, schedule.RealmId, region, run.SourceName!, file, run.SourceSheet, ct, schedule.MappingJson);
-                (jobId, version) = (preview.JobId, preview.PreviewVersion);
-                documents = preview.Bills.Select(x => (x.RefNumber, x.Issues)).ToArray();
-            }
-            else
-            {
-                var preview = await invoices.ExecuteAsync(new(operatorId, schedule.RealmId, region, run.SourceName!,
-                    file, run.SourceSheet, schedule.MappingJson, null, Scheduled: true), ct);
-                if (preview is null)
-                {
-                    await FinishAsync(run.Id, "Blocked", "company_disconnected", null, ct);
-                    return true;
-                }
-                (jobId, version) = (preview.JobId, preview.PreviewVersion);
-                documents = preview.Invoices.Select(x => (x.RefNumber, x.Issues)).ToArray();
+                await FinishAsync(run.Id, "Blocked", "company_disconnected", null, ct);
+                return true;
             }
 
             var attached = await db.ImportScheduleRuns.Where(x => x.Id == run.Id && x.Status == "Preparing")
-                .ExecuteUpdateAsync(s => s.SetProperty(x => x.ImportJobId, jobId), ct);
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.ImportJobId, prepared.JobId), ct);
             if (attached == 0) return true;
-            var failures = documents.Where(x => x.Issues.Any(i => i.Severity == IssueSeverity.Error))
-                .Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray();
+            var failures = prepared.Records.Where(x => x.Issues.Any(i => i.Severity == IssueSeverity.Error)).ToArray();
             if (failures.Length > 0)
                 await FinishAsync(run.Id, "ValidationFailed", "preview_errors", JsonSerializer.Serialize(failures), ct);
             else if (await ImportScheduleAccess.BlockReasonAsync(db, schedule, ct) is { } lateBlock)
                 await FinishAsync(run.Id, "Blocked", lateBlock, null, ct);
             else
-                await imports.SubmitAsync(operatorId, schedule.RealmId, jobId, version,
-                    documents.Select(x => x.RefNumber).ToArray(), ct, schedule.Entity, run.Id);
+                await imports.SubmitAsync(schedule.OrganizationId.ToString(), schedule.RealmId, prepared.JobId, prepared.Version,
+                    prepared.Records.Select(x => x.RefNumber).ToArray(), ct, schedule.Entity, run.Id);
         }
         catch (InvalidDataException ex)
         {
@@ -134,6 +116,39 @@ public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices inv
         }
         return true;
     }
+
+    private async Task<ScheduledPreview?> PrepareAsync(ImportSchedule schedule, ImportScheduleRun run, CancellationToken ct)
+    {
+        using var file = new MemoryStream(run.SourceBytes!, writable: false);
+        var operatorId = schedule.OrganizationId.ToString();
+        var realmId = schedule.RealmId;
+        var fileName = run.SourceName!;
+        switch (schedule.Entity)
+        {
+            case "Invoice":
+                var invoice = await invoices.ExecuteAsync(new(operatorId, realmId, Enum.Parse<Region>(schedule.Region), fileName,
+                    file, run.SourceSheet, schedule.MappingJson, null, Scheduled: true), ct);
+                return invoice is null ? null : new(invoice.JobId, invoice.PreviewVersion,
+                    invoice.Invoices.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
+            case "Bill":
+                var bill = await bills.ExecuteAsync(operatorId, realmId, Enum.Parse<Region>(schedule.Region), fileName, file,
+                    run.SourceSheet, ct, schedule.MappingJson);
+                return new(bill.JobId, bill.PreviewVersion, bill.Bills.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
+            case "Customer" or "Vendor":
+                var contact = await contacts.ExecuteAsync(operatorId, realmId, Enum.Parse<ContactEntity>(schedule.Entity), fileName,
+                    file, run.SourceSheet, ignoreUnsupportedFields: false, ct, schedule.MappingJson);
+                return new(contact.JobId, contact.PreviewVersion,
+                    contact.Contacts.Select(x => new ScheduledValidationIssue(x.DisplayName, x.Issues)).ToArray());
+            case "Item" or "Account":
+                var entry = await catalog.ExecuteAsync(operatorId, realmId, Enum.Parse<CatalogEntity>(schedule.Entity), fileName,
+                    file, run.SourceSheet, ignoreUnsupportedFields: false, ct, schedule.MappingJson);
+                return new(entry.JobId, entry.PreviewVersion, entry.Entries.Select(x => new ScheduledValidationIssue(x.Name, x.Issues)).ToArray());
+            default:
+                throw new InvalidDataException("Unsupported import entity");
+        }
+    }
+
+    private sealed record ScheduledPreview(Guid JobId, int Version, ScheduledValidationIssue[] Records);
 
     private Task<int> FinishAsync(Guid id, string status, string error, string? validation, CancellationToken ct) =>
         db.ImportScheduleRuns.Where(x => x.Id == id && x.Status == "Preparing").ExecuteUpdateAsync(s => s

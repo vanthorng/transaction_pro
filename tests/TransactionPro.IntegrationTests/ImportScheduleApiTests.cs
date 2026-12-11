@@ -46,14 +46,14 @@ public sealed class ImportScheduleApiTests
         using var trial = await client.PostAsync("/api/subscriptions/trial", null);
         trial.EnsureSuccessStatusCode();
 
-        var invoicePreset = await SaveMappingAsync(new MappingRequest(realm, "Upload", "US", new()
+        var invoicePreset = await SaveMappingAsync(new MappingRequest(realm, "Upload", new()
         {
             ["RefNumber"] = "Document", ["TxnDate"] = "Date", ["Customer"] = "Client", ["LineItem"] = "Product", ["LineAmount"] = "Amount"
-        }));
-        var billPreset = await SaveMappingAsync(new MappingRequest(realm, "Upload", "US", new()
+        }, "US"));
+        var billPreset = await SaveMappingAsync(new MappingRequest(realm, "Upload", new()
         {
             ["RefNumber"] = "Document", ["TxnDate"] = "Date", ["Vendor"] = "Supplier", ["ExpenseAccount"] = "Ledger", ["ExpenseAmount"] = "Amount"
-        }, "Bill"));
+        }, "US", "Bill"));
         var due = DateTimeOffset.UtcNow.AddHours(1);
         var invoice = new CreateImportScheduleRequest("Invoices nightly", realm, "Invoice", invoicePreset, "Daily", "UTC", due);
         using var wrongPreset = await client.PostAsJsonAsync("/api/import-schedules", invoice with { PresetId = billPreset });

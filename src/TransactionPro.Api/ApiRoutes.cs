@@ -94,13 +94,17 @@ public static class ApiRoutes
         app.MapPost("/api/mappings", async (MappingRequest body, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
         {
             if (!await tenant.CanUseCompanyAsync(db, body.RealmId, ct)) return Results.NotFound();
-            var entity = body.Entity?.ToUpperInvariant() switch { null or "INVOICE" => "Invoice", "BILL" => "Bill", _ => null };
-            var region = body.Region?.ToUpperInvariant() switch { "US" => "US", "NONUS" => "NonUS", _ => null };
-            if (entity is null || region is null || string.IsNullOrWhiteSpace(body.Name) || body.Fields is null)
-                return Results.BadRequest(new { error = "Provide a name, US or NonUS region, fields, and Invoice or Bill entity" });
+            var entity = ImportScheduleMapping.NormalizeEntity(body.Entity ?? "Invoice");
+            if (entity is null || string.IsNullOrWhiteSpace(body.Name) || body.Fields is null)
+                return Results.BadRequest(new { error = "Provide a name, mapping fields, and Invoice, Bill, Customer, Vendor, Item, or Account entity" });
+            var region = ImportScheduleMapping.RequiresRegion(entity)
+                ? body.Region?.ToUpperInvariant() switch { "US" => "US", "NONUS" => "NonUS", _ => null }
+                : body.Region?.ToUpperInvariant() switch { null or "ANY" => ImportScheduleMapping.AnyRegion, _ => null };
+            if (region is null)
+                return Results.BadRequest(new { error = "Use US or NonUS for Invoice and Bill mappings. Omit the region or use Any for other mappings." });
             try
             {
-                if (entity == "Bill") _ = ImportScheduleMapping.Parse(entity, JsonSerializer.Serialize(body.Fields));
+                if (entity != "Invoice") _ = ImportScheduleMapping.Parse(entity, JsonSerializer.Serialize(body.Fields));
                 var id = await store.SaveMappingAsync(tenant.OperatorId, body.RealmId, body.Name, region, body.Fields, ct, entity);
                 return id is null ? Results.NotFound() : Results.Ok(new { Id = id.Value });
             }
@@ -321,7 +325,7 @@ public static class ApiRoutes
 }
 
 public sealed record SubmitRequest(string RealmId, int PreviewVersion, string[] RefNumbers);
-public sealed record MappingRequest(string RealmId, string Name, string Region, Dictionary<string,string> Fields, string? Entity = null);
+public sealed record MappingRequest(string RealmId, string Name, Dictionary<string, string> Fields, string? Region = null, string? Entity = null);
 public sealed record PreviewUploadForm(string RealmId, string Region, IFormFile File,
     string? SheetName, string? MappingJson, Guid? PresetId);
 public sealed record BillUploadForm(string RealmId, string Region, IFormFile File, string? SheetName);

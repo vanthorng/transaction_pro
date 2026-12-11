@@ -25,7 +25,7 @@ public sealed class PreviewInvoices(ITabularReader reader, IImportStore store, I
         if (command.Scheduled)
         {
             map = new InvoiceMap(ImportScheduleMapping.Parse("Invoice", command.MappingJson!));
-            ImportScheduleMapping.ValidateDocument(document, map.Fields);
+            ImportScheduleMapping.ValidateDocument("Invoice", document, map.Fields);
         }
         else if (!string.IsNullOrEmpty(command.MappingJson))
             map = new InvoiceMap(JsonSerializer.Deserialize<Dictionary<string, string>>(command.MappingJson) ?? []);

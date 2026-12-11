@@ -65,19 +65,22 @@ public sealed class PreviewCatalog(ITabularReader reader, ICatalogPreviewStore s
         "InitialCost", "InventoryValue"
     };
 
+    public static IReadOnlySet<string> SupportedFields(CatalogEntity entity) => entity == CatalogEntity.Item ? ItemFields : AccountFields;
+
     public async Task<CatalogPreviewResult> ExecuteAsync(string operatorId, string realmId, CatalogEntity entity, string fileName,
-        Stream file, string? sheetName, bool ignoreUnsupportedFields, CancellationToken ct)
+        Stream file, string? sheetName, bool ignoreUnsupportedFields, CancellationToken ct, string? scheduledMappingJson = null)
     {
         using var buffer = new MemoryStream();
         await file.CopyToAsync(buffer, ct);
         var hash = Convert.ToHexString(SHA256.HashData(buffer.GetBuffer().AsSpan(0, (int)buffer.Length)));
         buffer.Position = 0;
-        var document = reader.Read(buffer, fileName, sheetName, maxRows: 500);
+        var document = reader.Read(buffer, fileName, sheetName, maxRows: ImportScheduleMapping.MaxListRows);
+        if (scheduledMappingJson is not null) document = ImportScheduleMapping.Apply(entity.ToString(), document, scheduledMappingJson);
         var typeColumn = entity == CatalogEntity.Item ? "Type" : "AccountType";
         if (new[] { "Name", typeColumn }.Except(document.Headers, StringComparer.OrdinalIgnoreCase).Any())
             throw new InvalidDataException($"Include the Name and {typeColumn} columns");
         if (document.Rows.Count == 0) throw new InvalidDataException("The file contains no rows");
-        var supported = entity == CatalogEntity.Item ? ItemFields : AccountFields;
+        var supported = SupportedFields(entity);
         var ignored = document.Headers.Where(x => !supported.Contains(x)).ToArray();
 
         // Look up account references once per file. Approval still depends on the online duplicate check.

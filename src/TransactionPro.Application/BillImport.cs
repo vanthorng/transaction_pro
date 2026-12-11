@@ -54,20 +54,13 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
         var hash = Convert.ToHexString(SHA256.HashData(memory.ToArray()));
         memory.Position = 0;
         var document = reader.Read(memory, fileName, sheetName, maxRows: 5_000);
-        var headers = document.Headers;
-        var rowsToImport = document.Rows;
+        var import = document;
         if (scheduledMappingJson is not null)
-        {
-            var fields = ImportScheduleMapping.Parse("Bill", scheduledMappingJson);
-            ImportScheduleMapping.ValidateDocument(document, fields);
-            headers = fields.Keys.ToArray();
-            rowsToImport = document.Rows.Select(row => new SourceRow(row.Number,
-                fields.ToDictionary(x => x.Key, x => row.Get(x.Value), StringComparer.OrdinalIgnoreCase))).ToArray();
-        }
-        var missing = new[] { "RefNumber", "Vendor", "TxnDate" }.Except(headers, StringComparer.OrdinalIgnoreCase).ToArray();
+            import = ImportScheduleMapping.Apply("Bill", document, scheduledMappingJson);
+        var missing = new[] { "RefNumber", "Vendor", "TxnDate" }.Except(import.Headers, StringComparer.OrdinalIgnoreCase).ToArray();
         if (missing.Length > 0) throw new InvalidDataException($"Missing Bill columns: {string.Join(", ", missing)}");
         if (document.Rows.Count == 0) throw new InvalidDataException("The file contains no Bill rows");
-        var groups = rowsToImport.GroupBy(x => x.Get("RefNumber"), StringComparer.OrdinalIgnoreCase).ToArray();
+        var groups = import.Rows.GroupBy(x => x.Get("RefNumber"), StringComparer.OrdinalIgnoreCase).ToArray();
         if (groups.Length > 500) throw new InvalidDataException("A Bill preview can contain up to 500 bills");
         var country = await qbo.GetCountryAsync(realmId, ct);
         if (string.IsNullOrWhiteSpace(country)) throw new InvalidDataException("Could not determine the QBO company country");
@@ -75,7 +68,7 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
         if (us != (region == Region.US))
             throw new InvalidDataException("The selected region does not match the QBO company country");
 
-        var ignored = headers.Where(header => !SupportedFields.Contains(header)).ToArray();
+        var ignored = import.Headers.Where(header => !SupportedFields.Contains(header)).ToArray();
         var cache = new Dictionary<(BillReference Kind, string Name), (string? Id, bool Ambiguous)>();
         var bills = new List<PreparedBill>(groups.Length);
         foreach (var group in groups)

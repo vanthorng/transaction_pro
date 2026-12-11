@@ -43,6 +43,9 @@ public sealed class PreviewContacts(ITabularReader reader, IContactPreviewStore 
         "DisplayName", "Company", "CompanyName", "Title", "FirstName", "MiddleName", "LastName", "Suffix",
         "PrintOnCheckName", "Email", "PrimaryEmail", "PhoneNumber", "MobileNumber", "FaxNumber", "OtherNumber", "WebSite", "Active"
     ];
+    public static IReadOnlyList<string> NameFields { get; } = ["DisplayName", "Company", "CompanyName", "FirstName", "LastName"];
+    private static readonly IReadOnlySet<string> CustomerFields = BuildSupportedFields(ContactEntity.Customer);
+    private static readonly IReadOnlySet<string> VendorFields = BuildSupportedFields(ContactEntity.Vendor);
     private static readonly HashSet<string> UnsupportedSettings = new(StringComparer.OrdinalIgnoreCase)
     {
         "Currency", "SalesTerm", "DefaultTaxCode", "TaxExemptionReason", "ResaleNumber", "TaxIdentifier", "Vendor1099",
@@ -50,19 +53,10 @@ public sealed class PreviewContacts(ITabularReader reader, IContactPreviewStore 
         "ParentRef", "OpeningBalance", "Balance"
     };
 
-    public async Task<ContactPreviewResult> ExecuteAsync(string operatorId, string realmId, ContactEntity entity,
-        string fileName, Stream file, string? sheetName, bool ignoreUnsupportedFields, CancellationToken ct)
-    {
-        using var buffer = new MemoryStream();
-        await file.CopyToAsync(buffer, ct);
-        var hash = Convert.ToHexString(SHA256.HashData(buffer.GetBuffer().AsSpan(0, (int)buffer.Length)));
-        buffer.Position = 0;
-        var document = reader.Read(buffer, fileName, sheetName, maxRows: 500);
-        if (!document.Headers.Intersect(new[] { "DisplayName", "Company", "CompanyName", "FirstName", "LastName" },
-            StringComparer.OrdinalIgnoreCase).Any())
-            throw new InvalidDataException("Include DisplayName, a company name, or first and last name columns");
-        if (document.Rows.Count == 0) throw new InvalidDataException("The file contains no contact rows");
+    public static IReadOnlySet<string> SupportedFields(ContactEntity entity) => entity == ContactEntity.Customer ? CustomerFields : VendorFields;
 
+    private static IReadOnlySet<string> BuildSupportedFields(ContactEntity entity)
+    {
         var supported = new HashSet<string>(Common, StringComparer.OrdinalIgnoreCase);
         var billingPrefix = entity == ContactEntity.Customer ? "BillingAddress" : "Address";
         supported.UnionWith(AddressFields.Select(field => billingPrefix + field));
@@ -71,6 +65,24 @@ public sealed class PreviewContacts(ITabularReader reader, IContactPreviewStore 
             supported.Add("Notes");
             supported.UnionWith(AddressFields.Select(field => "ShippingAddress" + field));
         }
+        return supported;
+    }
+
+    public async Task<ContactPreviewResult> ExecuteAsync(string operatorId, string realmId, ContactEntity entity,
+        string fileName, Stream file, string? sheetName, bool ignoreUnsupportedFields, CancellationToken ct, string? scheduledMappingJson = null)
+    {
+        using var buffer = new MemoryStream();
+        await file.CopyToAsync(buffer, ct);
+        var hash = Convert.ToHexString(SHA256.HashData(buffer.GetBuffer().AsSpan(0, (int)buffer.Length)));
+        buffer.Position = 0;
+        var document = reader.Read(buffer, fileName, sheetName, maxRows: ImportScheduleMapping.MaxListRows);
+        if (scheduledMappingJson is not null) document = ImportScheduleMapping.Apply(entity.ToString(), document, scheduledMappingJson);
+        if (!document.Headers.Intersect(NameFields, StringComparer.OrdinalIgnoreCase).Any())
+            throw new InvalidDataException("Include DisplayName, a company name, or first and last name columns");
+        if (document.Rows.Count == 0) throw new InvalidDataException("The file contains no contact rows");
+
+        var billingPrefix = entity == ContactEntity.Customer ? "BillingAddress" : "Address";
+        var supported = SupportedFields(entity);
         var ignored = document.Headers.Where(header => !supported.Contains(header)).ToArray();
         var parsed = document.Rows.Select(row => Parse(row, entity, billingPrefix, ignored, ignoreUnsupportedFields));
 
