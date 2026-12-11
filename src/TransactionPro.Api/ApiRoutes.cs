@@ -72,6 +72,8 @@ public static class ApiRoutes
         }).WithTags("Bill imports").WithSummary("Retry a bill after checking QBO for an existing document");
         MapContactImports(app, ContactEntity.Customer, "customers", "Customers");
         MapContactImports(app, ContactEntity.Vendor, "vendors", "Vendors");
+        MapCatalogImports(app, CatalogEntity.Item, "items", "Products and Services");
+        MapCatalogImports(app, CatalogEntity.Account, "accounts", "Accounts");
         app.MapPost("/api/imports/{jobId:guid}/retry/{refNumber}", async (Guid jobId, string refNumber, string realmId, ImportWorkflow service, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
         {
             if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
@@ -95,6 +97,61 @@ public static class ApiRoutes
             var id = await store.SaveMappingAsync(tenant.OperatorId, body.RealmId, body.Name, body.Region, body.Fields, ct);
             return id is null ? Results.NotFound() : Results.Ok(new { Id = id.Value });
         }).WithTags("Mappings").WithSummary("Save a mapping preset");
+    }
+
+    private static void MapCatalogImports(WebApplication app, CatalogEntity entity, string path, string worksheet)
+    {
+        var group = app.MapGroup($"/api/imports/{path}").WithTags($"{entity} imports");
+        group.MapPost("/preview", async (HttpRequest request, PreviewCatalog preview, ImportDbContext db,
+            RequestTenant tenant, CancellationToken ct) =>
+        {
+            if (!request.HasFormContentType) return Results.BadRequest(new { error = "Use multipart form data" });
+            try
+            {
+                var form = await request.ReadFormAsync(ct);
+                var realmId = form["realmId"].ToString();
+                if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
+                var ignoreText = form["ignoreUnsupportedFields"].ToString();
+                var ignore = false;
+                if (ignoreText.Length > 0 && !bool.TryParse(ignoreText, out ignore))
+                    return Results.BadRequest(new { error = "ignoreUnsupportedFields must be true or false" });
+                var file = form.Files.GetFile("file");
+                if (file is null || file.Length is 0 or > 10 * 1024 * 1024)
+                    return Results.BadRequest(new { error = "File must be 1 byte to 10 MB" });
+                await using var stream = file.OpenReadStream();
+                var sheet = form["sheetName"].ToString();
+                return Results.Ok(await preview.ExecuteAsync(tenant.OperatorId, realmId, entity, file.FileName,
+                    stream, sheet.Length == 0 ? null : sheet, ignore, ct));
+            }
+            catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
+            catch (Microsoft.VisualBasic.FileIO.MalformedLineException)
+            { return Results.BadRequest(new { error = "Malformed CSV row" }); }
+            catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
+            { return Results.Problem("Could not validate these records in QuickBooks Online.", statusCode: 502); }
+        }).Accepts<ContactUploadForm>("multipart/form-data").DisableAntiforgery().Produces<CatalogPreviewResult>()
+            .WithSummary($"Preview and validate a CSV or XLSX {entity} file")
+            .WithDescription($"Supply realmId and file. Use sheetName={worksheet} for the supplied workbooks.");
+
+        group.MapPost("/{jobId:guid}/submit", (Guid jobId, CatalogSubmitRequest body, ImportWorkflow service,
+            ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
+            Queue(jobId, new SubmitRequest(body.RealmId, body.PreviewVersion, body.Names), service, db, tenant, entity.ToString(), ct))
+            .WithSummary($"Queue selected validated {path}");
+
+        group.MapPost("/{jobId:guid}/retry", async (Guid jobId, CatalogRetryRequest body, ImportWorkflow service,
+            ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
+        {
+            if (!await tenant.CanUseCompanyAsync(db, body.RealmId, ct)) return Results.NotFound();
+            if (string.IsNullOrWhiteSpace(body.Name)) return Results.BadRequest(new { error = "Name is required" });
+            try
+            {
+                await service.RetryCatalogAsync(tenant.OperatorId, body.RealmId, jobId, body.Name, entity, ct);
+                return Results.Accepted();
+            }
+            catch (KeyNotFoundException) { return Results.NotFound(); }
+            catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+            catch (Exception ex) when (ex is HttpRequestException or InvalidDataException or Intuit.Ipp.Exception.IdsException)
+            { return Results.Problem("Could not reconcile this record in QuickBooks Online.", statusCode: 502); }
+        }).WithSummary($"Recheck QBO before retrying an uncertain {entity} import");
     }
 
     private static void MapContactImports(WebApplication app, ContactEntity entity, string path, string worksheet)
@@ -241,6 +298,7 @@ public static class ApiRoutes
         {
             "Bill" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.SourceRows)),
+            "Item" or "Account" => (JsonSerializer.Deserialize<PreparedCatalogEntry[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.Name, x.SourceRows)),
             _ => (JsonSerializer.Deserialize<PreparedInvoice[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows))
         };
         var sourceRows = references.ToDictionary(x => x.RefNumber, x => string.Join(';', x.SourceRows), StringComparer.OrdinalIgnoreCase);
@@ -259,5 +317,7 @@ public sealed record BillUploadForm(string RealmId, string Region, IFormFile Fil
 public sealed record ContactUploadForm(string RealmId, IFormFile File, string? SheetName, bool? IgnoreUnsupportedFields);
 public sealed record ContactSubmitRequest(string RealmId, int PreviewVersion, string[] DisplayNames);
 public sealed record ContactRetryRequest(string RealmId, string DisplayName);
+public sealed record CatalogSubmitRequest(string RealmId, int PreviewVersion, string[] Names);
+public sealed record CatalogRetryRequest(string RealmId, string Name);
 
 

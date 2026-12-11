@@ -6,7 +6,7 @@ using TransactionPro.Domain;
 
 namespace TransactionPro.Infrastructure;
 
-public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPreviewStore, IContactPreviewStore
+public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPreviewStore, IContactPreviewStore, ICatalogPreviewStore
 {
     private static Guid OrganizationFor(string operatorId) => operatorId == "admin" ? TenantIds.Legacy : Guid.Parse(operatorId);
     private static ImportJobSnapshot Snapshot(ImportJob job) => new(job.Id, job.RealmId, job.Status, job.PreviewVersion, job.PayloadJson, job.Entity);
@@ -28,6 +28,10 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
     public Task<(Guid JobId, int PreviewVersion)> SaveContactPreviewAsync(string operatorId, string realmId, ContactEntity entity,
         string fileName, string fileSha256, IReadOnlyList<PreparedContact> contacts, CancellationToken ct) =>
         SaveAsync(operatorId, realmId, null, fileName, fileSha256, entity.ToString(), JsonSerializer.Serialize(contacts), ct);
+
+    public Task<(Guid JobId, int PreviewVersion)> SaveCatalogPreviewAsync(string operatorId, string realmId, CatalogEntity entity,
+        string fileName, string fileSha256, IReadOnlyList<PreparedCatalogEntry> entries, CancellationToken ct) =>
+        SaveAsync(operatorId, realmId, null, fileName, fileSha256, entity.ToString(), JsonSerializer.Serialize(entries), ct);
 
     private async Task<(Guid JobId, int PreviewVersion)> SaveAsync(string operatorId, string realmId, Region? region,
         string fileName, string fileSha256, string entity, string payload, CancellationToken ct)
@@ -59,9 +63,22 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             var scopes = job.Entity == "Bill"
                 ? (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).ToDictionary(x => x.RefNumber, x => "Bill:" + x.VendorId)
                 : null;
-            var defaultScope = job.Entity is "Customer" or "Vendor" ? "ContactDisplayName" : "";
+            var defaultScope = job.Entity switch
+            {
+                "Customer" or "Vendor" => "ContactDisplayName",
+                "Item" or "Account" => job.Entity,
+                _ => ""
+            };
+            var accountNumbers = job.Entity == "Account"
+                ? (JsonSerializer.Deserialize<PreparedCatalogEntry[]>(job.PayloadJson) ?? [])
+                    .Where(x => x.Account?.Number is { Length: > 0 })
+                    .ToDictionary(x => x.Name, x => x.Account!.Number.ToUpperInvariant())
+                : null;
             db.InvoiceAttempts.AddRange(refs.Select(r => new InvoiceAttempt
-                { JobId = jobId, RealmId = realmId, RefNumber = r, ReferenceScope = scopes?[r] ?? defaultScope }));
+            {
+                JobId = jobId, RealmId = realmId, RefNumber = r, ReferenceScope = scopes?[r] ?? defaultScope,
+                SecondaryKey = accountNumbers?.GetValueOrDefault(r)
+            }));
             db.AuditEvents.Add(new AuditEvent { OrganizationId = OrganizationFor(operatorId), RealmId = realmId, OperatorId = operatorId, JobId = jobId, Action = "ImportSubmitted" });
             try { await db.SaveChangesAsync(ct); }
             catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
@@ -71,6 +88,8 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 {
                     "Bill" => "This vendor's bill reference is already reserved in this QBO company",
                     "Customer" or "Vendor" => "This display name is already reserved by a Customer or Vendor import in this QBO company",
+                    "Account" => "This account name or number is already reserved by an Account import in this QBO company",
+                    "Item" => "This item name is already reserved by an Item import in this QBO company",
                     _ => "Invoice document number is already queued in this QBO company"
                 };
                 throw new InvalidOperationException(message, ex);
@@ -143,6 +162,12 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             var contact = (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Single(x => x.DisplayName == next.RefNumber);
             return new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null, Contact: contact,
                 ContactType: Enum.Parse<ContactEntity>(job.Entity));
+        }
+        if (job.Entity is "Item" or "Account")
+        {
+            var entry = (JsonSerializer.Deserialize<PreparedCatalogEntry[]>(job.PayloadJson) ?? []).Single(x => x.Name == next.RefNumber);
+            return new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null, CatalogEntry: entry,
+                CatalogType: Enum.Parse<CatalogEntity>(job.Entity));
         }
         var invoice = (JsonSerializer.Deserialize<List<PreparedInvoice>>(job.PayloadJson) ?? [])
             .Single(x => x.RefNumber == next.RefNumber);

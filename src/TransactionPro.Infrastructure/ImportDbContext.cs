@@ -137,6 +137,7 @@ public sealed class ImportJob
 public sealed class InvoiceAttempt
 {
     public string ReferenceScope { get; set; } = "";
+    public string? SecondaryKey { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid JobId { get; set; }
     public string RealmId { get; set; } = "";
@@ -275,6 +276,8 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<ImportJob>().Property(x => x.Entity).HasDefaultValue("Invoice");
         modelBuilder.Entity<InvoiceAttempt>().Property(x => x.ReferenceScope).HasDefaultValue("");
         modelBuilder.Entity<InvoiceAttempt>().HasIndex(x => new { x.RealmId, x.ReferenceScope, x.RefNumberKey }).IsUnique().HasFilter("\"State\" <> 'Failed'");
+        modelBuilder.Entity<InvoiceAttempt>().HasIndex(x => new { x.RealmId, x.ReferenceScope, x.SecondaryKey })
+            .IsUnique().HasFilter("\"SecondaryKey\" IS NOT NULL AND \"State\" <> 'Failed'");
         modelBuilder.Entity<InvoiceAttempt>().HasOne(x => x.Job).WithMany(x => x.Attempts).HasForeignKey(x => x.JobId);
         modelBuilder.Entity<AuditEvent>().HasKey(x => x.Id);
         modelBuilder.Entity<AuditEvent>().Property(x => x.OrganizationId).HasDefaultValue(TenantIds.Legacy);

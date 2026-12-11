@@ -54,7 +54,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 
 | Operation | Supported now |
 | --- | --- |
-| Import | Invoice, Bill, Customer, and Vendor CSV/XLSX with preview and selected submission. Invoice and Bill support US and Non-US templates. |
+| Import | Invoice, Bill, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. Invoice and Bill support US and Non-US templates. |
 | Export | Invoice, Customer, Bill, Vendor, Item, and Account CSV with selected fields. Invoice and Bill support transaction date filters. |
 | Schedule | One-time, daily, weekly, and monthly exports; pause/resume |
 | Company | OAuth connect/reconnect, list, disconnect, member grants |
@@ -110,6 +110,31 @@ Acme Supply,Acme Supply Ltd,orders@example.com,+85512345678
 The API imports names, email, phone, website, active status, and addresses. Customers also support notes and separate billing and shipping addresses. The API reports unmapped fields. Populated unsupported settings, such as currency, sales terms, tax settings, and opening balances, block the row by default. To intentionally omit those settings, set `ignoreUnsupportedFields=true` on preview and review the warnings before submitting. Each upload accepts up to 10 MB and 500 rows.
 
 The worker rechecks display names before creating records. A collision that appears after preview or an uncertain write is reported as `NeedsReview`. After checking QBO, you can request a retry at the matching `/{jobId}/retry` endpoint with `{"realmId":"<id>","displayName":"Acme Supply"}`. The API rechecks QBO before it requeues the attempt.
+
+### Import QBO items and accounts
+
+1. Upload multipart form data to `POST /api/imports/items/preview` or `POST /api/imports/accounts/preview`. Include the bearer token, `X-Organization-Id`, `realmId`, and `file`. For the supplied workbooks, set `sheetName=Products and Services` or `sheetName=Accounts`. Each upload accepts up to 10 MB and 500 rows.
+2. Review `entries[].issues`. Both imports check for duplicate names in the file and in QuickBooks, including inactive records. Account imports also check for duplicate account numbers. Item SKU is informational.
+3. Send `{"realmId":"<id>","previewVersion":1,"names":["Consulting"]}` to the matching `POST /api/imports/items/{jobId}/submit` or `POST /api/imports/accounts/{jobId}/submit` endpoint. Use the preview version and select names without errors. The worker rechecks duplicates before creating records. Use the response's status link or download `GET /api/imports/{jobId}/results.csv?realmId=<id>` for per-name results.
+4. To retry a row that requires review after resolving the issue, send `{"realmId":"<id>","name":"Consulting"}` to the matching `POST /api/imports/items/{jobId}/retry` or `POST /api/imports/accounts/{jobId}/retry` endpoint.
+
+Item CSV example:
+
+```csv
+Name,Type,SKU,UnitPrice,IncomeAccount,Taxable
+Consulting,Service,SVC-001,125,Services,Y
+```
+
+Supported Item types are `Service`, `NonInventory`, and `Inventory`. Optional fields also include `SalesDescription`, `PurchaseDescription`, `PurchaseCost`, `ExpenseAccount`, and `Active`. `IncomeAccount`, `ExpenseAccount`, and `InvAssetAccount` reference existing active QuickBooks accounts by name or full name, such as `Parent:Child`. Purchase fields require an expense account. Inventory also requires enabled tracking, a sales income account, a cost-of-goods-sold account, `InvAssetAccount`, `QtyOnHand`, and `InvStartDate`. Provide `PurchaseCost` for a positive opening quantity. Fill in those opening fields before importing Inventory rows from the Non-US sample.
+
+Account CSV example:
+
+```csv
+Name,AccountType,AccountSubType,AccountNumber,Description,Active
+Operating Checking,Bank,Checking,00100,Operating cash account,true
+```
+
+Account imports create top-level accounts. `Name` and `AccountType` are required. QuickBooks applies company-specific account type, subtype, and number rules at creation. Store XLSX account numbers as text to preserve leading zeros. Populated unsupported accounting fields block affected rows by default. Set `ignoreUnsupportedFields=true` to omit optional settings such as `Currency` and review the warnings. Hierarchy and opening balances still block affected rows.
 
 ### Configure Sign in with Intuit
 

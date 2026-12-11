@@ -161,7 +161,7 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
     }
 }
 
-public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : IQboGateway, IBillGateway, IContactGateway
+public sealed partial class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : IQboGateway, IBillGateway, IContactGateway
 {
     private async Task<ServiceContext> Context(string realmId, CancellationToken ct)
     {

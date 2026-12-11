@@ -593,6 +593,9 @@ namespace TransactionPro.Infrastructure.Migrations
                         .HasColumnType("text")
                         .HasDefaultValue("");
 
+                    b.Property<string>("SecondaryKey")
+                        .HasColumnType("text");
+
                     b.Property<string>("State")
                         .IsRequired()
                         .HasColumnType("text");
@@ -605,6 +608,10 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.HasIndex("RealmId", "ReferenceScope", "RefNumberKey")
                         .IsUnique()
                         .HasFilter("\"State\" <> 'Failed'");
+
+                    b.HasIndex("RealmId", "ReferenceScope", "SecondaryKey")
+                        .IsUnique()
+                        .HasFilter("\"SecondaryKey\" IS NOT NULL AND \"State\" <> 'Failed'");
 
                     b.ToTable("InvoiceAttempts");
                 });

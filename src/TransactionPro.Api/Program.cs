@@ -56,6 +56,7 @@ builder.Services.AddScoped<IConnectionService>(sp => sp.GetRequiredService<OAuth
 builder.Services.AddScoped<IQboGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IBillGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IContactGateway, IntuitQboGateway>();
+builder.Services.AddScoped<ICatalogGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IExportGateway, IntuitExportGateway>();
 builder.Services.AddScoped<IExportStore, EfExportStore>();
 builder.Services.AddScoped<ExportWorkflow>();
@@ -63,6 +64,8 @@ builder.Services.AddScoped<ITabularReader, TabularReader>();
 builder.Services.AddScoped<IImportStore, EfImportStore>();
 builder.Services.AddScoped<IBillPreviewStore, EfImportStore>();
 builder.Services.AddScoped<IContactPreviewStore, EfImportStore>();
+builder.Services.AddScoped<ICatalogPreviewStore, EfImportStore>();
+builder.Services.AddScoped<PreviewCatalog>();
 builder.Services.AddScoped<PreviewContacts>();
 builder.Services.AddScoped<PreviewBills>();
 builder.Services.AddScoped<PreviewInvoices>();

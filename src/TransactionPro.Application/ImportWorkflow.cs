@@ -3,7 +3,8 @@ using TransactionPro.Domain;
 
 namespace TransactionPro.Application;
 
-public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGateway? bills = null, IContactGateway? contacts = null)
+public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGateway? bills = null,
+    IContactGateway? contacts = null, ICatalogGateway? catalog = null)
 {
     public async Task<ImportJobSnapshot> SubmitAsync(string operatorId, string realmId, Guid jobId,
         int expectedVersion, string[] selectedRefs, CancellationToken ct, string entity = "Invoice")
@@ -17,6 +18,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         {
             "Bill" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.Issues)),
+            "Item" or "Account" => (JsonSerializer.Deserialize<PreparedCatalogEntry[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.Name, x.Issues)),
             _ => (JsonSerializer.Deserialize<PreparedInvoice[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues))
         };
         var byReference = candidates.ToDictionary(x => x.RefNumber, StringComparer.OrdinalIgnoreCase);
@@ -73,6 +75,17 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             await RunContactAsync(claim, claim.Contact, ct);
             return true;
         }
+        if (claim.CatalogEntry is { } entry && claim.CatalogType is { } catalogType)
+        {
+            var gateway = catalog ?? throw new InvalidOperationException("Catalog gateway is unavailable");
+            await RunNamedAsync(claim,
+                async () => (await gateway.FindExistingAsync(claim.RealmId, catalogType, [entry.Identity], ct)).Count > 0,
+                () => gateway.CreateCatalogEntryAsync(claim.RealmId, catalogType, entry, ct),
+                catalogType == CatalogEntity.Account ? "DUPLICATE_ACCOUNT_IN_QBO" : "DUPLICATE_NAME_IN_QBO",
+                catalogType == CatalogEntity.Account ? "The account name or number is already used in QBO."
+                    : "The item name is already used in QBO.", ct);
+            return true;
+        }
         var bill = claim.Bill;
         var invoice = claim.Invoice;
         var billGateway = bill is null ? null : bills ?? throw new InvalidOperationException("Bill gateway is unavailable");
@@ -111,23 +124,32 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
     {
         var gateway = contacts ?? throw new InvalidOperationException("Contact gateway is unavailable");
         var entity = claim.ContactType ?? throw new InvalidOperationException("Contact type is missing");
-        IReadOnlyList<ContactConflict> conflicts;
-        try { conflicts = await gateway.FindConflictsAsync(claim.RealmId, [contact.DisplayName], ct); }
+        await RunNamedAsync(claim,
+            async () => (await gateway.FindConflictsAsync(claim.RealmId, [contact.DisplayName], ct)).Count > 0,
+            () => gateway.CreateContactAsync(claim.RealmId, entity, contact.Details, ct),
+            "DUPLICATE_NAME_IN_QBO", "This display name is already used in QBO. No create was attempted.", ct);
+    }
+
+    private async Task RunNamedAsync(ClaimedInvoice claim, Func<Task<bool>> conflictCheck, Func<Task<string>> create,
+        string duplicateCode, string duplicateMessage, CancellationToken ct)
+    {
+        bool duplicate;
+        try { duplicate = await conflictCheck(); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
-                "Could not check the display name in QBO. No create was attempted.", ct);
+                "Could not check for duplicates in QBO. No create was attempted.", ct);
             return;
         }
-        if (conflicts.Count > 0)
+        if (duplicate)
         {
-            await store.CompleteAttemptAsync(claim, "NeedsReview", null, "DUPLICATE_NAME_IN_QBO",
-                "This display name is already used in QBO. No create was attempted.", ct);
+            await store.CompleteAttemptAsync(claim, "NeedsReview", null, duplicateCode,
+                duplicateMessage, ct);
             return;
         }
 
         string id;
-        try { id = await gateway.CreateContactAsync(claim.RealmId, entity, contact.Details, ct); }
+        try { id = await create(); }
         catch (QboRejectedException ex)
         {
             await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_REJECTED", ex.Message, ct);
@@ -136,10 +158,27 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             await store.CompleteAttemptAsync(claim, "NeedsReview", null, "QBO_WRITE_UNCERTAIN",
-                "The create outcome is uncertain. Check the display name in QBO before retrying.", ct);
+                "The create outcome is uncertain. Check QBO before retrying.", ct);
             return;
         }
         await store.CompleteAttemptAsync(claim, "Succeeded", id, null, null, ct);
+    }
+
+    public async Task RetryCatalogAsync(string operatorId, string realmId, Guid jobId, string name, CatalogEntity entity, CancellationToken ct)
+    {
+        var job = await store.GetJobAsync(operatorId, realmId, jobId, ct);
+        if (job?.Entity != entity.ToString()) throw new KeyNotFoundException("Catalog job not found");
+        var entry = (JsonSerializer.Deserialize<PreparedCatalogEntry[]>(job.PayloadJson) ?? [])
+            .SingleOrDefault(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            ?? throw new KeyNotFoundException("Catalog record not found");
+        var attempt = await store.GetAttemptAsync(operatorId, realmId, jobId, entry.Name, ct)
+            ?? throw new KeyNotFoundException("Import attempt not found");
+        if (attempt.State != "NeedsReview") throw new InvalidOperationException("Only records needing review can be retried");
+        var gateway = catalog ?? throw new InvalidOperationException("Catalog gateway is unavailable");
+        if ((await gateway.FindExistingAsync(realmId, entity, [entry.Identity], ct)).Count > 0)
+            throw new InvalidOperationException("The name or account number is already used in QBO");
+        if (!await store.TryRetryAsync(operatorId, realmId, jobId, attempt.Id, ct))
+            throw new InvalidOperationException("Retry was already claimed");
     }
 
     public async Task RetryContactAsync(string operatorId, string realmId, Guid jobId, string displayName,

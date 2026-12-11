@@ -293,6 +293,7 @@ public sealed class SubscriptionApiTests
         var attempt = Assert.Single(historical.Attempts);
         Assert.Equal("qbo-old-invoice", attempt.QboId);
         Assert.Empty(attempt.ReferenceScope);
+        Assert.Null(attempt.SecondaryKey);
     }
 
     [Fact]
