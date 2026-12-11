@@ -27,11 +27,12 @@ public interface IImportStore
     Task<IReadOnlyList<RealmConnectionSnapshot>> GetConnectionsAsync(string operatorId, CancellationToken ct);
 }
 
-public sealed record ImportJobSnapshot(Guid Id, string RealmId, string Status, int PreviewVersion, string PayloadJson);
+public sealed record ImportJobSnapshot(Guid Id, string RealmId, string Status, int PreviewVersion, string PayloadJson, string Entity = "Invoice");
 public sealed record AttemptSnapshot(Guid Id, string State);
-public sealed record ClaimedInvoice(Guid AttemptId, Guid JobId, string RealmId, DateTimeOffset ClaimedAt, PreparedInvoice Invoice);
+public sealed record ClaimedInvoice(Guid AttemptId, Guid JobId, string RealmId, DateTimeOffset ClaimedAt,
+    PreparedInvoice? Invoice, PreparedBill? Bill = null);
 public sealed record AttemptStatus(string RefNumber, string State, string? QboId, string? ErrorCode, string? ErrorMessage);
-public sealed record ImportStatus(Guid Id, string Status, int PreviewVersion, string PayloadJson, IReadOnlyList<AttemptStatus> Attempts);
+public sealed record ImportStatus(Guid Id, string Status, int PreviewVersion, string PayloadJson, IReadOnlyList<AttemptStatus> Attempts, string Entity = "Invoice");
 public sealed record MappingPresetSnapshot(Guid Id, string Name, string Region, string FieldsJson);
 public sealed record RealmConnectionSnapshot(string RealmId, bool IsSandbox, DateTimeOffset AccessExpiresAt, bool IsConnected);
 

@@ -52,6 +52,24 @@ public static class ApiRoutes
         app.MapPost("/api/imports/{jobId:guid}/submit", Submit)
             .WithTags("Invoice imports").WithSummary("Submit selected preview invoices")
             .WithDescription("Send the preview's realmId, previewVersion, and selected refNumbers. The background worker processes accepted invoices.");
+        app.MapPost("/api/imports/bills/preview", BillPreview)
+            .Accepts<BillUploadForm>("multipart/form-data")
+            .DisableAntiforgery()
+            .WithTags("Bill imports").WithSummary("Validate a CSV or XLSX Bill file without writing to QBO")
+            .WithDescription("Provide realmId, region (US or NonUS), file, and sheetName=Bills for the supplied workbooks.")
+            .Produces<BillPreviewResult>();
+        app.MapPost("/api/imports/bills/{jobId:guid}/submit", SubmitBill)
+            .WithTags("Bill imports").WithSummary("Queue selected validated QBO bills");
+        app.MapPost("/api/imports/bills/{jobId:guid}/retry/{refNumber}", async (Guid jobId, string refNumber,
+            string realmId, ImportWorkflow service, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
+        {
+            if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
+            try { await service.RetryBillAsync(tenant.OperatorId, realmId, jobId, refNumber, ct); return Results.Accepted(); }
+            catch (KeyNotFoundException) { return Results.NotFound(); }
+            catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+            catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
+            { return Results.Problem("Could not reconcile the bill against QuickBooks Online.", statusCode: 502); }
+        }).WithTags("Bill imports").WithSummary("Retry a bill after checking QBO for an existing document");
         app.MapPost("/api/imports/{jobId:guid}/retry/{refNumber}", async (Guid jobId, string refNumber, string realmId, ImportWorkflow service, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
         {
             if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
@@ -60,9 +78,9 @@ public static class ApiRoutes
             catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
         }).WithTags("Invoice imports").WithSummary("Retry an invoice after QBO reconciliation");
         app.MapGet("/api/imports/{jobId:guid}", Status)
-            .WithTags("Invoice imports").WithSummary("Get import status and invoice results");
+            .WithTags("Imports").WithSummary("Get invoice or bill import status and results");
         app.MapGet("/api/imports/{jobId:guid}/results.csv", ResultsCsv)
-            .WithTags("Invoice imports").WithSummary("Download invoice results as CSV");
+            .WithTags("Imports").WithSummary("Download invoice or bill import results as CSV");
         app.MapGet("/api/mappings", async (string realmId, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
         {
             if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
@@ -102,18 +120,53 @@ public static class ApiRoutes
     }
 
     private static async Task<IResult> Submit(Guid jobId, SubmitRequest body, ImportWorkflow service, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
+        => await Queue(jobId, body, service, db, tenant, "Invoice", ct);
+
+    private static async Task<IResult> SubmitBill(Guid jobId, SubmitRequest body, ImportWorkflow service, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
+        => await Queue(jobId, body, service, db, tenant, "Bill", ct);
+
+    private static async Task<IResult> Queue(Guid jobId, SubmitRequest body, ImportWorkflow service, ImportDbContext db,
+        RequestTenant tenant, string entity, CancellationToken ct)
     {
         if (!await tenant.CanUseCompanyAsync(db, body.RealmId, ct)) return Results.NotFound();
-        try { var job = await service.SubmitAsync(tenant.OperatorId, body.RealmId, jobId, body.PreviewVersion, body.RefNumbers, ct); return Results.Accepted($"/api/imports/{jobId}?realmId={Uri.EscapeDataString(body.RealmId)}", new { job.Id, job.Status }); }
+        try { var job = await service.SubmitAsync(tenant.OperatorId, body.RealmId, jobId, body.PreviewVersion, body.RefNumbers, ct, entity); return Results.Accepted($"/api/imports/{jobId}?realmId={Uri.EscapeDataString(body.RealmId)}", new { job.Id, job.Status }); }
         catch (KeyNotFoundException) { return Results.NotFound(); }
         catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
+    }
+
+    private static async Task<IResult> BillPreview(HttpRequest request, PreviewBills preview, ImportDbContext db,
+        RequestTenant tenant, CancellationToken ct)
+    {
+        if (!request.HasFormContentType) return Results.BadRequest(new { error = "Use multipart form data" });
+        try
+        {
+            var form = await request.ReadFormAsync(ct);
+            var realmId = form["realmId"].ToString();
+            if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
+            var regionText = form["region"].ToString();
+            if (!regionText.Equals("US", StringComparison.OrdinalIgnoreCase) &&
+                !regionText.Equals("NonUS", StringComparison.OrdinalIgnoreCase))
+                return Results.BadRequest(new { error = "region must be US or NonUS" });
+            var file = form.Files.GetFile("file");
+            if (file is null || file.Length == 0 || file.Length > 10 * 1024 * 1024)
+                return Results.BadRequest(new { error = "File must be 1 byte to 10 MB" });
+            await using var stream = file.OpenReadStream();
+            var sheet = form["sheetName"].ToString();
+            return Results.Ok(await preview.ExecuteAsync(tenant.OperatorId, realmId, Enum.Parse<Region>(regionText, true),
+                file.FileName, stream, sheet.Length == 0 ? null : sheet, ct));
+        }
+        catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
+        catch (Microsoft.VisualBasic.FileIO.MalformedLineException)
+        { return Results.BadRequest(new { error = "Malformed CSV row" }); }
+        catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
+        { return Results.Problem("Could not validate the bill against QuickBooks Online.", statusCode: 502); }
     }
 
     private static async Task<IResult> Status(Guid jobId, string realmId, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
     {
         if (!await tenant.CanViewCompanyAsync(db, realmId, ct)) return Results.NotFound();
         var job = await store.GetStatusAsync(tenant.OperatorId, realmId, jobId, ct);
-        return job is null ? Results.NotFound() : Results.Ok(new { job.Id, job.Status, job.PreviewVersion, attempts = job.Attempts });
+        return job is null ? Results.NotFound() : Results.Ok(new { job.Id, job.Status, job.PreviewVersion, job.Entity, attempts = job.Attempts });
     }
 
     private static async Task<IResult> ResultsCsv(Guid jobId, string realmId, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
@@ -127,8 +180,10 @@ public static class ApiRoutes
             if (safe.Length > 0 && "=+-@".Contains(safe[0])) safe = "'" + safe;
             return "\"" + safe.Replace("\"", "\"\"") + "\"";
         }
-        var sourceRows = (JsonSerializer.Deserialize<List<PreparedInvoice>>(job.PayloadJson) ?? [])
-            .ToDictionary(x => x.RefNumber, x => string.Join(';', x.SourceRows), StringComparer.OrdinalIgnoreCase);
+        var references = job.Entity == "Bill"
+            ? (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows))
+            : (JsonSerializer.Deserialize<PreparedInvoice[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows));
+        var sourceRows = references.ToDictionary(x => x.RefNumber, x => string.Join(';', x.SourceRows), StringComparer.OrdinalIgnoreCase);
         var rows = new[] { "RefNumber,SourceRows,State,QboId,ErrorCode,ErrorMessage" }.Concat(job.Attempts.OrderBy(a => a.RefNumber)
             .Select(a => string.Join(',', new[] { a.RefNumber, sourceRows.GetValueOrDefault(a.RefNumber), a.State, a.QboId, a.ErrorCode, a.ErrorMessage }.Select(Cell))));
         return Results.File(Encoding.UTF8.GetBytes(string.Join("\r\n", rows)), "text/csv", $"import-{jobId}.csv");
@@ -140,5 +195,6 @@ public sealed record SubmitRequest(string RealmId, int PreviewVersion, string[] 
 public sealed record MappingRequest(string RealmId, string Name, string Region, Dictionary<string,string> Fields);
 public sealed record PreviewUploadForm(string RealmId, string Region, IFormFile File,
     string? SheetName, string? MappingJson, Guid? PresetId);
+public sealed record BillUploadForm(string RealmId, string Region, IFormFile File, string? SheetName);
 
 

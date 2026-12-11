@@ -54,7 +54,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 
 | Operation | Supported now |
 | --- | --- |
-| Import | Invoice CSV/XLSX, US and Non-US, preview and selected submit |
+| Import | Invoice and Bill CSV/XLSX, US and Non-US, preview and selected submit |
 | Export | Invoice, Customer, Bill, Vendor, Item, and Account CSV with selected fields. Invoice and Bill support transaction date filters. |
 | Schedule | One-time, daily, weekly, and monthly exports; pause/resume |
 | Company | OAuth connect/reconnect, list, disconnect, member grants |
@@ -79,6 +79,22 @@ Use `GET /api/exports/capabilities/Bill` to discover fields and whether a date f
 ```
 
 Dates are inclusive and filter on QBO's transaction date. For scheduled Invoice and Bill exports, `lookbackDays` selects a start date that many days before the run date in the schedule's timezone. The end date is the run date. Vendor, Item, and Account include active and inactive records. These exports contain one row per record, with transaction totals recorded at the header level.
+
+### Import QBO bills
+
+1. Upload multipart form data to `POST /api/imports/bills/preview` with `realmId`, `region` (`US` or `NonUS`), and `file`. Use `sheetName=Bills` for the supplied multi-sheet workbooks. Send your bearer token and `X-Organization-Id`.
+2. Check `bills[].issues` and `ignoredHeaders`. Preview resolves references and checks for duplicates in QBO without creating bills. A bill with an error cannot be submitted.
+3. Send `{"realmId":"<id>","previewVersion":1,"refNumbers":["B-100"]}` to `POST /api/imports/bills/{jobId}/submit` using the actual preview version. The response links to the shared import status endpoint. Download row results with `GET /api/imports/{jobId}/results.csv?realmId=<id>`.
+
+```csv
+RefNumber,Vendor,TxnDate,DueDate,ExpenseAccount,ExpenseDesc,ExpenseAmount,LineItem,LineQty,LineUnitPrice
+B-100,Acme Supply,2026-11-01,2026-11-30,Office Supplies,Paper,25.00,,,
+B-100,,,,,,,Parts,2,5.50
+```
+
+Rows with the same `RefNumber` form one bill. You can leave repeated header values blank. Use separate uploads if two vendors use the same reference number. References are matched by name against existing QBO records. Use a colon-delimited full name for an item or account under a parent. A Bill can mix expense and item lines. Amounts use a decimal point and dates use `yyyy-MM-dd` or `M/d/yyyy`.
+
+`APAccount`, `SalesTerm`, and `PrivateNote` are optional. Non-US imports support `AmountsInclTax`, `ExpenseTaxCode`, and `LineTaxCode`. Populated currency, exchange rate, class, location, or billable fields block submission because those accounting fields are outside this release. Other unmapped values, including address columns, produce warnings and are omitted. Review a bill marked `NeedsReview` in QBO before calling `POST /api/imports/bills/{jobId}/retry/{refNumber}?realmId=<id>`. The API checks QBO again before requeuing it. Each preview accepts up to 10 MB, 5,000 rows, and 500 bills.
 
 ### Configure Sign in with Intuit
 

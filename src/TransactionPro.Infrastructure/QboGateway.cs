@@ -161,7 +161,7 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
     }
 }
 
-public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : IQboGateway
+public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : IQboGateway, IBillGateway
 {
     private async Task<ServiceContext> Context(string realmId, CancellationToken ct)
     {
@@ -224,6 +224,63 @@ public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : I
         catch (Intuit.Ipp.Exception.ValidationException ex)
         {
             throw new QboRejectedException(ex.Message, ex);
+        }
+    }
+
+    public async Task<string?> ResolveAsync(string realmId, BillReference type, string name, CancellationToken ct)
+    {
+        var context = await Context(realmId, ct);
+        var escaped = Escape(name);
+        var qualified = name.Contains(':') ? "FullyQualifiedName" : "Name";
+        return type switch
+        {
+            BillReference.Vendor => await ResolveId<Vendor>(context, "Vendor", "DisplayName", escaped, x => x.Id, ct),
+            BillReference.Item => await ResolveId<Item>(context, "Item", qualified, escaped, x => x.Id, ct),
+            BillReference.Term => await ResolveId<Term>(context, "Term", "Name", escaped, x => x.Id, ct),
+            BillReference.TaxCode => await ResolveId<TaxCode>(context, "TaxCode", "Name", escaped, x => x.Id, ct),
+            BillReference.PayableAccount or BillReference.ExpenseAccount => await ResolveId<Account>(
+                context, "Account", qualified, escaped,
+                account => (account.AccountType == AccountTypeEnum.AccountsPayable) == (type == BillReference.PayableAccount) ? account.Id : null, ct),
+            _ => throw new ArgumentOutOfRangeException(nameof(type))
+        };
+    }
+
+    private static async Task<string?> ResolveId<T>(ServiceContext ctx, string entity, string field, string escaped,
+        Func<T, string?> getId, CancellationToken ct) where T : IEntity
+    {
+        var found = await Task.Run(() => new QueryService<T>(ctx)
+            .ExecuteIdsQuery($"select * from {entity} where {field} = '{escaped}' maxresults 2"), ct);
+        if (found.Count > 1) throw new AmbiguousReferenceException(entity, escaped);
+        return found.Count == 0 ? null : getId(found[0]);
+    }
+
+    public async Task<string?> FindBillIdAsync(string realmId, string vendorId, string refNumber, CancellationToken ct)
+    {
+        var ctx = await Context(realmId, ct);
+        var query = new QueryService<Bill>(ctx);
+        for (var offset = 1; ; offset += 1000)
+        {
+            ct.ThrowIfCancellationRequested();
+            var page = await Task.Run(() => query.ExecuteIdsQuery(FormattableString.Invariant(
+                $"select * from Bill where DocNumber = '{Escape(refNumber)}' startposition {offset} maxresults 1000")), ct);
+            var match = page.FirstOrDefault(bill => bill.VendorRef?.Value == vendorId);
+            if (match is not null) return match.Id;
+            if (page.Count < 1000) return null;
+        }
+    }
+
+    public async Task<string> CreateBillAsync(string realmId, PreparedBill prepared, CancellationToken ct)
+    {
+        var ctx = await Context(realmId, ct);
+        var bill = IntuitBillFactory.Build(prepared);
+        try
+        {
+            var created = await Task.Run(() => new DataService(ctx).Add(bill), ct);
+            return !string.IsNullOrEmpty(created.Id) ? created.Id : throw new InvalidOperationException("QBO did not return a bill ID");
+        }
+        catch (Intuit.Ipp.Exception.ValidationException ex)
+        {
+            throw new QboRejectedException("QuickBooks rejected the bill. Review the vendor and line details.", ex);
         }
     }
 }

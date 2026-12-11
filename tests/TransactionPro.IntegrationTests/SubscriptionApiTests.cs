@@ -266,8 +266,18 @@ public sealed class SubscriptionApiTests
         db.Organizations.AddRange(active, expired);
         var legacy = await db.Organizations.SingleAsync(x => x.Id == TenantIds.Legacy);
         legacy.IsClaimed = true;
-        db.ImportJobs.Add(new ImportJob { OrganizationId = active.Id, RealmId = "active-realm", OperatorId = active.Id.ToString(), FileName = "old.csv" });
         await db.SaveChangesAsync();
+        var historicalId = Guid.NewGuid();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "ImportJobs" ("Id", "OrganizationId", "RealmId", "OperatorId", "Region", "FileName",
+                "FileSha256", "PayloadJson", "Status", "PreviewVersion", "CreatedAt")
+            VALUES ({historicalId}, {active.Id}, 'active-realm', {active.Id.ToString()}, 'US', 'old.csv',
+                '', '[]', 'Completed', 1, {activeStart})
+            """);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "InvoiceAttempts" ("Id", "JobId", "RealmId", "RefNumber", "State", "QboId")
+            VALUES ({Guid.NewGuid()}, {historicalId}, 'active-realm', 'OLD', 'Succeeded', 'qbo-old-invoice')
+            """);
 
         await db.Database.MigrateAsync();
         await db.Database.MigrateAsync();
@@ -277,7 +287,12 @@ public sealed class SubscriptionApiTests
         Assert.Equal(1, await db.Database.SqlQueryRaw<int>("SELECT COUNT(*)::int AS \"Value\" FROM \"OrganizationSubscriptions\" WHERE \"OrganizationId\" = {0}", TenantIds.Legacy).SingleAsync());
         Assert.Equal(activeStart, await db.Database.SqlQueryRaw<DateTimeOffset>("SELECT \"StartedAt\" AS \"Value\" FROM \"OrganizationSubscriptions\" WHERE \"OrganizationId\" = {0}", active.Id).SingleAsync());
         Assert.Equal(expiredStart.AddDays(30), await db.Database.SqlQueryRaw<DateTimeOffset>("SELECT \"EndsAt\" AS \"Value\" FROM \"OrganizationSubscriptions\" WHERE \"OrganizationId\" = {0}", expired.Id).SingleAsync());
-        Assert.Equal("old.csv", await db.ImportJobs.Where(x => x.OrganizationId == active.Id).Select(x => x.FileName).SingleAsync());
+        var historical = await db.ImportJobs.Include(x => x.Attempts).SingleAsync(x => x.Id == historicalId);
+        Assert.Equal("old.csv", historical.FileName);
+        Assert.Equal("Invoice", historical.Entity);
+        var attempt = Assert.Single(historical.Attempts);
+        Assert.Equal("qbo-old-invoice", attempt.QboId);
+        Assert.Empty(attempt.ReferenceScope);
     }
 
     [Fact]

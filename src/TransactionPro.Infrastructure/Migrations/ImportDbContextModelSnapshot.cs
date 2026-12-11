@@ -411,6 +411,12 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("Entity")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("Invoice");
+
                     b.Property<string>("FileName")
                         .IsRequired()
                         .HasColumnType("text");
@@ -581,6 +587,12 @@ namespace TransactionPro.Infrastructure.Migrations
                         .HasColumnType("text")
                         .HasComputedColumnSql("upper(\"RefNumber\")", true);
 
+                    b.Property<string>("ReferenceScope")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("");
+
                     b.Property<string>("State")
                         .IsRequired()
                         .HasColumnType("text");
@@ -590,7 +602,7 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.HasIndex("JobId", "RefNumber")
                         .IsUnique();
 
-                    b.HasIndex("RealmId", "RefNumberKey")
+                    b.HasIndex("RealmId", "ReferenceScope", "RefNumberKey")
                         .IsUnique()
                         .HasFilter("\"State\" <> 'Failed'");
 
