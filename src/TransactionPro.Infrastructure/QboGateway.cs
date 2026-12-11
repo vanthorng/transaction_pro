@@ -161,7 +161,7 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
     }
 }
 
-public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : IQboGateway, IBillGateway
+public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : IQboGateway, IBillGateway, IContactGateway
 {
     private async Task<ServiceContext> Context(string realmId, CancellationToken ct)
     {
@@ -281,6 +281,53 @@ public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : I
         catch (Intuit.Ipp.Exception.ValidationException ex)
         {
             throw new QboRejectedException("QuickBooks rejected the bill. Review the vendor and line details.", ex);
+        }
+    }
+
+    public async Task<IReadOnlyList<ContactConflict>> FindConflictsAsync(string realmId, IReadOnlyList<string> displayNames, CancellationToken ct)
+    {
+        if (displayNames.Count == 0) return [];
+        var ctx = await Context(realmId, ct);
+        var matches = new List<ContactConflict>();
+        foreach (var names in displayNames.Chunk(20))
+        {
+            var values = string.Join(", ", names.Select(name => $"'{Escape(name)}'"));
+            var filter = $"where DisplayName IN ({values}) and Active IN (true, false)";
+            await ReadConflicts<Customer>(ctx, "Customer", filter, contact => contact.DisplayName, matches, ct);
+            await ReadConflicts<Vendor>(ctx, "Vendor", filter, contact => contact.DisplayName, matches, ct);
+            await ReadConflicts<Employee>(ctx, "Employee", filter, contact => contact.DisplayName, matches, ct);
+        }
+        return matches;
+    }
+
+    private static async Task ReadConflicts<T>(ServiceContext context, string entity, string filter,
+        Func<T, string?> getName, List<ContactConflict> matches, CancellationToken ct) where T : IEntity
+    {
+        ct.ThrowIfCancellationRequested();
+        var page = await Task.Run(() => new QueryService<T>(context)
+            .ExecuteIdsQuery($"select * from {entity} {filter} maxresults 1000"), ct);
+        foreach (var row in page)
+            if (getName(row) is { Length: > 0 } name)
+                matches.Add(new ContactConflict(entity, name));
+    }
+
+    public async Task<string> CreateContactAsync(string realmId, ContactEntity entity, ContactDetails details, CancellationToken ct)
+    {
+        var ctx = await Context(realmId, ct);
+        var service = new DataService(ctx);
+        try
+        {
+            var id = await Task.Run(() => entity switch
+            {
+                ContactEntity.Customer => service.Add(IntuitContactFactory.BuildCustomer(details)).Id,
+                ContactEntity.Vendor => service.Add(IntuitContactFactory.BuildVendor(details)).Id,
+                _ => throw new ArgumentOutOfRangeException(nameof(entity))
+            }, ct);
+            return !string.IsNullOrEmpty(id) ? id : throw new InvalidOperationException("QBO did not return a contact ID");
+        }
+        catch (Intuit.Ipp.Exception.ValidationException ex)
+        {
+            throw new QboRejectedException("QuickBooks rejected the contact. Review its display name and fields.", ex);
         }
     }
 }

@@ -54,7 +54,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 
 | Operation | Supported now |
 | --- | --- |
-| Import | Invoice and Bill CSV/XLSX, US and Non-US, preview and selected submit |
+| Import | Invoice, Bill, Customer, and Vendor CSV/XLSX with preview and selected submission. Invoice and Bill support US and Non-US templates. |
 | Export | Invoice, Customer, Bill, Vendor, Item, and Account CSV with selected fields. Invoice and Bill support transaction date filters. |
 | Schedule | One-time, daily, weekly, and monthly exports; pause/resume |
 | Company | OAuth connect/reconnect, list, disconnect, member grants |
@@ -95,6 +95,21 @@ B-100,,,,,,,Parts,2,5.50
 Rows with the same `RefNumber` form one bill. You can leave repeated header values blank. Use separate uploads if two vendors use the same reference number. References are matched by name against existing QBO records. Use a colon-delimited full name for an item or account under a parent. A Bill can mix expense and item lines. Amounts use a decimal point and dates use `yyyy-MM-dd` or `M/d/yyyy`.
 
 `APAccount`, `SalesTerm`, and `PrivateNote` are optional. Non-US imports support `AmountsInclTax`, `ExpenseTaxCode`, and `LineTaxCode`. Populated currency, exchange rate, class, location, or billable fields block submission because those accounting fields are outside this release. Other unmapped values, including address columns, produce warnings and are omitted. Review a bill marked `NeedsReview` in QBO before calling `POST /api/imports/bills/{jobId}/retry/{refNumber}?realmId=<id>`. The API checks QBO again before requeuing it. Each preview accepts up to 10 MB, 5,000 rows, and 500 bills.
+
+### Import QBO customers and vendors
+
+1. Upload multipart form data to `POST /api/imports/customers/preview` or `POST /api/imports/vendors/preview`. Include the bearer token, `X-Organization-Id`, `realmId`, and `file`. Set `sheetName=Customers` or `sheetName=Vendors` when using the supplied multi-sheet workbooks. No region field is required.
+2. Review `contacts[].issues` and `ignoredHeaders`. Each row represents one contact. A blank `DisplayName` falls back to the company name, then the person's name. Duplicate display names in the file and names already used by active or inactive QBO customers, vendors, or employees block submission. Preview does not create or update QBO records.
+3. Submit to `POST /api/imports/customers/{jobId}/submit` or `POST /api/imports/vendors/{jobId}/submit` with `{"realmId":"<id>","previewVersion":1,"displayNames":["Acme Supply"]}` using the actual preview version. Follow the returned status link. For these jobs, `refNumber` in status and results CSV is the display name.
+
+```csv
+DisplayName,CompanyName,Email,PhoneNumber
+Acme Supply,Acme Supply Ltd,orders@example.com,+85512345678
+```
+
+The API imports names, email, phone, website, active status, and addresses. Customers also support notes and separate billing and shipping addresses. The API reports unmapped fields. Populated unsupported settings, such as currency, sales terms, tax settings, and opening balances, block the row by default. To intentionally omit those settings, set `ignoreUnsupportedFields=true` on preview and review the warnings before submitting. Each upload accepts up to 10 MB and 500 rows.
+
+The worker rechecks display names before creating records. A collision that appears after preview or an uncertain write is reported as `NeedsReview`. After checking QBO, you can request a retry at the matching `/{jobId}/retry` endpoint with `{"realmId":"<id>","displayName":"Acme Supply"}`. The API rechecks QBO before it requeues the attempt.
 
 ### Configure Sign in with Intuit
 

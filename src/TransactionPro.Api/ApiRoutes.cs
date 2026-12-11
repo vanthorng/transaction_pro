@@ -70,6 +70,8 @@ public static class ApiRoutes
             catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
             { return Results.Problem("Could not reconcile the bill against QuickBooks Online.", statusCode: 502); }
         }).WithTags("Bill imports").WithSummary("Retry a bill after checking QBO for an existing document");
+        MapContactImports(app, ContactEntity.Customer, "customers", "Customers");
+        MapContactImports(app, ContactEntity.Vendor, "vendors", "Vendors");
         app.MapPost("/api/imports/{jobId:guid}/retry/{refNumber}", async (Guid jobId, string refNumber, string realmId, ImportWorkflow service, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
         {
             if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
@@ -78,9 +80,9 @@ public static class ApiRoutes
             catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
         }).WithTags("Invoice imports").WithSummary("Retry an invoice after QBO reconciliation");
         app.MapGet("/api/imports/{jobId:guid}", Status)
-            .WithTags("Imports").WithSummary("Get invoice or bill import status and results");
+            .WithTags("Imports").WithSummary("Get import status and row results");
         app.MapGet("/api/imports/{jobId:guid}/results.csv", ResultsCsv)
-            .WithTags("Imports").WithSummary("Download invoice or bill import results as CSV");
+            .WithTags("Imports").WithSummary("Download import results as CSV");
         app.MapGet("/api/mappings", async (string realmId, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
         {
             if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
@@ -93,6 +95,61 @@ public static class ApiRoutes
             var id = await store.SaveMappingAsync(tenant.OperatorId, body.RealmId, body.Name, body.Region, body.Fields, ct);
             return id is null ? Results.NotFound() : Results.Ok(new { Id = id.Value });
         }).WithTags("Mappings").WithSummary("Save a mapping preset");
+    }
+
+    private static void MapContactImports(WebApplication app, ContactEntity entity, string path, string worksheet)
+    {
+        var group = app.MapGroup($"/api/imports/{path}").WithTags($"{entity} imports");
+        group.MapPost("/preview", async (HttpRequest request, PreviewContacts preview, ImportDbContext db,
+            RequestTenant tenant, CancellationToken ct) =>
+        {
+            if (!request.HasFormContentType) return Results.BadRequest(new { error = "Use multipart form data" });
+            try
+            {
+                var form = await request.ReadFormAsync(ct);
+                var realmId = form["realmId"].ToString();
+                if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
+                var ignoreText = form["ignoreUnsupportedFields"].ToString();
+                var ignore = false;
+                if (ignoreText.Length > 0 && !bool.TryParse(ignoreText, out ignore))
+                    return Results.BadRequest(new { error = "ignoreUnsupportedFields must be true or false" });
+                var file = form.Files.GetFile("file");
+                if (file is null || file.Length == 0 || file.Length > 10 * 1024 * 1024)
+                    return Results.BadRequest(new { error = "File must be 1 byte to 10 MB" });
+                await using var stream = file.OpenReadStream();
+                var sheet = form["sheetName"].ToString();
+                return Results.Ok(await preview.ExecuteAsync(tenant.OperatorId, realmId, entity, file.FileName,
+                    stream, sheet.Length == 0 ? null : sheet, ignore, ct));
+            }
+            catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
+            catch (Microsoft.VisualBasic.FileIO.MalformedLineException)
+            { return Results.BadRequest(new { error = "Malformed CSV row" }); }
+            catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
+            { return Results.Problem("Could not validate display names in QuickBooks Online.", statusCode: 502); }
+        }).Accepts<ContactUploadForm>("multipart/form-data").DisableAntiforgery().Produces<ContactPreviewResult>()
+            .WithSummary($"Preview a CSV or XLSX {entity} file and check for duplicates")
+            .WithDescription($"Supply realmId and file. Use sheetName={worksheet} for the supplied workbooks.");
+
+        group.MapPost("/{jobId:guid}/submit", (Guid jobId, ContactSubmitRequest body, ImportWorkflow service,
+            ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
+            Queue(jobId, new SubmitRequest(body.RealmId, body.PreviewVersion, body.DisplayNames), service, db, tenant, entity.ToString(), ct))
+            .WithSummary($"Queue selected validated {path}");
+
+        group.MapPost("/{jobId:guid}/retry", async (Guid jobId, ContactRetryRequest body, ImportWorkflow service,
+            ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
+        {
+            if (!await tenant.CanUseCompanyAsync(db, body.RealmId, ct)) return Results.NotFound();
+            if (string.IsNullOrWhiteSpace(body.DisplayName)) return Results.BadRequest(new { error = "DisplayName is required" });
+            try
+            {
+                await service.RetryContactAsync(tenant.OperatorId, body.RealmId, jobId, body.DisplayName, entity, ct);
+                return Results.Accepted();
+            }
+            catch (KeyNotFoundException) { return Results.NotFound(); }
+            catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+            catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
+            { return Results.Problem("Could not reconcile this display name in QuickBooks Online.", statusCode: 502); }
+        }).WithSummary($"Recheck QBO before retrying an uncertain {entity} import");
     }
 
     private static async Task<IResult> Preview(HttpRequest request, PreviewInvoices preview, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
@@ -180,9 +237,12 @@ public static class ApiRoutes
             if (safe.Length > 0 && "=+-@".Contains(safe[0])) safe = "'" + safe;
             return "\"" + safe.Replace("\"", "\"\"") + "\"";
         }
-        var references = job.Entity == "Bill"
-            ? (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows))
-            : (JsonSerializer.Deserialize<PreparedInvoice[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows));
+        var references = job.Entity switch
+        {
+            "Bill" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
+            "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.SourceRows)),
+            _ => (JsonSerializer.Deserialize<PreparedInvoice[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows))
+        };
         var sourceRows = references.ToDictionary(x => x.RefNumber, x => string.Join(';', x.SourceRows), StringComparer.OrdinalIgnoreCase);
         var rows = new[] { "RefNumber,SourceRows,State,QboId,ErrorCode,ErrorMessage" }.Concat(job.Attempts.OrderBy(a => a.RefNumber)
             .Select(a => string.Join(',', new[] { a.RefNumber, sourceRows.GetValueOrDefault(a.RefNumber), a.State, a.QboId, a.ErrorCode, a.ErrorMessage }.Select(Cell))));
@@ -196,5 +256,8 @@ public sealed record MappingRequest(string RealmId, string Name, string Region, 
 public sealed record PreviewUploadForm(string RealmId, string Region, IFormFile File,
     string? SheetName, string? MappingJson, Guid? PresetId);
 public sealed record BillUploadForm(string RealmId, string Region, IFormFile File, string? SheetName);
+public sealed record ContactUploadForm(string RealmId, IFormFile File, string? SheetName, bool? IgnoreUnsupportedFields);
+public sealed record ContactSubmitRequest(string RealmId, int PreviewVersion, string[] DisplayNames);
+public sealed record ContactRetryRequest(string RealmId, string DisplayName);
 
 

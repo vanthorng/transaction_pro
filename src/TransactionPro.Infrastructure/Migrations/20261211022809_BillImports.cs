@@ -42,8 +42,8 @@ namespace TransactionPro.Infrastructure.Migrations
             migrationBuilder.Sql("""
                 DO $$
                 BEGIN
-                    IF EXISTS (SELECT 1 FROM "ImportJobs" WHERE "Entity" = 'Bill') THEN
-                        RAISE EXCEPTION 'Bill import jobs exist. Downgrading would make their payloads unreadable.';
+                    IF EXISTS (SELECT 1 FROM "ImportJobs" WHERE "Entity" <> 'Invoice') THEN
+                        RAISE EXCEPTION 'Non-invoice import jobs exist. Downgrading would make their payloads unreadable.';
                     END IF;
                 END $$;
                 """);
