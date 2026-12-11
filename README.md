@@ -56,6 +56,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | --- | --- |
 | Import | Invoice, Bill, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. Invoice and Bill support US and Non-US templates. |
 | Export | Invoice, Customer, Bill, Vendor, Item, and Account CSV with selected fields. Invoice and Bill support transaction date filters. |
+| Delete | Invoice and Bill bulk deletion by QuickBooks ID, with a preview, explicit confirmation, and per-record results. |
 | Schedule | One-time, daily, weekly, and monthly exports; pause/resume |
 | Company | OAuth connect/reconnect, list, disconnect, member grants |
 | Team | Sign in with Intuit, organization creation, single-use invitations, member removal, owner transfer |
@@ -135,6 +136,16 @@ Operating Checking,Bank,Checking,00100,Operating cash account,true
 ```
 
 Account imports create top-level accounts. `Name` and `AccountType` are required. QuickBooks applies company-specific account type, subtype, and number rules at creation. Store XLSX account numbers as text to preserve leading zeros. Populated unsupported accounting fields block affected rows by default. Set `ignoreUnsupportedFields=true` to omit optional settings such as `Currency` and review the warnings. Hierarchy and opening balances still block affected rows.
+
+### Bulk delete QBO invoices and bills
+
+An organization owner or admin with an active trial can delete up to 25 invoices or 25 bills in one job. Deletion is permanent. Use the `Id` column from an Invoice or Bill export to select records. QuickBooks transaction IDs are strings in these requests.
+
+1. Send `POST /api/deletes/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"Invoice","ids":["1042","1043"]}`. Use `"Bill"` for a bill job. Preview reads QuickBooks and shows each document number, date, payee, totals, and eligibility. Existing linked transactions, applied payments or credits, missing records, and incomplete QuickBooks data block a row.
+2. Within 15 minutes, send `POST /api/deletes/{jobId}/confirm` as the same user with the realm and exact eligible IDs you wish to delete. For example, use `{"realmId":"<id>","ids":["1042"],"confirmation":"DELETE"}`. Repeating the same selection returns the existing job. A different selection requires a new preview once the job is confirmed.
+3. Poll the `Location` URL or call `GET /api/deletes/{jobId}`. The worker verifies access and checks each selected record again before deleting it. A changed or newly linked record is skipped. Results include `Deleted`, `Skipped`, `Rejected`, and `NeedsReview`. A job marked `Completed` can have a mix of outcomes. For `NeedsReview`, verify the record directly in QuickBooks before considering another job. An interrupted job never resumes automatically.
+
+The API records who confirmed each job. Unconfirmed previews are cleaned up one day after their confirmation window closes. Confirmed job results are retained in PostgreSQL.
 
 ### Configure Sign in with Intuit
 

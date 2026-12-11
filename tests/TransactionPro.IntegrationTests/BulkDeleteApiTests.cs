@@ -1,0 +1,172 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Testcontainers.PostgreSql;
+using TransactionPro.Application;
+using TransactionPro.Infrastructure;
+
+namespace TransactionPro.IntegrationTests;
+
+public sealed class BulkDeleteApiTests
+{
+    [Theory]
+    [InlineData(DeleteEntity.Invoice)]
+    [InlineData(DeleteEntity.Bill)]
+    public async Task RequiresScopedConfirmationAndOnlyDeletesUnchangedEligibleRecords(DeleteEntity entity)
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var gateway = new FakeDeleteGateway();
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host.ConfigureServices(services =>
+            services.RemoveAll<IBulkDeleteGateway>().AddSingleton<IBulkDeleteGateway>(gateway))
+            .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        using var owner = factory.CreateClient();
+        using var member = factory.CreateClient();
+        const string realm = "delete-test-realm";
+        await IntuitTestSession.AuthorizeAsync(factory, owner, "delete-owner@example.test");
+        await IntuitTestSession.AuthorizeAsync(factory, member, "delete-member@example.test");
+        using var created = await owner.PostAsJsonAsync("/api/organizations", new { name = "Delete tests" });
+        created.EnsureSuccessStatusCode();
+        using var org = JsonDocument.Parse(await created.Content.ReadAsStringAsync());
+        var orgId = org.RootElement.GetProperty("id").GetGuid();
+        owner.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
+        member.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            var userId = await db.Users.Where(x => x.Email == "delete-member@example.test").Select(x => x.Id).SingleAsync();
+            db.RealmConnections.Add(new RealmConnection { RealmId = realm, OrganizationId = orgId, OperatorId = orgId.ToString() });
+            db.Memberships.Add(new Membership { OrganizationId = orgId, UserId = userId });
+            db.CompanyGrants.Add(new CompanyGrant { OrganizationId = orgId, UserId = userId, RealmId = realm });
+            await db.SaveChangesAsync();
+        }
+        using var trial = await owner.PostAsync("/api/subscriptions/trial", null);
+        trial.EnsureSuccessStatusCode();
+
+        var request = new DeletePreviewRequest(realm, entity.ToString(), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+        using var denied = await member.PostAsJsonAsync("/api/deletes/preview", request);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        using var ambiguous = await owner.PostAsJsonAsync("/api/deletes/preview", request with { Ids = ["1", "1"] });
+        Assert.Equal(HttpStatusCode.BadRequest, ambiguous.StatusCode);
+        using var preview = await owner.PostAsJsonAsync("/api/deletes/preview", request);
+        Assert.Equal(HttpStatusCode.Created, preview.StatusCode);
+        var previewBody = await preview.Content.ReadAsStringAsync();
+        Assert.DoesNotContain("syncToken", previewBody, StringComparison.OrdinalIgnoreCase);
+        using var previewJson = JsonDocument.Parse(previewBody);
+        var id = previewJson.RootElement.GetProperty("jobId").GetGuid();
+        var path = $"/api/deletes/{id}";
+        var previewRows = Rows(previewJson);
+        Assert.Equal("Eligible", Field(previewRows["1"], "status"));
+        Assert.Equal("linked_transaction", Field(previewRows["3"], "code"));
+        Assert.Equal("applied_payment_or_credit", Field(previewRows["4"], "code"));
+        Assert.Equal("not_found", Field(previewRows["5"], "code"));
+        Assert.Empty(gateway.Attempts);
+
+        var confirm = new DeleteConfirmRequest(realm, ["1", "2", "6", "7"], "DELETE");
+        using var noPhrase = await owner.PostAsJsonAsync(path + "/confirm", confirm with { Confirmation = null });
+        Assert.Equal(HttpStatusCode.BadRequest, noPhrase.StatusCode);
+        using var blocked = await owner.PostAsJsonAsync(path + "/confirm", confirm with { Ids = ["1", "3"] });
+        Assert.Equal(HttpStatusCode.BadRequest, blocked.StatusCode);
+        using var wrongRealm = await owner.PostAsJsonAsync(path + "/confirm", confirm with { RealmId = "another-realm" });
+        Assert.Equal(HttpStatusCode.NotFound, wrongRealm.StatusCode);
+        Assert.Empty(gateway.Attempts);
+
+        gateway.Changed = true;
+        var confirmations = await Task.WhenAll(owner.PostAsJsonAsync(path + "/confirm", confirm),
+            owner.PostAsJsonAsync(path + "/confirm", confirm with { Ids = ["7", "6", "2", "1"] }));
+        foreach (var response in confirmations)
+        {
+            using (response) Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        }
+        using var different = await owner.PostAsJsonAsync(path + "/confirm", confirm with { Ids = ["1"] });
+        Assert.Equal(HttpStatusCode.Conflict, different.StatusCode);
+
+        Dictionary<string, JsonElement>? results = null;
+        for (var i = 0; i < 60; i++)
+        {
+            using var job = JsonDocument.Parse(await owner.GetStringAsync(path));
+            if (Field(job.RootElement, "status") == "Completed")
+            {
+                results = Rows(job);
+                break;
+            }
+            await Task.Delay(250);
+        }
+        Assert.NotNull(results);
+        Assert.Equal(4, results.Count);
+        Assert.Equal("Deleted", Field(results["1"], "status"));
+        Assert.Equal("changed_since_preview", Field(results["2"], "code"));
+        Assert.Equal("NeedsReview", Field(results["6"], "status"));
+        Assert.Equal("Rejected", Field(results["7"], "status"));
+        Assert.Equal(new[] { "1", "6", "7" }, gateway.Attempts.Select(x => x.Id).Order().ToArray());
+        Assert.All(gateway.Attempts, x => Assert.Equal((realm, entity, "0"), (x.Realm, x.Entity, x.Token)));
+
+        using var expiring = await owner.PostAsJsonAsync("/api/deletes/preview", request with { Ids = ["8", "9"] });
+        expiring.EnsureSuccessStatusCode();
+        using var expiration = JsonDocument.Parse(await expiring.Content.ReadAsStringAsync());
+        var expiredId = expiration.RootElement.GetProperty("jobId").GetGuid();
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            Assert.Equal(1, await db.AuditEvents.CountAsync(x => x.JobId == id && x.Action == "BulkDeleteConfirmed"));
+            await db.BulkDeleteJobs.Where(x => x.Id == expiredId)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.ExpiresAt, DateTimeOffset.UtcNow.AddMinutes(-1)));
+        }
+        using var expired = await owner.PostAsJsonAsync($"/api/deletes/{expiredId}/confirm", confirm with { Ids = ["8"] });
+        Assert.Equal(HttpStatusCode.Conflict, expired.StatusCode);
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            var job = await db.BulkDeleteJobs.AsNoTracking().SingleAsync(x => x.Id == expiredId);
+            var interruptedRows = job.ReadCandidates();
+            interruptedRows[0] = interruptedRows[0] with { Row = interruptedRows[0].Row with { Status = "Deleting" } };
+            interruptedRows[1] = interruptedRows[1] with { Row = interruptedRows[1].Row with { Status = "Pending" } };
+            var json = JsonSerializer.Serialize(interruptedRows);
+            var beforeInterruption = DateTimeOffset.UtcNow.AddMinutes(-20);
+            await db.BulkDeleteJobs.Where(x => x.Id == expiredId).ExecuteUpdateAsync(s => s
+                .SetProperty(x => x.Status, "Running").SetProperty(x => x.ClaimedAt, beforeInterruption)
+                .SetProperty(x => x.ConfirmedAt, beforeInterruption).SetProperty(x => x.CandidatesJson, json));
+            await scope.ServiceProvider.GetRequiredService<BulkDeleteStore>().ClaimAsync(default);
+        }
+        using var interrupted = JsonDocument.Parse(await owner.GetStringAsync($"/api/deletes/{expiredId}"));
+        Assert.Equal("Interrupted", Field(interrupted.RootElement, "status"));
+        var interruptedResults = Rows(interrupted);
+        Assert.Equal("NeedsReview", Field(interruptedResults["8"], "status"));
+        Assert.Equal("Skipped", Field(interruptedResults["9"], "status"));
+        Assert.Equal(3, gateway.Attempts.Count);
+    }
+
+    private static string? Field(JsonElement element, string key) => element.GetProperty(key).GetString();
+    private static Dictionary<string, JsonElement> Rows(JsonDocument json) => json.RootElement.GetProperty("rows").EnumerateArray()
+        .ToDictionary(x => Field(x, "id")!, x => x.Clone());
+
+    private sealed class FakeDeleteGateway : IBulkDeleteGateway
+    {
+        public volatile bool Changed;
+        public ConcurrentBag<(string Realm, DeleteEntity Entity, string Id, string Token)> Attempts { get; } = [];
+
+        public Task<IReadOnlyList<DeleteTransaction>> ReadAsync(string realmId, DeleteEntity entity, string[] ids, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<DeleteTransaction>>(ids.Where(id => id != "5").Select(id => new DeleteTransaction(
+                id, Changed && id == "2" ? "1" : "0", "D-" + id, new DateOnly(2026, 12, 1), "Test Payee",
+                100m, id == "4" ? 75m : 100m, "USD", id == "3")).ToArray());
+
+        public Task DeleteAsync(string realmId, DeleteEntity entity, string id, string syncToken, CancellationToken ct)
+        {
+            Attempts.Add((realmId, entity, id, syncToken));
+            return id switch
+            {
+                "6" => Task.FromException(new HttpRequestException("Test write timeout")),
+                "7" => Task.FromException(new QboRejectedException("Test rejection", new InvalidOperationException())),
+                _ => Task.CompletedTask
+            };
+        }
+    }
+}

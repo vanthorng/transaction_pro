@@ -8,7 +8,7 @@ public static class PlanCatalog
     public const int TrialCompanyLimit = 1;
     private static readonly IReadOnlyList<string> Features =
         ["InvoiceImport", "BillImport", "CustomerImport", "VendorImport", "ItemImport", "AccountImport", "InvoiceExport", "CustomerExport", "BillExport", "VendorExport",
-            "ItemExport", "AccountExport", "ExportSchedules", "TeamManagement"];
+            "ItemExport", "AccountExport", "InvoiceDelete", "BillDelete", "ExportSchedules", "TeamManagement"];
 
     private static readonly IReadOnlyList<PlanDefinition> Plans =
     [

@@ -76,5 +76,6 @@ public sealed class RequestTenant
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/imports")) ||
         (request.Method == "GET" && string.Equals(request.Path.Value?.TrimEnd('/'), "/api/connections/start", StringComparison.OrdinalIgnoreCase)) ||
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/exports")) ||
+        (request.Method == "POST" && request.Path.StartsWithSegments("/api/deletes")) ||
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/schedules"));
 }

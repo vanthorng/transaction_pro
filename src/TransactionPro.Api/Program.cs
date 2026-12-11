@@ -57,6 +57,8 @@ builder.Services.AddScoped<IQboGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IBillGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IContactGateway, IntuitQboGateway>();
 builder.Services.AddScoped<ICatalogGateway, IntuitQboGateway>();
+builder.Services.AddScoped<IBulkDeleteGateway, IntuitQboGateway>();
+builder.Services.AddScoped<BulkDeleteStore>();
 builder.Services.AddScoped<IExportGateway, IntuitExportGateway>();
 builder.Services.AddScoped<IExportStore, EfExportStore>();
 builder.Services.AddScoped<ExportWorkflow>();
@@ -72,6 +74,7 @@ builder.Services.AddScoped<PreviewInvoices>();
 builder.Services.AddScoped<ImportWorkflow>();
 builder.Services.AddHostedService<InvoiceImportWorker>();
 builder.Services.AddHostedService<ExportScheduleWorker>();
+builder.Services.AddHostedService<BulkDeleteWorker>();
 var app = builder.Build();
 using (var scope = app.Services.CreateScope())
     await scope.ServiceProvider.GetRequiredService<ImportDbContext>().Database.MigrateAsync();
@@ -91,6 +94,7 @@ app.MapOrganizationRoutes();
 app.MapCompanyRoutes();
 app.MapExportRoutes();
 app.MapExportScheduleRoutes();
+app.MapBulkDeleteRoutes();
 app.MapTransactionProRoutes();
 app.Run();
 
