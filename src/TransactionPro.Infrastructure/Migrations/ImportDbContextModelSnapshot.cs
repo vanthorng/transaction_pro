@@ -288,6 +288,9 @@ namespace TransactionPro.Infrastructure.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<DateTimeOffset?>("ScheduledAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasColumnType("text");
@@ -297,9 +300,12 @@ namespace TransactionPro.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("Status", "ExpiresAt");
+
                     b.HasIndex("OrganizationId");
 
-                    b.HasIndex("Status", "ExpiresAt");
+                    b.HasIndex("OrganizationId", "RealmId", "ConfirmedAt")
+                        .HasFilter("\"ScheduledAt\" IS NOT NULL AND \"ConfirmedAt\" IS NOT NULL");
 
                     b.ToTable("BulkActionJobs");
                 });

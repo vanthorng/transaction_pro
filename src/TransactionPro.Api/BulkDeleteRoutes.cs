@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using TransactionPro.Application;
 using TransactionPro.Infrastructure;
 
@@ -6,25 +7,72 @@ public static class BulkDeleteRoutes
     public static void MapBulkDeleteRoutes(this WebApplication app)
     {
         var group = app.MapGroup("/api/deletes").RequireAuthorization().WithTags("Bulk deletion");
-        group.MapPost("/preview", async (DeletePreviewRequest request, RequestTenant tenant, ImportDbContext db,
-            IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct) =>
-        {
-            if (tenant.UserId is not { } userId || !tenant.CanManageCompanies) return Results.Forbid();
-            var entity = request.Entity?.ToUpperInvariant() switch { "INVOICE" => BulkEntity.Invoice, "BILL" => BulkEntity.Bill, _ => (BulkEntity?)null };
-            if (entity is null || !BulkAction.TryValidateIds(request.Ids)) return InvalidSelection(deletion: true);
-            if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();
-            try
-            {
-                var ids = request.Ids!;
-                var records = (await gateway.ReadAsync(request.RealmId, entity.Value, ids, ct)).ToDictionary(x => x.Id);
-                var candidates = ids.Select(id => BulkDelete.Preview(id, records.GetValueOrDefault(id))).ToArray();
-                var job = await store.SavePreviewAsync(tenant.OrganizationId, userId, request.RealmId, entity.Value, candidates, ct);
-                return Results.Created(PathFor("/api/deletes", job.Id), Response(job));
-            }
-            catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
-            { return Results.Problem("Could not read transactions from QuickBooks Online.", statusCode: 502); }
-        }).WithSummary("Preview permanent deletion of selected QuickBooks invoices or bills");
+        group.MapPost("/preview", (DeletePreviewRequest request, RequestTenant tenant, ImportDbContext db,
+            IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct) => PreviewDeleteAsync(request, null, tenant, db, gateway, store, ct))
+            .WithSummary("Preview permanent deletion of selected QuickBooks invoices or bills");
         MapJobEndpoints(group, "/api/deletes", deletion: true);
+    }
+
+    public static void MapScheduledDeleteRoutes(this WebApplication app)
+    {
+        var group = app.MapGroup("/api/delete-schedules").RequireAuthorization().WithTags("Scheduled bulk deletion");
+        group.MapPost("/preview", (ScheduledDeletePreviewRequest request, RequestTenant tenant, ImportDbContext db,
+            IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct) =>
+            PreviewDeleteAsync(new(request.RealmId, request.Entity, request.Ids), request.ScheduledAt.ToUniversalTime(), tenant, db, gateway, store, ct))
+            .WithSummary("Preview a one-time permanent deletion at a specified time");
+        MapJobEndpoints(group, "/api/delete-schedules", deletion: true, scheduled: true);
+
+        group.MapGet("/runs", async (string realmId, int? limit, int? offset, RequestTenant tenant, ImportDbContext db, CancellationToken ct) =>
+        {
+            if (!tenant.CanManageCompanies) return Results.Forbid();
+            if (!await tenant.CanViewCompanyAsync(db, realmId, ct)) return Results.NotFound();
+            var pageSize = limit ?? 25;
+            var start = offset ?? 0;
+            if (pageSize is < 1 or > 100 || start < 0 || start > int.MaxValue - 100)
+                return Results.BadRequest(new { error = "Use a limit of 1 to 100 and a valid nonnegative offset" });
+            var jobs = await db.BulkActionJobs.AsNoTracking().Where(x => x.OrganizationId == tenant.OrganizationId && x.RealmId == realmId &&
+                    x.ScheduledAt != null && x.ConfirmedAt != null && (x.Entity == BulkEntity.Invoice || x.Entity == BulkEntity.Bill))
+                .OrderByDescending(x => x.ConfirmedAt).ThenByDescending(x => x.Id).Skip(start).Take(pageSize + 1)
+                .Select(x => new { JobId = x.Id, x.Entity, x.Status, x.ScheduledAt, x.ConfirmedAt, x.ClaimedAt, x.CompletedAt }).ToListAsync(ct);
+            return Results.Ok(new
+            {
+                runs = jobs.Take(pageSize).Select(x => new { x.JobId, x.Status, entity = x.Entity.ToString(), x.ScheduledAt,
+                    x.ConfirmedAt, x.ClaimedAt, x.CompletedAt, detailsUrl = PathFor("/api/delete-schedules", x.JobId) }),
+                nextOffset = jobs.Count > pageSize ? start + pageSize : (int?)null
+            });
+        }).WithSummary("List confirmed scheduled deletions and their statuses");
+
+        group.MapDelete("/{jobId:guid}", async (Guid jobId, RequestTenant tenant, ImportDbContext db, BulkActionStore store, CancellationToken ct) =>
+        {
+            if (tenant.UserId is not Guid userId || !tenant.CanManageCompanies) return Results.Forbid();
+            var job = await store.FindAsync(tenant.OrganizationId, jobId, ct);
+            if (!Matches(job, deletion: true, scheduled: true) || !await tenant.CanViewCompanyAsync(db, job!.RealmId, ct)) return Results.NotFound();
+            if (job!.Status == "Cancelled" || await store.CancelScheduledDeleteAsync(job, userId, ct)) return Results.NoContent();
+            var current = await store.FindAsync(tenant.OrganizationId, jobId, ct);
+            return current?.Status == "Cancelled" ? Results.NoContent() : Results.Conflict(new { error = "schedule_not_cancellable" });
+        }).WithSummary("Cancel a confirmed deletion before the worker claims it");
+    }
+
+    private static async Task<IResult> PreviewDeleteAsync(DeletePreviewRequest request, DateTimeOffset? scheduledAt, RequestTenant tenant,
+        ImportDbContext db, IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct)
+    {
+        if (tenant.UserId is not Guid userId || !tenant.CanManageCompanies) return Results.Forbid();
+        var entity = request.Entity?.ToUpperInvariant() switch { "INVOICE" => BulkEntity.Invoice, "BILL" => BulkEntity.Bill, _ => (BulkEntity?)null };
+        if (entity is null || !BulkAction.TryValidateIds(request.Ids)) return InvalidSelection(deletion: true);
+        if (scheduledAt <= DateTimeOffset.UtcNow || scheduledAt > DateTimeOffset.MaxValue.AddMinutes(-15))
+            return Results.BadRequest(new { error = "ScheduledAt must be a valid future time" });
+        if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();
+        try
+        {
+            var ids = request.Ids!;
+            var records = (await gateway.ReadAsync(request.RealmId, entity.Value, ids, ct)).ToDictionary(x => x.Id);
+            var candidates = ids.Select(id => BulkDelete.Preview(id, records.GetValueOrDefault(id))).ToArray();
+            if (scheduledAt <= DateTimeOffset.UtcNow) return Results.Conflict(new { error = "scheduled_time_passed" });
+            var job = await store.SavePreviewAsync(tenant.OrganizationId, userId, request.RealmId, entity.Value, candidates, ct, scheduledAt);
+            return Results.Created(PathFor(scheduledAt is null ? "/api/deletes" : "/api/delete-schedules", job.Id), Response(job));
+        }
+        catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
+        { return Results.Problem("Could not read transactions from QuickBooks Online.", statusCode: 502); }
     }
 
     public static void MapBulkDeactivationRoutes(this WebApplication app)
@@ -57,7 +105,7 @@ public static class BulkDeleteRoutes
         MapJobEndpoints(group, "/api/deactivations", deletion: false);
     }
 
-    private static void MapJobEndpoints(RouteGroupBuilder group, string path, bool deletion)
+    private static void MapJobEndpoints(RouteGroupBuilder group, string path, bool deletion, bool scheduled = false)
     {
         var phrase = deletion ? BulkDelete.ConfirmationPhrase : BulkDeactivation.ConfirmationPhrase;
         group.MapPost("/{jobId:guid}/confirm", async (Guid jobId, DeleteConfirmRequest request, RequestTenant tenant,
@@ -67,7 +115,7 @@ public static class BulkDeleteRoutes
             if (request.Confirmation != phrase) return Results.BadRequest(new { error = "confirmation_required" });
             if (!BulkAction.TryValidateIds(request.Ids)) return InvalidSelection(deletion);
             var job = await store.FindAsync(tenant.OrganizationId, jobId, ct);
-            if (job is null || BulkAction.IsDelete(job.Entity) != deletion || job.UserId != userId || job.RealmId != request.RealmId ||
+            if (!Matches(job, deletion, scheduled) || job!.UserId != userId || job.RealmId != request.RealmId ||
                 !await tenant.CanUseCompanyAsync(db, job.RealmId, ct))
                 return Results.NotFound();
 
@@ -82,17 +130,21 @@ public static class BulkDeleteRoutes
 
             job = await store.FindAsync(tenant.OrganizationId, jobId, ct);
             return job?.ConfirmedAt is not null ? RepeatedConfirmation(path, job, selectedIds) : Results.Conflict(new { error = "preview_expired" });
-        }).WithSummary(deletion ? "Confirm the exact subset to queue for permanent deletion" : "Confirm the exact subset to queue for deactivation with DEACTIVATE");
+        }).WithSummary(scheduled ? "Confirm the selected transactions for deletion at the previewed time with DELETE" : deletion
+            ? "Confirm the exact subset to queue for permanent deletion" : "Confirm the exact subset to queue for deactivation with DEACTIVATE");
 
         group.MapGet("/{jobId:guid}", async (Guid jobId, RequestTenant tenant, ImportDbContext db,
             BulkActionStore store, CancellationToken ct) =>
         {
             if (!tenant.CanManageCompanies) return Results.Forbid();
             var job = await store.FindAsync(tenant.OrganizationId, jobId, ct);
-            return job is not null && BulkAction.IsDelete(job.Entity) == deletion && await tenant.CanViewCompanyAsync(db, job.RealmId, ct)
+            return Matches(job, deletion, scheduled) && await tenant.CanViewCompanyAsync(db, job!.RealmId, ct)
                 ? Results.Ok(Response(job)) : Results.NotFound();
         }).WithSummary(deletion ? "Get deletion preview, status, and per-transaction outcomes" : "Get deactivation preview, status, and per-record outcomes");
     }
+
+    private static bool Matches([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] BulkActionJob? job, bool deletion, bool scheduled) =>
+        job is not null && BulkAction.IsDelete(job.Entity) == deletion && (job.ScheduledAt != null) == scheduled;
 
     private static string PathFor(string path, Guid id) => $"{path}/{id}";
     private static IResult Accepted(string path, Guid id) => Results.Accepted(PathFor(path, id), new { jobId = id });
@@ -108,10 +160,11 @@ public static class BulkDeleteRoutes
     {
         jobId = job.Id, job.RealmId, entity = job.Entity.ToString(),
         status = job.Status == "Preview" && job.ExpiresAt <= DateTimeOffset.UtcNow ? "Expired" : job.Status,
-        job.CreatedAt, job.ExpiresAt, job.ConfirmedAt, job.CompletedAt, rows = job.ReadCandidates().Select(x => x.Row)
+        job.CreatedAt, job.ExpiresAt, job.ConfirmedAt, job.ScheduledAt, job.ClaimedAt, job.CompletedAt, rows = job.ReadCandidates().Select(x => x.Row)
     };
 }
 
 public sealed record DeletePreviewRequest(string RealmId, string Entity, string[]? Ids);
+public sealed record ScheduledDeletePreviewRequest(string RealmId, string Entity, string[]? Ids, DateTimeOffset ScheduledAt);
 public sealed record DeleteConfirmRequest(string RealmId, string[]? Ids, string? Confirmation);
 public sealed record DeactivationPreviewRequest(string RealmId, string Entity, string[]? Ids);

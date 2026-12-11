@@ -36,8 +36,7 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
             ct.ThrowIfCancellationRequested();
             if (!await store.CanExecuteAsync(job, ct))
             {
-                for (var j = i; j < rows.Length; j++) rows[j] = WithOutcome(rows[j], "Skipped", "authorization_changed");
-                await store.CheckpointAsync(job.Id, rows, true, ct);
+                await SkipUnauthorizedAsync(job.Id, rows, i, store, ct);
                 return;
             }
 
@@ -47,6 +46,11 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
             if (issue == "already_inactive")
                 rows[i] = WithOutcome(candidate with { Row = candidate.Row with { Active = false } }, "Skipped", issue);
             else if (issue is not null) rows[i] = WithOutcome(candidate, "Skipped", issue);
+            else if (job.ScheduledAt is not null && !await store.CanExecuteAsync(job, ct))
+            {
+                await SkipUnauthorizedAsync(job.Id, rows, i, store, ct);
+                return;
+            }
             else
             {
                 rows[i] = candidate with { Row = candidate.Row with { Status = deletion ? "Deleting" : "Deactivating" } };
@@ -71,6 +75,12 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
             if (!await store.CheckpointAsync(job.Id, rows, i == rows.Length - 1, ct)) return;
             if (i < rows.Length - 1) await Task.Delay(TimeSpan.FromSeconds(1), ct);
         }
+    }
+
+    private static Task<bool> SkipUnauthorizedAsync(Guid jobId, BulkCandidate[] rows, int start, BulkActionStore store, CancellationToken ct)
+    {
+        for (var i = start; i < rows.Length; i++) rows[i] = WithOutcome(rows[i], "Skipped", "authorization_changed");
+        return store.CheckpointAsync(jobId, rows, true, ct);
     }
 
     private static async Task<string?> RecheckAsync(BulkActionJob job, BulkCandidate candidate, IBulkDeleteGateway? delete,
