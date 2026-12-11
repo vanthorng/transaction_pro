@@ -24,44 +24,71 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
     public async Task<IReadOnlyList<IReadOnlyDictionary<string, string>>> QueryAsync(string realmId, ExportSpec spec,
         DateOnly? from, DateOnly? to, CancellationToken ct)
     {
+        if (!spec.AcceptsDateRange(from, to)) throw new ArgumentException("Invalid date range for this entity");
         var context = await ContextAsync(realmId, ct);
+        var query = spec.Entity switch
+        {
+            "Invoice" => ReadAsync<Invoice>(context, "Invoice", TransactionDateFilter(from, to), invoice => Row(
+                ("Id", invoice.Id), ("DocNumber", invoice.DocNumber), ("TxnDate", Date(invoice.TxnDate)),
+                ("CustomerId", invoice.CustomerRef?.Value), ("TotalAmt", Number(invoice.TotalAmt))), ct),
+            "Customer" => ReadAsync<Customer>(context, "Customer", "", customer => Row(
+                ("Id", customer.Id), ("DisplayName", customer.DisplayName), ("PrimaryEmail", customer.PrimaryEmailAddr?.Address),
+                ("Active", customer.Active.ToString())), ct),
+            "Bill" => ReadAsync<Bill>(context, "Bill", TransactionDateFilter(from, to), bill => Row(
+                ("Id", bill.Id), ("DocNumber", bill.DocNumber), ("TxnDate", Date(bill.TxnDate)), ("DueDate", Date(bill.DueDate)),
+                ("VendorId", bill.VendorRef?.Value), ("TotalAmt", bill.TotalAmtSpecified ? Number(bill.TotalAmt) : null),
+                ("Balance", bill.BalanceSpecified ? Number(bill.Balance) : null), ("Currency", bill.CurrencyRef?.Value)), ct),
+            "Vendor" => ReadAsync<Vendor>(context, "Vendor", AllActiveStatuses, vendor => Row(
+                ("Id", vendor.Id), ("DisplayName", vendor.DisplayName), ("CompanyName", vendor.CompanyName),
+                ("PrimaryEmail", vendor.PrimaryEmailAddr?.Address), ("Active", vendor.Active.ToString())), ct),
+            "Item" => ReadAsync<Item>(context, "Item", AllActiveStatuses, item => Row(
+                ("Id", item.Id), ("Name", item.Name), ("Sku", item.Sku), ("Type", item.TypeSpecified ? item.Type.ToString() : null),
+                ("UnitPrice", item.UnitPriceSpecified ? Number(item.UnitPrice) : null),
+                ("IncomeAccountId", item.IncomeAccountRef?.Value), ("Active", item.Active.ToString())), ct),
+            "Account" => ReadAsync<Account>(context, "Account", AllActiveStatuses, account => Row(
+                ("Id", account.Id), ("Name", account.Name), ("FullyQualifiedName", account.FullyQualifiedName),
+                ("AccountType", account.AccountTypeSpecified ? account.AccountType.ToString() : null),
+                ("AccountSubType", account.AccountSubType), ("AccountNumber", account.AcctNum), ("Active", account.Active.ToString())), ct),
+            _ => throw new ArgumentException("Unsupported export entity", nameof(spec))
+        };
+        return await query;
+    }
+
+    private const string AllActiveStatuses = " where Active IN (true, false)";
+    private const int PageSize = 1_000;
+    private const int RowLimit = 50_000;
+
+    private static async Task<IReadOnlyList<IReadOnlyDictionary<string, string>>> ReadAsync<T>(
+        ServiceContext context, string entity, string where, Func<T, IReadOnlyDictionary<string, string>> map,
+        CancellationToken ct) where T : IEntity
+    {
         var rows = new List<IReadOnlyDictionary<string, string>>();
-        for (var start = 1; ; start += 1000)
+        var service = new QueryService<T>(context);
+        for (var start = 1; ; start += PageSize)
         {
             ct.ThrowIfCancellationRequested();
-            if (start > 50_000) throw new InvalidOperationException("Export exceeds 50,000 rows; narrow the date range");
-            if (spec.Entity == "Invoice")
-            {
-                var conditions = new List<string>();
-                if (from is not null) conditions.Add($"TxnDate >= '{from:yyyy-MM-dd}'");
-                if (to is not null) conditions.Add($"TxnDate <= '{to:yyyy-MM-dd}'");
-                var where = conditions.Count == 0 ? "" : " where " + string.Join(" and ", conditions);
-                var query = $"select * from Invoice{where} startposition {start} maxresults 1000";
-                var page = await Task.Run(() => new QueryService<Invoice>(context).ExecuteIdsQuery(query), ct);
-                foreach (var invoice in page)
-                    rows.Add(new Dictionary<string, string>
-                    {
-                        ["Id"] = invoice.Id ?? "", ["DocNumber"] = invoice.DocNumber ?? "",
-                        ["TxnDate"] = invoice.TxnDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                        ["CustomerId"] = invoice.CustomerRef?.Value ?? "",
-                        ["TotalAmt"] = invoice.TotalAmt.ToString(CultureInfo.InvariantCulture)
-                    });
-                if (page.Count < 1000) break;
-            }
-            else
-            {
-                var page = await Task.Run(() => new QueryService<Customer>(context)
-                    .ExecuteIdsQuery($"select * from Customer startposition {start} maxresults 1000"), ct);
-                foreach (var customer in page)
-                    rows.Add(new Dictionary<string, string>
-                    {
-                        ["Id"] = customer.Id ?? "", ["DisplayName"] = customer.DisplayName ?? "",
-                        ["PrimaryEmail"] = customer.PrimaryEmailAddr?.Address ?? "",
-                        ["Active"] = customer.Active.ToString()
-                    });
-                if (page.Count < 1000) break;
-            }
+            var pageSize = start > RowLimit ? 1 : PageSize;
+            var query = FormattableString.Invariant($"select * from {entity}{where} startposition {start} maxresults {pageSize}");
+            var page = await Task.Run(() => service.ExecuteIdsQuery(query), ct);
+            if (rows.Count + page.Count > RowLimit)
+                throw new ExportRowLimitException(RowLimit);
+            rows.AddRange(page.Select(map));
+            if (page.Count < pageSize) return rows;
         }
-        return rows;
     }
+
+    private static string TransactionDateFilter(DateOnly? from, DateOnly? to)
+    {
+        var conditions = new List<string>(2);
+        if (from is DateOnly start) conditions.Add(FormattableString.Invariant($"TxnDate >= '{start:yyyy-MM-dd}'"));
+        if (to is DateOnly end) conditions.Add(FormattableString.Invariant($"TxnDate <= '{end:yyyy-MM-dd}'"));
+        return conditions.Count == 0 ? "" : " where " + string.Join(" and ", conditions);
+    }
+
+    private static string? Date(DateTime value) =>
+        value == default ? null : value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    private static string Number(decimal value) => value.ToString(CultureInfo.InvariantCulture);
+    private static IReadOnlyDictionary<string, string> Row(params (string Field, string? Value)[] fields) =>
+        fields.ToDictionary(x => x.Field, x => x.Value ?? "");
 }

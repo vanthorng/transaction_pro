@@ -16,8 +16,13 @@ namespace TransactionPro.IntegrationTests;
 
 public sealed class ExportApiTests
 {
-    [Fact]
-    public async Task OwnerCanExportSelectedCustomerFieldsAndDownloadHistoryArtifact()
+    [Theory]
+    [InlineData("Customer", "DisplayName", "\"Acme, Inc\"")]
+    [InlineData("Vendor", "CompanyName", "Supply Co")]
+    [InlineData("Item", "Sku", "A-100")]
+    [InlineData("Account", "AccountNumber", "1100")]
+    [InlineData("Bill", "VendorId", "42")]
+    public async Task OwnerCanPreviewAndDownloadSelectedFields(string entity, string field, string expected)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
@@ -38,13 +43,25 @@ public sealed class ExportApiTests
         }
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
         using (var trial = await client.PostAsync("/api/subscriptions/trial", null)) trial.EnsureSuccessStatusCode();
-        using var response = await client.PostAsJsonAsync("/api/exports", new { realmId = "export-realm", entity = "Customer", fields = new[] { "DisplayName", "Id" } });
+        var from = entity == "Bill" ? "2026-11-01" : null;
+        var request = new { realmId = "export-realm", entity, fields = new[] { field, "Id" }, from };
+        using var preview = await client.PostAsJsonAsync("/api/exports/preview", request);
+        preview.EnsureSuccessStatusCode();
+        using var previewBody = JsonDocument.Parse(await preview.Content.ReadAsStringAsync());
+        var projected = previewBody.RootElement.GetProperty("rows")[0];
+        Assert.Equal(new[] { field, "Id" }, projected.EnumerateObject().Select(x => x.Name));
+        if (entity != "Bill")
+        {
+            using var invalid = await client.PostAsJsonAsync("/api/exports/preview", request with { from = "2026-11-01" });
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        }
+        using var response = await client.PostAsJsonAsync("/api/exports", request);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         var jobId = result.RootElement.GetProperty("jobId").GetGuid();
         using var download = await client.GetAsync($"/api/exports/{jobId}/download");
         download.EnsureSuccessStatusCode();
-        Assert.Equal("DisplayName,Id\r\n\"Acme, Inc\",7\r\n", await download.Content.ReadAsStringAsync());
+        Assert.Equal($"{field},Id\r\n{expected},7\r\n", await download.Content.ReadAsStringAsync());
         using var disconnected = await client.DeleteAsync("/api/companies/export-realm");
         disconnected.EnsureSuccessStatusCode();
         using var historicalDownload = await client.GetAsync($"/api/exports/{jobId}/download");
@@ -75,8 +92,8 @@ public sealed class ExportApiTests
         using (var trial = await client.PostAsync("/api/subscriptions/trial", null)) trial.EnsureSuccessStatusCode();
         using var scheduled = await client.PostAsJsonAsync("/api/schedules", new
         {
-            realmId = "schedule-realm", entity = "Customer", fields = new[] { "Id", "DisplayName" },
-            frequency = "OneTime", timeZoneId = "UTC", nextRunAt = DateTimeOffset.UtcNow.AddSeconds(-2)
+            realmId = "schedule-realm", entity = "Bill", fields = new[] { "Id", "DocNumber" },
+            frequency = "OneTime", timeZoneId = "UTC", nextRunAt = DateTimeOffset.UtcNow.AddSeconds(-2), lookbackDays = 5
         });
         Assert.Equal(HttpStatusCode.Created, scheduled.StatusCode);
         Guid? jobId = null;
@@ -92,7 +109,8 @@ public sealed class ExportApiTests
         Assert.NotNull(jobId);
         using var download = await client.GetAsync($"/api/exports/{jobId}/download");
         download.EnsureSuccessStatusCode();
-        Assert.Contains("Acme, Inc", await download.Content.ReadAsStringAsync());
+        var csv = await download.Content.ReadAsStringAsync();
+        Assert.Contains("scheduled-bill-window", csv);
     }
 
     [Fact]
@@ -185,7 +203,10 @@ public sealed class ExportApiTests
         public Task<IReadOnlyList<IReadOnlyDictionary<string, string>>> QueryAsync(string realmId, ExportSpec spec,
             DateOnly? from, DateOnly? to, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<IReadOnlyDictionary<string, string>>>([
-                new Dictionary<string, string> { ["Id"] = "7", ["DisplayName"] = "Acme, Inc" }
+                new Dictionary<string, string> { ["Id"] = "7", ["DisplayName"] = "Acme, Inc",
+                    ["CompanyName"] = "Supply Co", ["Sku"] = "A-100", ["AccountNumber"] = "1100", ["VendorId"] = "42",
+                    ["DocNumber"] = from is DateOnly start && to is DateOnly end && end.DayNumber - start.DayNumber == 5
+                        ? "scheduled-bill-window" : "no-window" }
             ]);
     }
 }

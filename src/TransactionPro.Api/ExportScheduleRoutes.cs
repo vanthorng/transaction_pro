@@ -18,6 +18,8 @@ public static class ExportScheduleRoutes
                 return Results.BadRequest(new { error = "Frequency must be OneTime, Daily, Weekly, or Monthly" });
             if (request.LookbackDays is < 1 or > 365)
                 return Results.BadRequest(new { error = "LookbackDays must be 1-365" });
+            if (request.LookbackDays is not null && !spec!.SupportsTransactionDate)
+                return Results.BadRequest(new { error = "LookbackDays requires an entity with transaction date filtering" });
             TimeZoneInfo zone;
             try { zone = TimeZoneInfo.FindSystemTimeZoneById(request.TimeZoneId ?? ""); }
             catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException)

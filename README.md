@@ -44,7 +44,7 @@ Keep the Compose stack running and open `http://localhost:5000/` (or `http://loc
 3. Run **Start QBO authorization**. Open the returned `authorizationUrl` and approve your sandbox company. Then list connections and copy the `realmId`. The OAuth callback links the company to the selected organization.
 4. Preview a CSV or XLSX invoice file. Enter that `realmId`, choose `US` or `NonUS`, select a file, and use `Invoices` as `sheetName` for either supplied multi-sheet workbook. Leave `mappingJson` and `presetId` empty when headers already match.
 5. Check every invoice's `issues` and `ignoredHeaders`, then submit selected `refNumbers` with the returned `jobId` and `previewVersion`. Check status and download results. `NeedsReview` requires checking QBO before retrying.
-6. For exports, inspect `GET /api/exports/capabilities`, preview with `POST /api/exports/preview`, run `POST /api/exports`, and download `/api/exports/{jobId}/download`. The first exporter supports `Invoice` and `Customer`. Create schedules with `POST /api/schedules` using `OneTime`, `Daily`, `Weekly`, or `Monthly`; view them with `GET /api/schedules` and pause or resume with `PATCH /api/schedules/{id}`.
+6. For exports, inspect `GET /api/exports/capabilities`, preview with `POST /api/exports/preview`, run `POST /api/exports`, and download `/api/exports/{jobId}/download`. Create schedules with `POST /api/schedules` using `OneTime`, `Daily`, `Weekly`, or `Monthly`. List schedules with `GET /api/schedules` and pause or resume with `PATCH /api/schedules/{id}`.
 
 An owner or admin creates an invitation at POST /api/organizations/{id}/invitations using the Intuit email and role of the recipient. Share the returned link privately, or share the one-time code if the client URL is unconfigured. The recipient signs in with Intuit and submits the code to POST /api/invitations/accept. The client can save the invitation fragment before sign-in and submit it after exchanging the sign-in code. Acceptance joins the existing subscription. Use POST /api/companies/{realmId}/grants to grant an ordinary member access to a company.
 
@@ -55,14 +55,30 @@ The interactive page is an API testing tool. It does not automatically choose in
 | Operation | Supported now |
 | --- | --- |
 | Import | Invoice CSV/XLSX, US and Non-US, preview and selected submit |
-| Export | Invoice and Customer CSV, selected fields; invoice date filter |
+| Export | Invoice, Customer, Bill, Vendor, Item, and Account CSV with selected fields. Invoice and Bill support transaction date filters. |
 | Schedule | One-time, daily, weekly, and monthly exports; pause/resume |
 | Company | OAuth connect/reconnect, list, disconnect, member grants |
-| Team | Register/login, organization create, single-use invitation codes, remove member, transfer owner |
+| Team | Sign in with Intuit, organization creation, single-use invitations, member removal, owner transfer |
 | Trial | 30 days from activation, one company, unlimited monthly records, status endpoint |
 | Paid plans | Essentials, Growth, Premium catalog and monthly or annual pending selections |
 
-Each export has a 50,000-row technical ceiling. Narrow the invoice date range if you reach it. Export artifacts remain downloadable for seven days and export metadata is retained for 90 days. Paid plans have no prices or checkout and do not grant access. Use `PUT /api/subscriptions/selection` with `{"planKey":"growth","interval":"Annual"}` to record interest, or `DELETE /api/subscriptions/selection` to withdraw it.
+Each export has a 50,000-row technical ceiling. Invoice and Bill exports can use a narrower date range if the endpoint returns `422 export_row_limit`. Export artifacts remain downloadable for seven days and export metadata is retained for 90 days. Paid plan choices are pending until billing is implemented. Use `PUT /api/subscriptions/selection` with `{"planKey":"growth","interval":"Annual"}` to record interest, or `DELETE /api/subscriptions/selection` to withdraw it.
+
+### Phase 2 export example
+
+Use `GET /api/exports/capabilities/Bill` to discover fields and whether a date filter is supported. Send the same body to the preview and export endpoints, with your bearer token and `X-Organization-Id`.
+
+```json
+{
+  "realmId": "<connected QBO company ID>",
+  "entity": "Bill",
+  "fields": ["DocNumber", "TxnDate", "VendorId", "TotalAmt"],
+  "from": "2026-11-01",
+  "to": "2026-11-30"
+}
+```
+
+Dates are inclusive and filter on QBO's transaction date. For scheduled Invoice and Bill exports, `lookbackDays` selects a start date that many days before the run date in the schedule's timezone. The end date is the run date. Vendor, Item, and Account include active and inactive records. These exports contain one row per record, with transaction totals recorded at the header level.
 
 ### Configure Sign in with Intuit
 

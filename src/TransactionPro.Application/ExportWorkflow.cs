@@ -3,6 +3,11 @@ namespace TransactionPro.Application;
 public sealed record ExportCommand(Guid OrganizationId, string RealmId, ExportSpec Spec,
     DateOnly? From, DateOnly? To, Guid? ScheduleId = null);
 
+public sealed class ExportRowLimitException(int limit) : Exception($"Export exceeds the {limit:N0} row limit")
+{
+    public int Limit { get; } = limit;
+}
+
 public interface IExportStore
 {
     Task<Guid> StartAsync(ExportCommand command, CancellationToken ct);
@@ -29,7 +34,7 @@ public sealed class ExportWorkflow(IExportGateway gateway, IExportStore store)
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            await store.FailAsync(jobId, "QBO export failed; check the connection and retry", ct);
+            await store.FailAsync(jobId, ex is ExportRowLimitException ? ex.Message : "QBO export failed; check the connection and retry", ct);
             throw;
         }
     }

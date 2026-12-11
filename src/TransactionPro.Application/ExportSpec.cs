@@ -5,10 +5,19 @@ public sealed record ExportSpec(string Entity, IReadOnlyList<string> Fields)
     private static readonly Dictionary<string, string[]> Allowed = new(StringComparer.OrdinalIgnoreCase)
     {
         ["Invoice"] = ["Id", "DocNumber", "TxnDate", "CustomerId", "TotalAmt"],
-        ["Customer"] = ["Id", "DisplayName", "PrimaryEmail", "Active"]
+        ["Customer"] = ["Id", "DisplayName", "PrimaryEmail", "Active"],
+        ["Bill"] = ["Id", "DocNumber", "TxnDate", "DueDate", "VendorId", "TotalAmt", "Balance", "Currency"],
+        ["Vendor"] = ["Id", "DisplayName", "CompanyName", "PrimaryEmail", "Active"],
+        ["Item"] = ["Id", "Name", "Sku", "Type", "UnitPrice", "IncomeAccountId", "Active"],
+        ["Account"] = ["Id", "Name", "FullyQualifiedName", "AccountType", "AccountSubType", "AccountNumber", "Active"]
     };
 
     public static IReadOnlyDictionary<string, string[]> Supported => Allowed;
+    public bool SupportsTransactionDate => Entity is "Invoice" or "Bill";
+
+    public bool AcceptsDateRange(DateOnly? from, DateOnly? to) =>
+        (SupportsTransactionDate || (from is null && to is null)) &&
+        (from is null || to is null || from <= to);
 
     public static bool TryCreate(string? entity, IReadOnlyList<string>? requestedFields, out ExportSpec? spec)
     {
@@ -23,7 +32,8 @@ public sealed record ExportSpec(string Entity, IReadOnlyList<string> Fields)
             if (match is null) return false;
             canonical.Add(match);
         }
-        spec = new ExportSpec(entity.Equals("Invoice", StringComparison.OrdinalIgnoreCase) ? "Invoice" : "Customer", canonical);
+        var canonicalEntity = Allowed.Keys.Single(key => key.Equals(entity, StringComparison.OrdinalIgnoreCase));
+        spec = new ExportSpec(canonicalEntity, canonical);
         return true;
     }
 }

@@ -72,9 +72,11 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
                 .SetProperty(s => s.NextRunAt, next ?? schedule.NextRunAt), ct);
         if (changed == 0) { await transaction.RollbackAsync(ct); return true; }
         DateOnly? from = null, to = null;
-        if (schedule.Entity == "Invoice" && schedule.LookbackDays is int days)
+        if (schedule.LookbackDays is int days &&
+            ExportSpec.TryCreate(schedule.Entity, null, out var scheduledSpec) && scheduledSpec!.SupportsTransactionDate)
         {
-            to = DateOnly.FromDateTime(schedule.NextRunAt.UtcDateTime);
+            var zone = TimeZoneInfo.FindSystemTimeZoneById(schedule.TimeZoneId);
+            to = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(schedule.NextRunAt, zone).DateTime);
             from = to.Value.AddDays(-days);
         }
         db.ExportJobs.Add(new ExportJob
