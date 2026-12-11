@@ -216,14 +216,14 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
     public DbSet<InvoiceAttempt> InvoiceAttempts => Set<InvoiceAttempt>();
     public DbSet<AuditEvent> AuditEvents => Set<AuditEvent>();
     public DbSet<ExportJob> ExportJobs => Set<ExportJob>();
-    public DbSet<BulkDeleteJob> BulkDeleteJobs => Set<BulkDeleteJob>();
+    public DbSet<BulkActionJob> BulkActionJobs => Set<BulkActionJob>();
     public DbSet<ExportSchedule> ExportSchedules => Set<ExportSchedule>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
-        modelBuilder.Entity<BulkDeleteJob>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
-        modelBuilder.Entity<BulkDeleteJob>().HasIndex(x => new { x.Status, x.ExpiresAt });
+        modelBuilder.Entity<BulkActionJob>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);
+        modelBuilder.Entity<BulkActionJob>().HasIndex(x => new { x.Status, x.ExpiresAt });
         modelBuilder.Entity<Organization>().HasKey(x => x.Id);
         modelBuilder.Entity<Organization>().HasData(new Organization
         {

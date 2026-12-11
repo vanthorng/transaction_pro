@@ -16,9 +16,9 @@ namespace TransactionPro.IntegrationTests;
 public sealed class BulkDeleteApiTests
 {
     [Theory]
-    [InlineData(DeleteEntity.Invoice)]
-    [InlineData(DeleteEntity.Bill)]
-    public async Task RequiresScopedConfirmationAndOnlyDeletesUnchangedEligibleRecords(DeleteEntity entity)
+    [InlineData(BulkEntity.Invoice)]
+    [InlineData(BulkEntity.Bill)]
+    public async Task RequiresScopedConfirmationAndOnlyDeletesUnchangedEligibleRecords(BulkEntity entity)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
@@ -116,7 +116,7 @@ public sealed class BulkDeleteApiTests
         {
             var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
             Assert.Equal(1, await db.AuditEvents.CountAsync(x => x.JobId == id && x.Action == "BulkDeleteConfirmed"));
-            await db.BulkDeleteJobs.Where(x => x.Id == expiredId)
+            await db.BulkActionJobs.Where(x => x.Id == expiredId)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.ExpiresAt, DateTimeOffset.UtcNow.AddMinutes(-1)));
         }
         using var expired = await owner.PostAsJsonAsync($"/api/deletes/{expiredId}/confirm", confirm with { Ids = ["8"] });
@@ -125,16 +125,16 @@ public sealed class BulkDeleteApiTests
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
-            var job = await db.BulkDeleteJobs.AsNoTracking().SingleAsync(x => x.Id == expiredId);
+            var job = await db.BulkActionJobs.AsNoTracking().SingleAsync(x => x.Id == expiredId);
             var interruptedRows = job.ReadCandidates();
             interruptedRows[0] = interruptedRows[0] with { Row = interruptedRows[0].Row with { Status = "Deleting" } };
             interruptedRows[1] = interruptedRows[1] with { Row = interruptedRows[1].Row with { Status = "Pending" } };
             var json = JsonSerializer.Serialize(interruptedRows);
             var beforeInterruption = DateTimeOffset.UtcNow.AddMinutes(-20);
-            await db.BulkDeleteJobs.Where(x => x.Id == expiredId).ExecuteUpdateAsync(s => s
+            await db.BulkActionJobs.Where(x => x.Id == expiredId).ExecuteUpdateAsync(s => s
                 .SetProperty(x => x.Status, "Running").SetProperty(x => x.ClaimedAt, beforeInterruption)
                 .SetProperty(x => x.ConfirmedAt, beforeInterruption).SetProperty(x => x.CandidatesJson, json));
-            await scope.ServiceProvider.GetRequiredService<BulkDeleteStore>().ClaimAsync(default);
+            await scope.ServiceProvider.GetRequiredService<BulkActionStore>().ClaimAsync(default);
         }
         using var interrupted = JsonDocument.Parse(await owner.GetStringAsync($"/api/deletes/{expiredId}"));
         Assert.Equal("Interrupted", Field(interrupted.RootElement, "status"));
@@ -151,14 +151,14 @@ public sealed class BulkDeleteApiTests
     private sealed class FakeDeleteGateway : IBulkDeleteGateway
     {
         public volatile bool Changed;
-        public ConcurrentBag<(string Realm, DeleteEntity Entity, string Id, string Token)> Attempts { get; } = [];
+        public ConcurrentBag<(string Realm, BulkEntity Entity, string Id, string Token)> Attempts { get; } = [];
 
-        public Task<IReadOnlyList<DeleteTransaction>> ReadAsync(string realmId, DeleteEntity entity, string[] ids, CancellationToken ct) =>
+        public Task<IReadOnlyList<DeleteTransaction>> ReadAsync(string realmId, BulkEntity entity, string[] ids, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<DeleteTransaction>>(ids.Where(id => id != "5").Select(id => new DeleteTransaction(
                 id, Changed && id == "2" ? "1" : "0", "D-" + id, new DateOnly(2026, 12, 1), "Test Payee",
                 100m, id == "4" ? 75m : 100m, "USD", id == "3")).ToArray());
 
-        public Task DeleteAsync(string realmId, DeleteEntity entity, string id, string syncToken, CancellationToken ct)
+        public Task DeleteAsync(string realmId, BulkEntity entity, string id, string syncToken, CancellationToken ct)
         {
             Attempts.Add((realmId, entity, id, syncToken));
             return id switch

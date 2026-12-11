@@ -57,6 +57,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | Import | Invoice, Bill, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. Invoice and Bill support US and Non-US templates. |
 | Export | Invoice, Customer, Bill, Vendor, Item, and Account CSV with selected fields. Invoice and Bill support transaction date filters. |
 | Delete | Invoice and Bill bulk deletion by QuickBooks ID, with a preview, explicit confirmation, and per-record results. |
+| Deactivate | Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with a preview, explicit confirmation, and per-record results. |
 | Schedule | One-time, daily, weekly, and monthly exports; pause/resume |
 | Company | OAuth connect/reconnect, list, disconnect, member grants |
 | Team | Sign in with Intuit, organization creation, single-use invitations, member removal, owner transfer |
@@ -146,6 +147,16 @@ An organization owner or admin with an active trial can delete up to 25 invoices
 3. Poll the `Location` URL or call `GET /api/deletes/{jobId}`. The worker verifies access and checks each selected record again before deleting it. A changed or newly linked record is skipped. Results include `Deleted`, `Skipped`, `Rejected`, and `NeedsReview`. A job marked `Completed` can have a mix of outcomes. For `NeedsReview`, verify the record directly in QuickBooks before considering another job. An interrupted job never resumes automatically.
 
 The API records who confirmed each job. Unconfirmed previews are cleaned up one day after their confirmation window closes. Confirmed job results are retained in PostgreSQL.
+
+### Bulk deactivate QBO customers, vendors, items, and accounts
+
+An organization owner or admin with an active trial can deactivate up to 25 records of one entity per job. Deactivation marks records inactive in QuickBooks and keeps their existing historical references. Use the `Id` column from the matching export.
+
+1. Send `POST /api/deactivations/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"Customer","ids":["221","222"]}`. The entity can be `Customer`, `Vendor`, `Item`, or `Account`. Preview shows the name, active state, any available balance or stock quantity, and eligibility for each record.
+2. Within 15 minutes, send `POST /api/deactivations/{jobId}/confirm` as the same user with the exact eligible IDs and the confirmation phrase. For example, use `{"realmId":"<id>","ids":["221"],"confirmation":"DEACTIVATE"}`. Repeating the same selection returns the existing job.
+3. Follow the `Location` header or call `GET /api/deactivations/{jobId}` for per-record results. The worker checks access, eligibility, and the QuickBooks version again before applying a sparse `Active=false` update. Records that changed or became inactive are skipped. Verify any `NeedsReview` outcome directly in QuickBooks before considering another job.
+
+Preview blocks inactive and missing records, customers and vendors with nonzero or unavailable balances, inventory with nonzero or unavailable stock, item categories, customer projects, and records with child records. It also blocks protected accounts, balance-sheet accounts without a confirmed zero balance, and accounts assigned to active products or services. QuickBooks may reject other dependencies when applying the update.
 
 ### Configure Sign in with Intuit
 

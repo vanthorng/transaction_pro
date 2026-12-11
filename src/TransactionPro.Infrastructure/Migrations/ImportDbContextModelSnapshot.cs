@@ -253,7 +253,7 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.ToTable("AuditEvents");
                 });
 
-            modelBuilder.Entity("TransactionPro.Infrastructure.BulkDeleteJob", b =>
+            modelBuilder.Entity("TransactionPro.Infrastructure.BulkActionJob", b =>
                 {
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
@@ -301,7 +301,7 @@ namespace TransactionPro.Infrastructure.Migrations
 
                     b.HasIndex("Status", "ExpiresAt");
 
-                    b.ToTable("BulkDeleteJobs");
+                    b.ToTable("BulkActionJobs");
                 });
 
             modelBuilder.Entity("TransactionPro.Infrastructure.CompanyGrant", b =>
@@ -962,7 +962,7 @@ namespace TransactionPro.Infrastructure.Migrations
                         .IsRequired();
                 });
 
-            modelBuilder.Entity("TransactionPro.Infrastructure.BulkDeleteJob", b =>
+            modelBuilder.Entity("TransactionPro.Infrastructure.BulkActionJob", b =>
                 {
                     b.HasOne("TransactionPro.Infrastructure.Organization", null)
                         .WithMany()
