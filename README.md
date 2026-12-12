@@ -101,6 +101,25 @@ Send the same JSON body to `POST /api/exports/preview` or `POST /api/exports` wi
 
 The dates are inclusive and filter on the QuickBooks transaction date. Either bound can be omitted. Download the resulting CSV from `GET /api/exports/{jobId}/download`. If no transactions match, the CSV contains the selected column headers.
 
+### Schedule QBO sales receipt and credit memo exports
+
+Create a schedule with `POST /api/schedules` using an authenticated organization session. Set `entity` to `SalesReceipt` or `CreditMemo`, and choose `OneTime`, `Daily`, `Weekly`, or `Monthly`. Use optional inclusive dates `from` and `to` for a fixed transaction-date range on every run, or use `lookbackDays` for a rolling window based on the scheduled run date in its timezone.
+
+```json
+{
+  "realmId": "<connected QBO company ID>",
+  "entity": "CreditMemo",
+  "fields": ["DocNumber", "TxnDate", "TotalAmt", "Balance"],
+  "from": "2026-12-01",
+  "to": "2026-12-31",
+  "frequency": "OneTime",
+  "timeZoneId": "Asia/Phnom_Penh",
+  "nextRunAt": "2027-01-01T08:00:00+07:00"
+}
+```
+
+Use `GET /api/schedules/{scheduleId}/runs` for history. Each entry shows the effective date range, status, and job link. A completed run includes a `downloadUrl` while its CSV is available. Use `limit` and the returned `nextBefore` cursor to page through runs. CSVs remain available for seven days and run metadata for 90 days.
+
 ### Import QBO bills
 
 1. Upload multipart form data to `POST /api/imports/bills/preview` with `realmId`, `region` (`US` or `NonUS`), and `file`. Use `sheetName=Bills` for the supplied multi-sheet workbooks. Send your bearer token and `X-Organization-Id`.

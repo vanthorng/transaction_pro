@@ -195,6 +195,8 @@ public sealed class ExportSchedule
     public string TimeZoneId { get; set; } = "UTC";
     public int DayOfMonth { get; set; }
     public int? LookbackDays { get; set; }
+    public DateOnly? From { get; set; }
+    public DateOnly? To { get; set; }
     public DateTimeOffset NextRunAt { get; set; }
     public bool Active { get; set; } = true;
     public string? LastError { get; set; }

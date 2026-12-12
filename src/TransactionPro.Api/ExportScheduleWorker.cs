@@ -57,21 +57,23 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
             (x.Role == "Owner" || x.Role == "Admin" || db.CompanyGrants.Any(g =>
                 g.OrganizationId == x.OrganizationId && g.UserId == x.UserId && g.RealmId == schedule.RealmId)), ct);
         var blocked = !entitled ? "trial_expired" : !connected ? "company_disconnected" : !memberAllowed ? "company_access_removed" : null;
-        if (blocked is not null)
-        {
-            await db.ExportSchedules.Where(x => x.Id == schedule.Id && x.Active && x.NextRunAt == schedule.NextRunAt)
-                .ExecuteUpdateAsync(x => x.SetProperty(s => s.Active, false).SetProperty(s => s.LastError, blocked), ct);
-            return true;
-        }
-
-        var next = ExportScheduleTime.Next(schedule.NextRunAt, schedule.Frequency, schedule.TimeZoneId, schedule.DayOfMonth);
+        var next = blocked is null
+            ? ExportScheduleTime.Next(schedule.NextRunAt, schedule.Frequency, schedule.TimeZoneId, schedule.DayOfMonth)
+            : null;
         while (next <= now) next = ExportScheduleTime.Next(next.Value, schedule.Frequency, schedule.TimeZoneId, schedule.DayOfMonth);
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var changed = await db.ExportSchedules.Where(x => x.Id == schedule.Id && x.Active && x.NextRunAt == schedule.NextRunAt)
             .ExecuteUpdateAsync(x => x.SetProperty(s => s.Active, next != null)
-                .SetProperty(s => s.NextRunAt, next ?? schedule.NextRunAt), ct);
+                .SetProperty(s => s.NextRunAt, next ?? schedule.NextRunAt).SetProperty(s => s.LastError, blocked), ct);
         if (changed == 0) { await transaction.RollbackAsync(ct); return true; }
-        DateOnly? from = null, to = null;
+        if (await db.ExportJobs.AnyAsync(x => x.ScheduleId == schedule.Id && x.ScheduledAt == schedule.NextRunAt, ct))
+        {
+            await transaction.CommitAsync(ct);
+            return true;
+        }
+
+        var from = schedule.From;
+        var to = schedule.To;
         if (schedule.LookbackDays is int days &&
             ExportSpec.TryCreate(schedule.Entity, null, out var scheduledSpec) && scheduledSpec!.SupportsTransactionDate)
         {
@@ -83,8 +85,8 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
         {
             OrganizationId = schedule.OrganizationId, RealmId = schedule.RealmId,
             Entity = schedule.Entity, FieldsJson = schedule.FieldsJson,
-            From = from, To = to, Status = "Queued", ScheduleId = schedule.Id,
-            ScheduledAt = schedule.NextRunAt
+            From = from, To = to, Status = blocked is null ? "Queued" : "Blocked", Error = blocked,
+            CompletedAt = blocked is null ? null : now, ScheduleId = schedule.Id, ScheduledAt = schedule.NextRunAt
         });
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
@@ -118,10 +120,9 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
             }
         }
         var fields = JsonSerializer.Deserialize<string[]>(job.FieldsJson) ?? [];
-        if (!ExportSpec.TryCreate(job.Entity, fields, out var spec))
+        if (!ExportSpec.TryCreate(job.Entity, fields, out var spec) || !spec!.AcceptsDateRange(job.From, job.To))
         {
-            await db.ExportJobs.Where(x => x.Id == job.Id).ExecuteUpdateAsync(x => x
-                .SetProperty(j => j.Status, "Failed").SetProperty(j => j.Error, "Invalid export fields"), ct);
+            await FailQueuedAsync(db, job.Id, "Invalid export fields or date range", ct);
             return true;
         }
         await workflow.RunExistingAsync(job.Id, new ExportCommand(job.OrganizationId, job.RealmId, spec!, job.From, job.To, job.ScheduleId), ct);
