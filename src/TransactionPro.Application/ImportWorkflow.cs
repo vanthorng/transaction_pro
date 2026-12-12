@@ -4,7 +4,7 @@ using TransactionPro.Domain;
 namespace TransactionPro.Application;
 
 public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGateway? bills = null,
-    IContactGateway? contacts = null, ICatalogGateway? catalog = null)
+    IContactGateway? contacts = null, ICatalogGateway? catalog = null, ISalesDocumentGateway? sales = null)
 {
     public async Task<ImportJobSnapshot> SubmitAsync(string operatorId, string realmId, Guid jobId,
         int expectedVersion, string[] selectedRefs, CancellationToken ct, string entity = "Invoice", Guid? scheduleRunId = null)
@@ -17,6 +17,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         var candidates = entity switch
         {
             "Bill" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
+            "SalesReceipt" or "CreditMemo" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.Issues)),
             "Item" or "Account" => (JsonSerializer.Deserialize<PreparedCatalogEntry[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.Name, x.Issues)),
             _ => (JsonSerializer.Deserialize<PreparedInvoice[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues))
@@ -86,6 +87,11 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
                     : "The item name is already used in QBO.", ct);
             return true;
         }
+        if (claim.SalesDocument is { } document && claim.SalesDocumentType is { } salesType)
+        {
+            await RunSalesDocumentAsync(claim, document, salesType, ct);
+            return true;
+        }
         var bill = claim.Bill;
         var invoice = claim.Invoice;
         var billGateway = bill is null ? null : bills ?? throw new InvalidOperationException("Bill gateway is unavailable");
@@ -118,6 +124,29 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         }
         await store.CompleteAttemptAsync(claim, state, qboId, errorCode, errorMessage, ct);
         return true;
+    }
+
+    private async Task RunSalesDocumentAsync(ClaimedInvoice claim, PreparedSalesDocument document, SalesDocumentEntity entity, CancellationToken ct)
+    {
+        var gateway = sales ?? throw new InvalidOperationException("Sales document gateway is unavailable");
+        SalesImportPreferences preferences;
+        try { preferences = await gateway.ReadSalesImportPreferencesAsync(claim.RealmId, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
+                "Could not check QuickBooks sales settings. No create was attempted.", ct);
+            return;
+        }
+        if (preferences.BlockReason(entity) is { } blocked)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, blocked.Code, blocked.Message, ct);
+            return;
+        }
+
+        await RunNamedAsync(claim,
+            async () => await gateway.FindSalesDocumentIdAsync(claim.RealmId, entity, document.RefNumber, ct) is not null,
+            () => gateway.CreateSalesDocumentAsync(claim.RealmId, entity, document, ct),
+            "DUPLICATE_DOC_NUMBER", "The document number already exists in QuickBooks. No create was attempted.", ct);
     }
 
     private async Task RunContactAsync(ClaimedInvoice claim, PreparedContact contact, CancellationToken ct)

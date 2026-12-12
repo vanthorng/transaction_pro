@@ -5,7 +5,7 @@ using TransactionPro.Infrastructure;
 using TransactionPro.Application;
 using TransactionPro.Domain;
 
-public static class ApiRoutes
+public static partial class ApiRoutes
 {
     public static void MapTransactionProRoutes(this WebApplication app)
     {
@@ -52,6 +52,8 @@ public static class ApiRoutes
         app.MapPost("/api/imports/{jobId:guid}/submit", Submit)
             .WithTags("Invoice imports").WithSummary("Submit selected preview invoices")
             .WithDescription("Send the preview's realmId, previewVersion, and selected refNumbers. The background worker processes accepted invoices.");
+        MapSalesDocumentImport(app, SalesDocumentEntity.SalesReceipt, "sales-receipts", "Sales Receipt");
+        MapSalesDocumentImport(app, SalesDocumentEntity.CreditMemo, "credit-memos", "Credit Memo");
         app.MapPost("/api/imports/bills/preview", BillPreview)
             .Accepts<BillUploadForm>("multipart/form-data")
             .DisableAntiforgery()
@@ -312,6 +314,7 @@ public static class ApiRoutes
         var references = job.Entity switch
         {
             "Bill" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
+            "SalesReceipt" or "CreditMemo" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.SourceRows)),
             "Item" or "Account" => (JsonSerializer.Deserialize<PreparedCatalogEntry[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.Name, x.SourceRows)),
             _ => (JsonSerializer.Deserialize<PreparedInvoice[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows))

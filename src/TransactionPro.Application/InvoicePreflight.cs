@@ -19,16 +19,22 @@ public static class InvoicePreflight
 {
     public static async Task<PreparedInvoice> CheckAsync(string realmId, InvoiceCandidate candidate, IQboGateway gateway, CancellationToken ct = default)
     {
-        var issues = candidate.Issues.ToList();
         var country = await gateway.GetCountryAsync(realmId, ct);
+        return await CheckAsync(realmId, candidate, gateway, country, "Invoice", gateway.FindInvoiceIdAsync, ct);
+    }
+
+    internal static async Task<PreparedInvoice> CheckAsync(string realmId, InvoiceCandidate candidate, IQboGateway gateway,
+        string country, string entity, Func<string, string, CancellationToken, Task<string?>> findDocument, CancellationToken ct)
+    {
+        var issues = candidate.Issues.ToList();
         if ((country.Equals("US", StringComparison.OrdinalIgnoreCase)) != (candidate.Region == Region.US))
             issues.Add(new("REGION_MISMATCH", "Template region does not match QBO company", candidate.SourceRows));
         string? customerId = null;
         try { customerId = await gateway.FindCustomerIdAsync(realmId, candidate.Customer, ct); }
         catch (AmbiguousReferenceException) { issues.Add(new("CUSTOMER_AMBIGUOUS", $"Customer '{candidate.Customer}' is ambiguous", candidate.SourceRows)); }
         if (customerId is null && !issues.Any(x => x.Code == "CUSTOMER_AMBIGUOUS")) issues.Add(new("CUSTOMER_NOT_FOUND", $"Customer '{candidate.Customer}' was not found", candidate.SourceRows));
-        var existing = await gateway.FindInvoiceIdAsync(realmId, candidate.RefNumber, ct);
-        if (existing is not null) issues.Add(new("DUPLICATE_DOC_NUMBER", $"Invoice {candidate.RefNumber} already exists", candidate.SourceRows));
+        var existing = await findDocument(realmId, candidate.RefNumber, ct);
+        if (existing is not null) issues.Add(new("DUPLICATE_DOC_NUMBER", $"{entity} {candidate.RefNumber} already exists", candidate.SourceRows));
         var lines = new List<PreparedLine>();
         foreach (var line in candidate.Lines)
         {

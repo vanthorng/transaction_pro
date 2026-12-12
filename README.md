@@ -139,6 +139,23 @@ Operating Checking,Bank,Checking,00100,Operating cash account,true
 
 Account imports create top-level accounts. `Name` and `AccountType` are required. QuickBooks applies company-specific account type, subtype, and number rules at creation. Store XLSX account numbers as text to preserve leading zeros. Populated unsupported accounting fields block affected rows by default. Set `ignoreUnsupportedFields=true` to omit optional settings such as `Currency` and review the warnings. Hierarchy and opening balances still block affected rows.
 
+### Import QBO sales receipts and credit memos
+
+Use `POST /api/imports/sales-receipts/preview` or `POST /api/imports/credit-memos/preview`. Send multipart form data with `realmId`, `region` (`US` or `NonUS`), and a CSV or XLSX `file`. Include `sheetName` for a workbook with multiple worksheets. Each upload supports up to 10 MB, 5,000 rows, and 500 documents.
+
+```csv
+RefNumber,Customer,TxnDate,LineItem,LineQty,LineUnitPrice,PrivateNote
+SR-104,Acme,2026-12-12,Consulting,2,50,Already paid
+SR-104,,,Parts,1,25,
+```
+
+- Repeat `RefNumber` for each item line. Supply the customer and date once per document, or repeat the same values. Use a fixed reference of up to 21 characters.
+- Supply `LineAmount` or both `LineQty` and `LineUnitPrice`. Use positive amounts for credit memos. Optional sales fields include `LineDesc`, US `LineTaxable`, and Non-US `LineTaxCode`. When using `LineTaxCode`, provide `AmountsInclTax` as `TaxInclusive`, `TaxExcluded`, or `NotApplicable`.
+- For Sales Receipts, set `DepositToAccount` to an active Bank or Other Current Asset account by name, or leave it blank for the QuickBooks default. Import a Sales Receipt to record a sale that has already been paid. [Intuit Sales Receipt API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/SalesReceipt)
+- Use a single-currency QuickBooks company. Enable custom transaction numbers so the importer can preserve and check `RefNumber`. Credit Memo imports also require QuickBooks to report that automatic credit application is off. The worker rechecks these settings before writing. [Intuit company preferences](https://developer.intuit.com/docs/api/accounting/preferences) · [Automatic credit application](https://quickbooks.intuit.com/learn-support/en-us/help-article/customer-refunds-credits/create-apply-credit-memos-delayed-credits-online/L5kne9EiI_US_en_US)
+
+Review each preview document's `issues`. Submit eligible references to the matching `POST /api/imports/sales-receipts/{jobId}/submit` or `POST /api/imports/credit-memos/{jobId}/submit` endpoint with `realmId`, `previewVersion`, and `refNumbers`. Follow the returned status URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>`. Reconcile any `NeedsReview` result in QuickBooks before submitting that reference elsewhere.
+
 ### Bulk delete QBO invoices and bills
 
 An organization owner or admin with an active trial can delete up to 25 invoices or 25 bills in one job. Deletion is permanent. Use the `Id` column from an Invoice or Bill export to select records. QuickBooks transaction IDs are strings in these requests.
