@@ -218,6 +218,16 @@ Use `Id` and at least one of `DueDate` or `PrivateNote`. Use `YYYY-MM-DD` for da
 
 The worker rechecks access and the QuickBooks record version before each sparse update. A record changed since preview is skipped. For a `NeedsReview` outcome, check QuickBooks before starting another run. [Invoice reference](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/invoice) · [Bill reference](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/bill)
 
+### Schedule bulk updates of QBO invoices and bills
+
+Use the same CSV or XLSX layout and organization access as immediate bulk updates. Each schedule runs once and takes up to 25 rows for either `Invoice` or `Bill`.
+
+1. Send `POST /api/update-schedules/preview` as multipart form data with `realmId`, `entity`, `file`, and a future `scheduledAt` such as `2027-01-15T09:00:00+07:00`. Include `sheetName` for a workbook with multiple sheets. Review the time, before-and-after values, and any blocked rows.
+2. Send `POST /api/update-schedules/{jobId}/confirm` as the same user within 15 minutes and before the scheduled time. Include `realmId`, the selected eligible `ids`, and `"confirmation":"UPDATE"`. The worker uses those previewed values when the job is due.
+3. List confirmed runs with `GET /api/update-schedules/runs?realmId=<id>` and open `GET /api/update-schedules/{jobId}` for per-row outcomes. Use `DELETE /api/update-schedules/{jobId}` to cancel before the worker claims the job. Cancelled and expired runs stay in history.
+
+The worker checks access and the QuickBooks record version again at execution. Records that changed after preview are skipped. A confirmed run expires if the worker cannot claim it within 15 minutes after the scheduled time.
+
 ### Schedule QBO imports
 
 Use an organization owner or admin session with an active trial and a connected QuickBooks company. Include the bearer token and `X-Organization-Id` header. Clients supply files through the API, one pending upload per schedule.

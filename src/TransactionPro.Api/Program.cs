@@ -106,6 +106,7 @@ app.MapBulkDeactivationRoutes();
 app.MapScheduledDeactivationRoutes();
 app.MapBulkReactivationRoutes();
 app.MapBulkUpdateRoutes();
+app.MapScheduledUpdateRoutes();
 app.MapScheduledReactivationRoutes();
 app.MapTransactionProRoutes();
 app.Run();

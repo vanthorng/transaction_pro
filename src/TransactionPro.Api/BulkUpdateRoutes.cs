@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.AspNetCore.Mvc;
 using TransactionPro.Application;
 using TransactionPro.Domain;
@@ -6,11 +7,15 @@ using TransactionPro.Infrastructure;
 public static partial class BulkDeleteRoutes
 {
     private const string UpdatePath = "/api/updates";
+    private const string UpdateSchedulePath = "/api/update-schedules";
+    private static readonly string[] ScheduleFormats = ["yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"];
 
     public static void MapBulkUpdateRoutes(this WebApplication app)
     {
         var group = app.MapGroup(UpdatePath).RequireAuthorization().WithTags("Bulk updates");
-        group.MapPost("/preview", PreviewUpdateAsync)
+        group.MapPost("/preview", (HttpRequest request, RequestTenant tenant, ImportDbContext db,
+            ITabularReader reader, IBulkUpdateGateway gateway, BulkActionStore store, CancellationToken ct) =>
+            PreviewUpdateAsync(request, tenant, db, reader, gateway, store, scheduled: false, ct))
             .Accepts<BulkUpdateUpload>("multipart/form-data")
             .WithMetadata(new RequestSizeLimitAttribute(BulkUpdate.MaxBytes + 64 * 1024))
             .WithSummary("Preview invoice or bill due date and private note updates from CSV or XLSX");
@@ -18,14 +23,39 @@ public static partial class BulkDeleteRoutes
         MapRunHistory(group, UpdatePath, BulkOperation.Update, scheduled: false);
     }
 
+    public static void MapScheduledUpdateRoutes(this WebApplication app)
+    {
+        var group = app.MapGroup(UpdateSchedulePath).RequireAuthorization().WithTags("Scheduled bulk updates");
+        group.MapPost("/preview", (HttpRequest request, RequestTenant tenant, ImportDbContext db,
+            ITabularReader reader, IBulkUpdateGateway gateway, BulkActionStore store, CancellationToken ct) =>
+            PreviewUpdateAsync(request, tenant, db, reader, gateway, store, scheduled: true, ct))
+            .Accepts<ScheduledBulkUpdateUpload>("multipart/form-data")
+            .WithMetadata(new RequestSizeLimitAttribute(BulkUpdate.MaxBytes + 64 * 1024))
+            .WithSummary("Preview one-time invoice or bill updates from CSV or XLSX");
+        MapScheduleEndpoints(group, UpdateSchedulePath, BulkOperation.Update);
+    }
+
     private static async Task<IResult> PreviewUpdateAsync(HttpRequest request, RequestTenant tenant, ImportDbContext db,
-        ITabularReader reader, IBulkUpdateGateway gateway, BulkActionStore store, CancellationToken ct)
+        ITabularReader reader, IBulkUpdateGateway gateway, BulkActionStore store, bool scheduled, CancellationToken ct)
     {
         if (tenant.UserId is not Guid userId || !tenant.CanManageCompanies) return Results.Forbid();
         if (!request.HasFormContentType) return Results.BadRequest(new { error = "Use multipart/form-data" });
         IFormCollection form;
         try { form = await request.ReadFormAsync(ct); }
         catch (InvalidDataException) { return Results.BadRequest(new { error = "invalid_multipart_form" }); }
+        DateTimeOffset? scheduledAt = null;
+        if (scheduled)
+        {
+            if (!DateTimeOffset.TryParseExact(form["scheduledAt"].ToString().Trim(), ScheduleFormats, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed) || !ValidScheduleTime(parsed))
+                return Results.BadRequest(new { error = "Provide a future scheduledAt timestamp in ISO 8601 format with a UTC offset" });
+            scheduledAt = parsed;
+        }
+        else if (form.ContainsKey("scheduledAt"))
+        {
+            return Results.BadRequest(new { error = "Use /api/update-schedules/preview to schedule an update" });
+        }
+
         var realmId = form["realmId"].ToString().Trim();
         var entity = form["entity"].ToString().Trim().ToUpperInvariant() switch
         {
@@ -64,8 +94,10 @@ public static partial class BulkDeleteRoutes
         {
             var records = (await gateway.ReadAsync(realmId, entity.Value, ids, ct)).ToDictionary(x => x.Id);
             var candidates = document.Rows.Select((row, i) => BulkUpdate.Preview(row, records.GetValueOrDefault(ids[i]))).ToArray();
-            var job = await store.SavePreviewAsync(tenant.OrganizationId, userId, realmId, entity.Value, candidates, ct, update: true);
-            return Results.Created(PathFor(UpdatePath, job.Id), Response(job));
+            if (scheduledAt <= DateTimeOffset.UtcNow)
+                return Results.Conflict(new { error = "scheduled_time_passed" });
+            var job = await store.SavePreviewAsync(tenant.OrganizationId, userId, realmId, entity.Value, candidates, ct, scheduledAt, update: true);
+            return Results.Created(PathFor(scheduled ? UpdateSchedulePath : UpdatePath, job.Id), Response(job));
         }
         catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
         {
@@ -75,3 +107,4 @@ public static partial class BulkDeleteRoutes
 }
 
 public sealed record BulkUpdateUpload(string RealmId, string Entity, IFormFile File, string? SheetName = null);
+public sealed record ScheduledBulkUpdateUpload(string RealmId, string Entity, IFormFile File, DateTimeOffset ScheduledAt, string? SheetName = null);

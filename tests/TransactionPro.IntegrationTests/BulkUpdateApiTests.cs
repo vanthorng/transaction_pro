@@ -1,10 +1,12 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using ClosedXML.Excel;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Testcontainers.PostgreSql;
@@ -16,11 +18,17 @@ namespace TransactionPro.IntegrationTests;
 public sealed class BulkUpdateApiTests
 {
     [Theory]
-    [InlineData(BulkEntity.Invoice)]
-    [InlineData(BulkEntity.Bill)]
-    public async Task PreviewsConfirmsAndTracksSelectedChanges(BulkEntity entity)
+    [InlineData(BulkEntity.Invoice, false)]
+    [InlineData(BulkEntity.Bill, false)]
+    [InlineData(BulkEntity.Invoice, true)]
+    [InlineData(BulkEntity.Bill, true)]
+    public async Task PreviewsConfirmsAndTracksSelectedChanges(BulkEntity entity, bool scheduled)
     {
         const string realm = "update-test-realm";
+        var root = scheduled ? "/api/update-schedules" : "/api/updates";
+        var otherRoot = scheduled ? "/api/updates" : "/api/update-schedules";
+        var scheduledAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds())
+            .ToOffset(TimeSpan.FromHours(7));
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
         var qbo = new FakeQbo();
@@ -40,24 +48,43 @@ public sealed class BulkUpdateApiTests
             db.RealmConnections.Add(new RealmConnection { RealmId = realm, OrganizationId = orgId, OperatorId = orgId.ToString() });
             db.BulkActionJobs.Add(new BulkActionJob { OrganizationId = orgId, RealmId = realm, Entity = entity,
                 Status = "Completed", CandidatesJson = "[]", ConfirmedAt = DateTimeOffset.UtcNow });
+            db.BulkActionJobs.Add(new BulkActionJob { OrganizationId = orgId, RealmId = realm, Entity = entity,
+                IsUpdate = true, Status = "Completed", CandidatesJson = "[]", ConfirmedAt = DateTimeOffset.UtcNow,
+                ScheduledAt = scheduled ? null : DateTimeOffset.UtcNow.AddHours(-1) });
             await db.SaveChangesAsync();
         }
         using var trial = await client.PostAsync("/api/subscriptions/trial", null);
         trial.EnsureSuccessStatusCode();
 
+        using var wrongTimeUpload = MakeChangesUpload(realm, entity);
+        wrongTimeUpload.Add(new StringContent(scheduled
+            ? scheduledAt.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture)
+            : scheduledAt.ToString("O")), "scheduledAt");
+        using var wrongTime = await client.PostAsync(root + "/preview", wrongTimeUpload);
+        Assert.Equal(HttpStatusCode.BadRequest, wrongTime.StatusCode);
+
         using var invalidUpload = MakeUpload(realm, entity, new StringContent("Id,TotalAmt\n1,10"), "invalid.csv");
-        using var invalidFile = await client.PostAsync("/api/updates/preview", invalidUpload);
+        AddSchedule(invalidUpload);
+        using var invalidFile = await client.PostAsync(root + "/preview", invalidUpload);
         Assert.Equal(HttpStatusCode.BadRequest, invalidFile.StatusCode);
         using var duplicateUpload = MakeUpload(realm, entity, new StringContent("Id,PrivateNote\n1,first\n1,second"), "duplicate.csv");
-        using var duplicateFile = await client.PostAsync("/api/updates/preview", duplicateUpload);
+        AddSchedule(duplicateUpload);
+        using var duplicateFile = await client.PostAsync(root + "/preview", duplicateUpload);
         Assert.Equal(HttpStatusCode.BadRequest, duplicateFile.StatusCode);
 
         using var upload = MakeChangesUpload(realm, entity);
-        using var response = await client.PostAsync("/api/updates/preview", upload);
+        AddSchedule(upload);
+        using var response = await client.PostAsync(root + "/preview", upload);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         var preview = await JsonAsync(response);
         var jobId = preview.GetProperty("jobId").GetGuid();
-        var path = $"/api/updates/{jobId}";
+        var path = $"{root}/{jobId}";
+        Assert.Equal(path, response.Headers.Location?.OriginalString);
+        if (scheduled)
+        {
+            Assert.Equal(scheduledAt, preview.GetProperty("scheduledAt").GetDateTimeOffset());
+            Assert.True(preview.GetProperty("expiresAt").GetDateTimeOffset() < scheduledAt);
+        }
         var changes = Row(preview, "1").GetProperty("changes");
         Assert.Equal("2027-01-01", changes.GetProperty("dueDate").GetProperty("before").GetString());
         Assert.Equal("2027-01-31", changes.GetProperty("dueDate").GetProperty("after").GetString());
@@ -73,9 +100,11 @@ public sealed class BulkUpdateApiTests
         Assert.Equal(HttpStatusCode.BadRequest, wrongPhrase.StatusCode);
         using var wrongOperation = await client.PostAsJsonAsync($"/api/deletes/{jobId}/confirm", confirmation with { Confirmation = "DELETE" });
         Assert.Equal(HttpStatusCode.NotFound, wrongOperation.StatusCode);
+        using var wrongMode = await client.PostAsJsonAsync($"{otherRoot}/{jobId}/confirm", confirmation);
+        Assert.Equal(HttpStatusCode.NotFound, wrongMode.StatusCode);
         using var blocked = await client.PostAsJsonAsync(path + "/confirm", confirmation with { Ids = ["4"] });
         Assert.Equal(HttpStatusCode.BadRequest, blocked.StatusCode);
-        var historyUrl = $"/api/updates/runs?realmId={realm}";
+        var historyUrl = $"{root}/runs?realmId={realm}";
         Assert.Empty((await client.GetFromJsonAsync<JsonElement>(historyUrl)).GetProperty("runs").EnumerateArray());
 
         qbo.ChangeSecondRecord();
@@ -83,6 +112,27 @@ public sealed class BulkUpdateApiTests
         Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
         using var repeated = await client.PostAsJsonAsync(path + "/confirm", confirmation);
         Assert.Equal(HttpStatusCode.Accepted, repeated.StatusCode);
+
+        Guid? cancelled = null;
+        Guid? expired = null;
+        if (scheduled)
+        {
+            var queued = await client.GetFromJsonAsync<JsonElement>(path);
+            Assert.Equal("Scheduled", Field(queued, "status"));
+            Assert.Equal(scheduledAt.AddMinutes(15), queued.GetProperty("expiresAt").GetDateTimeOffset());
+            using (var scope = factory.Services.CreateScope())
+                Assert.Null(await scope.ServiceProvider.GetRequiredService<BulkActionStore>().ClaimAsync(default));
+            Assert.Empty(qbo.Attempts);
+
+            cancelled = await CreateAdditionalScheduleAsync();
+            expired = await CreateAdditionalScheduleAsync();
+            using var cancel = await client.DeleteAsync($"{root}/{cancelled}");
+            Assert.Equal(HttpStatusCode.NoContent, cancel.StatusCode);
+            var now = DateTimeOffset.UtcNow;
+            await SetJobTimesAsync(expired.Value, now.AddMinutes(-20), now.AddMinutes(-5));
+            await SetJobTimesAsync(cancelled.Value, now.AddSeconds(-1), now.AddMinutes(14));
+            await SetJobTimesAsync(jobId, now.AddSeconds(-1), now.AddMinutes(14));
+        }
 
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         JsonElement result;
@@ -110,8 +160,47 @@ public sealed class BulkUpdateApiTests
             Assert.Null(update.Changes.DueDate);
             Assert.Equal("Revised note", update.Changes.PrivateNote?.After);
         });
-        var runs = (await client.GetFromJsonAsync<JsonElement>(historyUrl)).GetProperty("runs").EnumerateArray();
-        Assert.Equal(jobId, Assert.Single(runs).GetProperty("jobId").GetGuid());
+        var runs = (await client.GetFromJsonAsync<JsonElement>(historyUrl)).GetProperty("runs").EnumerateArray()
+            .ToDictionary(x => x.GetProperty("jobId").GetGuid());
+        Assert.Equal(path, Field(runs[jobId], "detailsUrl"));
+        if (scheduled)
+        {
+            Assert.Equal(3, runs.Count);
+            Assert.Equal("Cancelled", Field(runs[cancelled!.Value], "status"));
+            Assert.Equal("Expired", Field(runs[expired!.Value], "status"));
+            var expiredResult = await client.GetFromJsonAsync<JsonElement>($"{root}/{expired}");
+            Assert.Equal("execution_expired", Field(Row(expiredResult, "1"), "code"));
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            Assert.Equal(3, await db.AuditEvents.CountAsync(x => x.OrganizationId == orgId && x.Action == "ScheduledBulkUpdateConfirmed"));
+            Assert.True(await db.AuditEvents.AnyAsync(x => x.JobId == cancelled && x.Action == "ScheduledBulkUpdateCancelled"));
+        }
+        else Assert.Single(runs);
+
+        void AddSchedule(MultipartFormDataContent content)
+        {
+            if (scheduled) content.Add(new StringContent(scheduledAt.ToString("O", CultureInfo.InvariantCulture)), "scheduledAt");
+        }
+
+        async Task<Guid> CreateAdditionalScheduleAsync()
+        {
+            using var file = MakeUpload(realm, entity, new StringContent("Id,PrivateNote\n1,Later note"), "updates.csv");
+            file.Add(new StringContent(scheduledAt.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)), "scheduledAt");
+            using var posted = await client.PostAsync(root + "/preview", file);
+            Assert.Equal(HttpStatusCode.Created, posted.StatusCode);
+            var id = (await JsonAsync(posted)).GetProperty("jobId").GetGuid();
+            using var confirmed = await client.PostAsJsonAsync($"{root}/{id}/confirm", confirmation with { Ids = ["1"] });
+            Assert.Equal(HttpStatusCode.Accepted, confirmed.StatusCode);
+            return id;
+        }
+
+        async Task SetJobTimesAsync(Guid id, DateTimeOffset dueAt, DateTimeOffset expiresAt)
+        {
+            using var scope = factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            await db.BulkActionJobs.Where(x => x.Id == id).ExecuteUpdateAsync(s => s
+                .SetProperty(x => x.ScheduledAt, dueAt).SetProperty(x => x.ExpiresAt, expiresAt));
+        }
     }
 
     private static MultipartFormDataContent MakeChangesUpload(string realm, BulkEntity entity)

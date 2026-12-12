@@ -78,6 +78,7 @@ public sealed class RequestTenant
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/exports")) ||
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/deletes")) ||
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/updates")) ||
+        (request.Method == "POST" && request.Path.StartsWithSegments("/api/update-schedules")) ||
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/delete-schedules")) ||
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/deactivations")) ||
         (request.Method == "POST" && request.Path.StartsWithSegments("/api/reactivations")) ||
