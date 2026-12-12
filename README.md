@@ -228,6 +228,29 @@ Use the same CSV or XLSX layout and organization access as immediate bulk update
 
 The worker checks access and the QuickBooks record version again at execution. Records that changed after preview are skipped. A confirmed run expires if the worker cannot claim it within 15 minutes after the scheduled time.
 
+### Bulk update QBO customers, vendors, items, and accounts
+
+Use the QuickBooks `Id` from the corresponding export and at least one update column from the table. Each CSV or XLSX file supports a single entity type, up to 25 rows, and up to 10 MB. A blank cell keeps the current value. Remove other columns before uploading.
+
+| Entity | Update columns |
+| --- | --- |
+| `Customer` | `PrimaryEmail`, `PhoneNumber` |
+| `Vendor` | `PrimaryEmail`, `PhoneNumber` |
+| `Item` | `SKU`, `SalesDescription` |
+| `Account` | `Description` |
+
+```csv
+Id,PrimaryEmail,PhoneNumber
+221,billing@example.com,
+222,,+1 555-0101
+```
+
+1. Send `POST /api/updates/preview` as multipart form data with `realmId`, `entity`, and `file`. Include `sheetName` for a workbook with multiple sheets. Use your bearer token and `X-Organization-Id` as an organization owner or admin with an active trial. Review the before-and-after values and any blocked rows.
+2. Within 15 minutes, confirm eligible IDs with `POST /api/updates/{jobId}/confirm` and `{"realmId":"<id>","ids":["221"],"confirmation":"UPDATE"}`.
+3. Use `GET /api/updates/runs?realmId=<id>` for confirmed run history and follow any run's `detailsUrl` for individual outcomes.
+
+Customer projects, item categories, and item groups are blocked. The worker rechecks access and record versions before sending the selected fields to QuickBooks. Check any `NeedsReview` outcome in QuickBooks before starting another run.
+
 ### Schedule QBO imports
 
 Use an organization owner or admin session with an active trial and a connected QuickBooks company. Include the bearer token and `X-Organization-Id` header. Clients supply files through the API, one pending upload per schedule.

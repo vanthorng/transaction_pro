@@ -18,7 +18,8 @@ public static partial class BulkDeleteRoutes
             PreviewUpdateAsync(request, tenant, db, reader, gateway, store, scheduled: false, ct))
             .Accepts<BulkUpdateUpload>("multipart/form-data")
             .WithMetadata(new RequestSizeLimitAttribute(BulkUpdate.MaxBytes + 64 * 1024))
-            .WithSummary("Preview invoice or bill due date and private note updates from CSV or XLSX");
+            .WithSummary("Preview QuickBooks bulk updates from CSV or XLSX")
+            .WithDescription("Use Id and entity-specific columns. Invoice/Bill: DueDate, PrivateNote. Customer/Vendor: PrimaryEmail, PhoneNumber. Item: SKU, SalesDescription. Account: Description.");
         MapJobEndpoints(group, UpdatePath, BulkOperation.Update);
         MapRunHistory(group, UpdatePath, BulkOperation.Update, scheduled: false);
     }
@@ -57,16 +58,23 @@ public static partial class BulkDeleteRoutes
         }
 
         var realmId = form["realmId"].ToString().Trim();
-        var entity = form["entity"].ToString().Trim().ToUpperInvariant() switch
+        var entityName = form["entity"].ToString().Trim();
+        var entity = entityName.ToUpperInvariant() switch
         {
             "INVOICE" => BulkEntity.Invoice,
             "BILL" => BulkEntity.Bill,
+            _ when !scheduled => ParseListEntity(entityName),
             _ => (BulkEntity?)null
         };
         var file = form.Files.GetFile("file");
         if (realmId.Length == 0 || entity is null || form.Files.Count != 1 || file is null ||
             file.Length is <= 0 or > BulkUpdate.MaxBytes)
-            return Results.BadRequest(new { error = "Provide realmId, Invoice or Bill, and one CSV or XLSX file up to 10 MB" });
+            return Results.BadRequest(new
+            {
+                error = scheduled
+                    ? "Provide realmId, Invoice or Bill, and one CSV or XLSX file up to 10 MB"
+                    : "Provide realmId, Invoice, Bill, Customer, Vendor, Item, or Account, and one CSV or XLSX file up to 10 MB"
+            });
         if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
 
         TabularDocument document;
@@ -78,7 +86,7 @@ public static partial class BulkDeleteRoutes
             buffer.Position = 0;
             var sheet = form["sheetName"].ToString().Trim();
             document = reader.Read(buffer, file.FileName, sheet.Length == 0 ? null : sheet, BulkAction.Limit);
-            ids = BulkUpdate.ReadIds(document);
+            ids = BulkUpdate.ReadIds(document, entity.Value);
         }
         catch (InvalidDataException ex)
         {
@@ -93,7 +101,7 @@ public static partial class BulkDeleteRoutes
         try
         {
             var records = (await gateway.ReadAsync(realmId, entity.Value, ids, ct)).ToDictionary(x => x.Id);
-            var candidates = document.Rows.Select((row, i) => BulkUpdate.Preview(row, records.GetValueOrDefault(ids[i]))).ToArray();
+            var candidates = document.Rows.Select((row, i) => BulkUpdate.Preview(row, entity.Value, records.GetValueOrDefault(ids[i]))).ToArray();
             if (scheduledAt <= DateTimeOffset.UtcNow)
                 return Results.Conflict(new { error = "scheduled_time_passed" });
             var job = await store.SavePreviewAsync(tenant.OrganizationId, userId, realmId, entity.Value, candidates, ct, scheduledAt, update: true);
@@ -101,7 +109,7 @@ public static partial class BulkDeleteRoutes
         }
         catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
         {
-            return Results.Problem("Could not read transactions from QuickBooks Online.", statusCode: 502);
+            return Results.Problem("Could not read records from QuickBooks Online.", statusCode: 502);
         }
     }
 }

@@ -110,7 +110,7 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
             {
                 if (candidate.Row.Changes is null) return "missing_preview_changes";
                 var current = (await update.ReadAsync(job.RealmId, job.Entity, [id], ct)).SingleOrDefault(x => x.Id == id);
-                return BulkUpdate.EligibilityIssue(current) ?? CheckVersion(current!.SyncToken, candidate);
+                return BulkUpdate.EligibilityIssue(job.Entity, current) ?? CheckVersion(current!.SyncToken, candidate);
             }
             var record = (await reactivate!.ReadAsync(job.RealmId, job.Entity, [id], ct)).SingleOrDefault(x => x.Id == id);
             return BulkReactivation.EligibilityIssue(record) ?? CheckVersion(record!.SyncToken, candidate);

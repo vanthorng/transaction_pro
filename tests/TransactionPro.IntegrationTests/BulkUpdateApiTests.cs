@@ -203,6 +203,111 @@ public sealed class BulkUpdateApiTests
         }
     }
 
+    [Theory]
+    [InlineData(BulkEntity.Customer, "PrimaryEmail", "old@example.test", "updated@example.test", "invalid-email", "invalid_primary_email")]
+    [InlineData(BulkEntity.Vendor, "PhoneNumber", "555-0100", "+1 555-0101", "bad phone", "invalid_phone_number")]
+    [InlineData(BulkEntity.Item, "SKU", "old-sku", "new-sku", "", "invalid_sku")]
+    [InlineData(BulkEntity.Account, "Description", "Old description", "New description", "", "description_too_long")]
+    public async Task ValidatesAndUpdatesOnlyConfirmedListRecords(BulkEntity entity, string column, string before, string after,
+        string invalidValue, string issue)
+    {
+        const string realm = "list-update-test-realm";
+        invalidValue = invalidValue.Length == 0 ? new string('x', 101) : invalidValue;
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var qbo = new FakeQbo();
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host.ConfigureServices(services =>
+            services.RemoveAll<IBulkUpdateGateway>().AddSingleton<IBulkUpdateGateway>(qbo))
+            .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        using var client = factory.CreateClient();
+        await IntuitTestSession.AuthorizeAsync(factory, client, "list-update-owner@example.test");
+        using var created = await client.PostAsJsonAsync("/api/organizations", new { name = "List update tests" });
+        created.EnsureSuccessStatusCode();
+        var orgId = (await JsonAsync(created)).GetProperty("id").GetGuid();
+        client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            db.RealmConnections.Add(new RealmConnection { RealmId = realm, OrganizationId = orgId, OperatorId = orgId.ToString() });
+            await db.SaveChangesAsync();
+        }
+        using var trial = await client.PostAsync("/api/subscriptions/trial", null);
+        trial.EnsureSuccessStatusCode();
+
+        using var unsupportedUpload = MakeUpload(realm, entity, new StringContent("Id,Active\n1,false"), "unsupported.csv");
+        using var unsupported = await client.PostAsync("/api/updates/preview", unsupportedUpload);
+        Assert.Equal(HttpStatusCode.BadRequest, unsupported.StatusCode);
+
+        using var scheduledUpload = MakeUpload(realm, entity, new StringContent($"Id,{column}\n1,{after}"), "scheduled.csv");
+        scheduledUpload.Add(new StringContent(DateTimeOffset.UtcNow.AddHours(1).ToString("O", CultureInfo.InvariantCulture)), "scheduledAt");
+        using var unsupportedSchedule = await client.PostAsync("/api/update-schedules/preview", scheduledUpload);
+        Assert.Equal(HttpStatusCode.BadRequest, unsupportedSchedule.StatusCode);
+
+        string[][] rows = [["Id", column], ["1", after], ["2", after], ["4", invalidValue], ["5", before], ["9", after]];
+        using var upload = entity is BulkEntity.Vendor or BulkEntity.Account
+            ? MakeListWorkbook(realm, entity, rows)
+            : MakeUpload(realm, entity, new StringContent(string.Join('\n', rows.Select(row => string.Join(',', row)))), "updates.csv");
+        using var posted = await client.PostAsync("/api/updates/preview", upload);
+        Assert.Equal(HttpStatusCode.Created, posted.StatusCode);
+        var preview = await JsonAsync(posted);
+        var id = preview.GetProperty("jobId").GetGuid();
+        var path = $"/api/updates/{id}";
+        Assert.Equal("Test " + entity, Field(Row(preview, "1"), "name"));
+        var change = Assert.Single(Row(preview, "1").GetProperty("changes").EnumerateObject()).Value;
+        Assert.Equal(before, Field(change, "before"));
+        Assert.Equal(after, Field(change, "after"));
+        Assert.Equal(issue, Field(Row(preview, "4"), "code"));
+        Assert.Equal("no_changes", Field(Row(preview, "5"), "code"));
+        Assert.Equal("not_found", Field(Row(preview, "9"), "code"));
+        Assert.DoesNotContain("syncToken", preview.GetRawText(), StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(qbo.Attempts);
+
+        var confirmation = new DeleteConfirmRequest(realm, ["1", "2"], "UPDATE");
+        using var blocked = await client.PostAsJsonAsync(path + "/confirm", confirmation with { Ids = ["1", "4"] });
+        Assert.Equal(HttpStatusCode.BadRequest, blocked.StatusCode);
+        using var otherOperation = await client.PostAsJsonAsync($"/api/deactivations/{id}/confirm", confirmation with { Confirmation = "DEACTIVATE" });
+        Assert.Equal(HttpStatusCode.NotFound, otherOperation.StatusCode);
+
+        qbo.ChangeSecondRecord();
+        using var accepted = await client.PostAsJsonAsync(path + "/confirm", confirmation);
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        JsonElement result;
+        do
+        {
+            result = await client.GetFromJsonAsync<JsonElement>(path, deadline.Token);
+            if (Field(result, "status") != "Completed") await Task.Delay(250, deadline.Token);
+        } while (Field(result, "status") != "Completed");
+
+        Assert.Equal("Updated", Field(Row(result, "1"), "status"));
+        Assert.True(Row(result, "1").GetProperty("active").GetBoolean());
+        Assert.Equal("changed_since_preview", Field(Row(result, "2"), "code"));
+        var attempt = Assert.Single(qbo.Attempts);
+        Assert.Equal((realm, entity, "1", "5"), (attempt.Realm, attempt.Entity, attempt.Id, attempt.Version));
+        var expected = new UpdateField<string?>(before, after);
+        Assert.Equal(entity switch
+        {
+            BulkEntity.Customer => new BulkUpdateChanges { PrimaryEmail = expected },
+            BulkEntity.Vendor => new BulkUpdateChanges { PhoneNumber = expected },
+            BulkEntity.Item => new BulkUpdateChanges { Sku = expected },
+            _ => new BulkUpdateChanges { Description = expected }
+        }, attempt.Changes);
+        var history = await client.GetFromJsonAsync<JsonElement>($"/api/updates/runs?realmId={realm}");
+        var run = Assert.Single(history.GetProperty("runs").EnumerateArray());
+        Assert.Equal(id, run.GetProperty("jobId").GetGuid());
+        Assert.Equal(entity.ToString(), Field(run, "entity"));
+    }
+
+    private static MultipartFormDataContent MakeListWorkbook(string realm, BulkEntity entity, string[][] rows)
+    {
+        using var workbook = new XLWorkbook();
+        workbook.AddWorksheet("Updates").Cell("A1").InsertData(rows);
+        using var stream = new MemoryStream();
+        workbook.SaveAs(stream);
+        return MakeUpload(realm, entity, new ByteArrayContent(stream.ToArray()), "updates.xlsx");
+    }
+
     private static MultipartFormDataContent MakeChangesUpload(string realm, BulkEntity entity)
     {
         if (entity == BulkEntity.Invoice)
@@ -248,10 +353,20 @@ public sealed class BulkUpdateApiTests
 
         public void ChangeSecondRecord() => secondRecordChanged = true;
 
-        public Task<IReadOnlyList<UpdateTransaction>> ReadAsync(string realmId, BulkEntity entity, string[] ids, CancellationToken ct) =>
-            Task.FromResult<IReadOnlyList<UpdateTransaction>>(ids.Where(id => id != "9")
-                .Select(id => new UpdateTransaction(id, id == "2" && secondRecordChanged ? "6" : "5",
-                    "Ref-" + id, new DateOnly(2026, 12, 1), "Test payee", new DateOnly(2027, 1, 1), "Old note")).ToArray());
+        public Task<IReadOnlyList<UpdateRecord>> ReadAsync(string realmId, BulkEntity entity, string[] ids, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<UpdateRecord>>(ids.Where(id => id != "9")
+                .Select(id =>
+                {
+                    var version = id == "2" && secondRecordChanged ? "6" : "5";
+                    return BulkAction.IsDelete(entity)
+                        ? new UpdateRecord(id, version, "Ref-" + id, new DateOnly(2026, 12, 1), "Test payee",
+                            new DateOnly(2027, 1, 1), "Old note")
+                        : new UpdateRecord(id, version)
+                        {
+                            Name = "Test " + entity, Active = true, PrimaryEmail = "old@example.test",
+                            PhoneNumber = "555-0100", Sku = "old-sku", Description = "Old description"
+                        };
+                }).ToArray());
 
         public Task UpdateAsync(string realmId, BulkEntity entity, string id, string syncToken, BulkUpdateChanges changes, CancellationToken ct)
         {

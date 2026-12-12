@@ -1,19 +1,39 @@
 using System.Globalization;
+using System.Net.Mail;
 using System.Text.Json.Serialization;
 using TransactionPro.Domain;
 
 namespace TransactionPro.Application;
 
-public sealed record UpdateTransaction(string Id, string SyncToken, string? DocumentNumber, DateOnly? TransactionDate,
-    string? Payee, DateOnly? DueDate, string? PrivateNote);
+public sealed record UpdateRecord(string Id, string SyncToken, string? DocumentNumber = null, DateOnly? TransactionDate = null,
+    string? Payee = null, DateOnly? DueDate = null, string? PrivateNote = null)
+{
+    public string? Name { get; init; }
+    public bool? Active { get; init; }
+    public string? Type { get; init; }
+    public string? PrimaryEmail { get; init; }
+    public string? PhoneNumber { get; init; }
+    public string? Sku { get; init; }
+    public string? SalesDescription { get; init; }
+    public string? Description { get; init; }
+    public string? ProtectionCode { get; init; }
+}
+
 public sealed record UpdateField<T>(T Before, T After);
 public sealed record BulkUpdateChanges(
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] UpdateField<DateOnly?>? DueDate,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] UpdateField<string?>? PrivateNote);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] UpdateField<DateOnly?>? DueDate = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] UpdateField<string?>? PrivateNote = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? PrimaryEmail { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? PhoneNumber { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? Sku { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? SalesDescription { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? Description { get; init; }
+}
 
 public interface IBulkUpdateGateway
 {
-    Task<IReadOnlyList<UpdateTransaction>> ReadAsync(string realmId, BulkEntity entity, string[] ids, CancellationToken ct);
+    Task<IReadOnlyList<UpdateRecord>> ReadAsync(string realmId, BulkEntity entity, string[] ids, CancellationToken ct);
     Task UpdateAsync(string realmId, BulkEntity entity, string id, string syncToken, BulkUpdateChanges changes, CancellationToken ct);
 }
 
@@ -21,13 +41,21 @@ public static class BulkUpdate
 {
     public const string ConfirmationPhrase = "UPDATE";
     public const int MaxBytes = 10 * 1024 * 1024;
-    private static readonly HashSet<string> Columns = new(["Id", "DueDate", "PrivateNote"], StringComparer.OrdinalIgnoreCase);
+    private static readonly BulkUpdateChanges EmptyChanges = new();
 
-    public static string[] ReadIds(TabularDocument document)
+    public static string[] ReadIds(TabularDocument document, BulkEntity entity)
     {
+        string[] fields = entity switch
+        {
+            BulkEntity.Invoice or BulkEntity.Bill => ["DueDate", "PrivateNote"],
+            BulkEntity.Customer or BulkEntity.Vendor => ["PrimaryEmail", "PhoneNumber"],
+            BulkEntity.Item => ["SKU", "SalesDescription"],
+            BulkEntity.Account => ["Description"],
+            _ => throw new ArgumentOutOfRangeException(nameof(entity))
+        };
         var headers = document.Headers.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (!headers.IsSubsetOf(Columns) || !headers.Contains("Id") || headers.Count < 2)
-            throw new InvalidDataException("Use the Id column and at least one of DueDate or PrivateNote. Remove other columns.");
+        if (!headers.IsSubsetOf(fields.Append("Id")) || !headers.Contains("Id") || headers.Count < 2)
+            throw new InvalidDataException($"For {entity}, use Id and at least one supported update column ({string.Join(", ", fields)}). Remove other columns.");
 
         var ids = document.Rows.Select(row => row.Get("Id")).ToArray();
         if (!BulkAction.TryValidateIds(ids))
@@ -35,32 +63,24 @@ public static class BulkUpdate
         return ids;
     }
 
-    public static BulkCandidate Preview(SourceRow source, UpdateTransaction? current)
+    public static BulkCandidate Preview(SourceRow source, BulkEntity entity, UpdateRecord? current)
     {
-        var issue = EligibilityIssue(current);
+        var issue = EligibilityIssue(entity, current);
         BulkUpdateChanges? changes = null;
         if (issue is null)
         {
-            var note = source.Get("PrivateNote");
-            var due = source.Get("DueDate");
-            DateOnly? dueDate = null;
-            if (due.Length > 0)
+            (changes, issue) = entity switch
             {
-                if (!DateOnly.TryParseExact(due, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
-                    issue = "invalid_due_date";
-                else
-                    dueDate = parsed;
-            }
-            if (issue is null && note.Length > 4000) issue = "private_note_too_long";
-
-            if (issue is null)
+                BulkEntity.Invoice or BulkEntity.Bill => PreviewTransaction(source, current!),
+                BulkEntity.Customer or BulkEntity.Vendor => PreviewContact(source, current!),
+                BulkEntity.Item => PreviewItem(source, current!),
+                BulkEntity.Account => PreviewAccount(source, current!),
+                _ => throw new ArgumentOutOfRangeException(nameof(entity))
+            };
+            if (changes == EmptyChanges)
             {
-                var dueChange = dueDate is not null && current!.DueDate != dueDate
-                    ? new UpdateField<DateOnly?>(current.DueDate, dueDate) : null;
-                var noteChange = note.Length > 0 && current!.PrivateNote != note
-                    ? new UpdateField<string?>(current.PrivateNote, note) : null;
-                if (dueChange is null && noteChange is null) issue = "no_changes";
-                else changes = new(dueChange, noteChange);
+                changes = null;
+                issue = "no_changes";
             }
         }
 
@@ -68,11 +88,67 @@ public static class BulkUpdate
             null, null, null, issue is null ? "Eligible" : "Blocked", issue)
         {
             SourceRow = source.Number,
+            Name = current?.Name,
+            Type = current?.Type,
+            Active = current?.Active,
             Changes = changes
         };
         return new(row, changes is null ? null : current!.SyncToken);
     }
 
-    public static string? EligibilityIssue(UpdateTransaction? current) =>
-        current is null ? "not_found" : string.IsNullOrEmpty(current.SyncToken) ? "incomplete_transaction" : null;
+    public static string? EligibilityIssue(BulkEntity entity, UpdateRecord? current)
+    {
+        if (current is null) return "not_found";
+        if (string.IsNullOrEmpty(current.SyncToken))
+            return BulkAction.IsDelete(entity) ? "incomplete_transaction" : "incomplete_record";
+        return current.ProtectionCode;
+    }
+
+    private static (BulkUpdateChanges?, string?) PreviewTransaction(SourceRow source, UpdateRecord current)
+    {
+        var due = source.Get("DueDate");
+        UpdateField<DateOnly?>? dueChange = null;
+        if (due.Length > 0)
+        {
+            if (!DateOnly.TryParseExact(due, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
+                return (null, "invalid_due_date");
+            if (current.DueDate != parsed) dueChange = new(current.DueDate, parsed);
+        }
+
+        var note = source.Get("PrivateNote");
+        if (note.Length > 4000) return (null, "private_note_too_long");
+        return (new(dueChange, Change(current.PrivateNote, note)), null);
+    }
+
+    private static (BulkUpdateChanges?, string?) PreviewContact(SourceRow source, UpdateRecord current)
+    {
+        var email = source.Get("PrimaryEmail");
+        if (email.Length > 0 && (email.Length > 100 || !MailAddress.TryCreate(email, out var address) ||
+                address.Address != email || !address.Host.Contains('.')))
+            return (null, "invalid_primary_email");
+        var phone = source.Get("PhoneNumber");
+        if (phone.Length > 0 && (phone.Length > 21 || !phone.Any(char.IsAsciiDigit) || phone.Any(char.IsControl)))
+            return (null, "invalid_phone_number");
+
+        return (new BulkUpdateChanges { PrimaryEmail = Change(current.PrimaryEmail, email), PhoneNumber = Change(current.PhoneNumber, phone) }, null);
+    }
+
+    private static (BulkUpdateChanges?, string?) PreviewItem(SourceRow source, UpdateRecord current)
+    {
+        var sku = source.Get("SKU");
+        if (sku.Length > 100 || sku.Any(char.IsControl)) return (null, "invalid_sku");
+        var description = source.Get("SalesDescription");
+        if (description.Length > 4000) return (null, "sales_description_too_long");
+        return (new BulkUpdateChanges { Sku = Change(current.Sku, sku), SalesDescription = Change(current.SalesDescription, description) }, null);
+    }
+
+    private static (BulkUpdateChanges?, string?) PreviewAccount(SourceRow source, UpdateRecord current)
+    {
+        var description = source.Get("Description");
+        if (description.Length > 100) return (null, "description_too_long");
+        return (new BulkUpdateChanges { Description = Change(current.Description, description) }, null);
+    }
+
+    private static UpdateField<string?>? Change(string? before, string after) =>
+        after.Length > 0 && before != after ? new(before, after) : null;
 }
