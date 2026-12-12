@@ -8,6 +8,7 @@ public static partial class BulkDeleteRoutes
 {
     private const string UpdatePath = "/api/updates";
     private const string UpdateSchedulePath = "/api/update-schedules";
+    private const string UpdateColumns = "Use Id and entity-specific columns. Invoice/Bill: DueDate, PrivateNote. Customer/Vendor: PrimaryEmail, PhoneNumber. Item: SKU, SalesDescription. Account: Description.";
     private static readonly string[] ScheduleFormats = ["yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"];
 
     public static void MapBulkUpdateRoutes(this WebApplication app)
@@ -19,7 +20,7 @@ public static partial class BulkDeleteRoutes
             .Accepts<BulkUpdateUpload>("multipart/form-data")
             .WithMetadata(new RequestSizeLimitAttribute(BulkUpdate.MaxBytes + 64 * 1024))
             .WithSummary("Preview QuickBooks bulk updates from CSV or XLSX")
-            .WithDescription("Use Id and entity-specific columns. Invoice/Bill: DueDate, PrivateNote. Customer/Vendor: PrimaryEmail, PhoneNumber. Item: SKU, SalesDescription. Account: Description.");
+            .WithDescription(UpdateColumns);
         MapJobEndpoints(group, UpdatePath, BulkOperation.Update);
         MapRunHistory(group, UpdatePath, BulkOperation.Update, scheduled: false);
     }
@@ -32,7 +33,8 @@ public static partial class BulkDeleteRoutes
             PreviewUpdateAsync(request, tenant, db, reader, gateway, store, scheduled: true, ct))
             .Accepts<ScheduledBulkUpdateUpload>("multipart/form-data")
             .WithMetadata(new RequestSizeLimitAttribute(BulkUpdate.MaxBytes + 64 * 1024))
-            .WithSummary("Preview one-time invoice or bill updates from CSV or XLSX");
+            .WithSummary("Preview one-time QuickBooks bulk updates from CSV or XLSX")
+            .WithDescription("Provide a future scheduledAt with a UTC offset. " + UpdateColumns);
         MapScheduleEndpoints(group, UpdateSchedulePath, BulkOperation.Update);
     }
 
@@ -63,17 +65,14 @@ public static partial class BulkDeleteRoutes
         {
             "INVOICE" => BulkEntity.Invoice,
             "BILL" => BulkEntity.Bill,
-            _ when !scheduled => ParseListEntity(entityName),
-            _ => (BulkEntity?)null
+            _ => ParseListEntity(entityName)
         };
         var file = form.Files.GetFile("file");
         if (realmId.Length == 0 || entity is null || form.Files.Count != 1 || file is null ||
             file.Length is <= 0 or > BulkUpdate.MaxBytes)
             return Results.BadRequest(new
             {
-                error = scheduled
-                    ? "Provide realmId, Invoice or Bill, and one CSV or XLSX file up to 10 MB"
-                    : "Provide realmId, Invoice, Bill, Customer, Vendor, Item, or Account, and one CSV or XLSX file up to 10 MB"
+                error = "Provide realmId, Invoice, Bill, Customer, Vendor, Item, or Account, and one CSV or XLSX file up to 10 MB"
             });
         if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
 

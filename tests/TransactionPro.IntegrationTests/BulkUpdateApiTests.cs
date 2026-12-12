@@ -204,15 +204,23 @@ public sealed class BulkUpdateApiTests
     }
 
     [Theory]
-    [InlineData(BulkEntity.Customer, "PrimaryEmail", "old@example.test", "updated@example.test", "invalid-email", "invalid_primary_email")]
-    [InlineData(BulkEntity.Vendor, "PhoneNumber", "555-0100", "+1 555-0101", "bad phone", "invalid_phone_number")]
-    [InlineData(BulkEntity.Item, "SKU", "old-sku", "new-sku", "", "invalid_sku")]
-    [InlineData(BulkEntity.Account, "Description", "Old description", "New description", "", "description_too_long")]
+    [InlineData(BulkEntity.Customer, "PrimaryEmail", "old@example.test", "updated@example.test", "invalid-email", "invalid_primary_email", false)]
+    [InlineData(BulkEntity.Vendor, "PhoneNumber", "555-0100", "+1 555-0101", "bad phone", "invalid_phone_number", false)]
+    [InlineData(BulkEntity.Item, "SKU", "old-sku", "new-sku", "", "invalid_sku", false)]
+    [InlineData(BulkEntity.Account, "Description", "Old description", "New description", "", "description_too_long", false)]
+    [InlineData(BulkEntity.Customer, "PrimaryEmail", "old@example.test", "updated@example.test", "invalid-email", "invalid_primary_email", true)]
+    [InlineData(BulkEntity.Vendor, "PhoneNumber", "555-0100", "+1 555-0101", "bad phone", "invalid_phone_number", true)]
+    [InlineData(BulkEntity.Item, "SalesDescription", "Old description", "New description", "", "sales_description_too_long", true)]
+    [InlineData(BulkEntity.Account, "Description", "Old description", "New description", "", "description_too_long", true)]
     public async Task ValidatesAndUpdatesOnlyConfirmedListRecords(BulkEntity entity, string column, string before, string after,
-        string invalidValue, string issue)
+        string invalidValue, string issue, bool scheduled)
     {
         const string realm = "list-update-test-realm";
-        invalidValue = invalidValue.Length == 0 ? new string('x', 101) : invalidValue;
+        var root = scheduled ? "/api/update-schedules" : "/api/updates";
+        var otherRoot = scheduled ? "/api/updates" : "/api/update-schedules";
+        var scheduledAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds())
+            .ToOffset(TimeSpan.FromHours(7));
+        invalidValue = invalidValue.Length == 0 ? new string('x', column == "SalesDescription" ? 4001 : 101) : invalidValue;
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
         var qbo = new FakeQbo();
@@ -236,23 +244,27 @@ public sealed class BulkUpdateApiTests
         trial.EnsureSuccessStatusCode();
 
         using var unsupportedUpload = MakeUpload(realm, entity, new StringContent("Id,Active\n1,false"), "unsupported.csv");
-        using var unsupported = await client.PostAsync("/api/updates/preview", unsupportedUpload);
+        AddScheduledTime(unsupportedUpload);
+        using var unsupported = await client.PostAsync(root + "/preview", unsupportedUpload);
         Assert.Equal(HttpStatusCode.BadRequest, unsupported.StatusCode);
-
-        using var scheduledUpload = MakeUpload(realm, entity, new StringContent($"Id,{column}\n1,{after}"), "scheduled.csv");
-        scheduledUpload.Add(new StringContent(DateTimeOffset.UtcNow.AddHours(1).ToString("O", CultureInfo.InvariantCulture)), "scheduledAt");
-        using var unsupportedSchedule = await client.PostAsync("/api/update-schedules/preview", scheduledUpload);
-        Assert.Equal(HttpStatusCode.BadRequest, unsupportedSchedule.StatusCode);
+        Assert.Equal("invalid_update_file", Field(await JsonAsync(unsupported), "error"));
 
         string[][] rows = [["Id", column], ["1", after], ["2", after], ["4", invalidValue], ["5", before], ["9", after]];
         using var upload = entity is BulkEntity.Vendor or BulkEntity.Account
             ? MakeListWorkbook(realm, entity, rows)
             : MakeUpload(realm, entity, new StringContent(string.Join('\n', rows.Select(row => string.Join(',', row)))), "updates.csv");
-        using var posted = await client.PostAsync("/api/updates/preview", upload);
+        AddScheduledTime(upload);
+        using var posted = await client.PostAsync(root + "/preview", upload);
         Assert.Equal(HttpStatusCode.Created, posted.StatusCode);
         var preview = await JsonAsync(posted);
         var id = preview.GetProperty("jobId").GetGuid();
-        var path = $"/api/updates/{id}";
+        var path = $"{root}/{id}";
+        Assert.Equal(path, posted.Headers.Location?.OriginalString);
+        if (scheduled)
+        {
+            Assert.Equal(scheduledAt, preview.GetProperty("scheduledAt").GetDateTimeOffset());
+            Assert.True(preview.GetProperty("expiresAt").GetDateTimeOffset() < scheduledAt);
+        }
         Assert.Equal("Test " + entity, Field(Row(preview, "1"), "name"));
         var change = Assert.Single(Row(preview, "1").GetProperty("changes").EnumerateObject()).Value;
         Assert.Equal(before, Field(change, "before"));
@@ -269,9 +281,30 @@ public sealed class BulkUpdateApiTests
         using var otherOperation = await client.PostAsJsonAsync($"/api/deactivations/{id}/confirm", confirmation with { Confirmation = "DEACTIVATE" });
         Assert.Equal(HttpStatusCode.NotFound, otherOperation.StatusCode);
 
-        qbo.ChangeSecondRecord();
+        using var wrongMode = await client.PostAsJsonAsync($"{otherRoot}/{id}/confirm", confirmation);
+        Assert.Equal(HttpStatusCode.NotFound, wrongMode.StatusCode);
+
+        if (!scheduled) qbo.ChangeSecondRecord();
         using var accepted = await client.PostAsJsonAsync(path + "/confirm", confirmation);
         Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+
+        if (scheduled)
+        {
+            var pending = await client.GetFromJsonAsync<JsonElement>(path);
+            Assert.Equal("Scheduled", Field(pending, "status"));
+            Assert.Equal(scheduledAt.AddMinutes(15), pending.GetProperty("expiresAt").GetDateTimeOffset());
+            using var scope = factory.Services.CreateScope();
+            var store = scope.ServiceProvider.GetRequiredService<BulkActionStore>();
+            Assert.Null(await store.ClaimAsync(default));
+            Assert.Empty(qbo.Attempts);
+
+            qbo.ChangeSecondRecord();
+            var now = DateTimeOffset.UtcNow;
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            await db.BulkActionJobs.Where(x => x.Id == id).ExecuteUpdateAsync(s => s
+                .SetProperty(x => x.ScheduledAt, now.AddSeconds(-1)).SetProperty(x => x.ExpiresAt, now.AddMinutes(14)));
+        }
+
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         JsonElement result;
         do
@@ -290,13 +323,22 @@ public sealed class BulkUpdateApiTests
         {
             BulkEntity.Customer => new BulkUpdateChanges { PrimaryEmail = expected },
             BulkEntity.Vendor => new BulkUpdateChanges { PhoneNumber = expected },
-            BulkEntity.Item => new BulkUpdateChanges { Sku = expected },
+            BulkEntity.Item when column == "SKU" => new BulkUpdateChanges { Sku = expected },
+            BulkEntity.Item => new BulkUpdateChanges { SalesDescription = expected },
             _ => new BulkUpdateChanges { Description = expected }
         }, attempt.Changes);
-        var history = await client.GetFromJsonAsync<JsonElement>($"/api/updates/runs?realmId={realm}");
+        var history = await client.GetFromJsonAsync<JsonElement>($"{root}/runs?realmId={realm}");
         var run = Assert.Single(history.GetProperty("runs").EnumerateArray());
         Assert.Equal(id, run.GetProperty("jobId").GetGuid());
         Assert.Equal(entity.ToString(), Field(run, "entity"));
+        Assert.Equal(path, Field(run, "detailsUrl"));
+        var otherHistory = await client.GetFromJsonAsync<JsonElement>($"{otherRoot}/runs?realmId={realm}");
+        Assert.Empty(otherHistory.GetProperty("runs").EnumerateArray());
+
+        void AddScheduledTime(MultipartFormDataContent content)
+        {
+            if (scheduled) content.Add(new StringContent(scheduledAt.ToString("O", CultureInfo.InvariantCulture)), "scheduledAt");
+        }
     }
 
     private static MultipartFormDataContent MakeListWorkbook(string realm, BulkEntity entity, string[][] rows)
@@ -364,7 +406,8 @@ public sealed class BulkUpdateApiTests
                         : new UpdateRecord(id, version)
                         {
                             Name = "Test " + entity, Active = true, PrimaryEmail = "old@example.test",
-                            PhoneNumber = "555-0100", Sku = "old-sku", Description = "Old description"
+                            PhoneNumber = "555-0100", Sku = "old-sku", SalesDescription = "Old description",
+                            Description = "Old description"
                         };
                 }).ToArray());
 
