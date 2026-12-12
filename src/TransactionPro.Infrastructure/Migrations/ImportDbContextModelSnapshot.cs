@@ -284,6 +284,9 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.Property<bool>("IsReactivation")
                         .HasColumnType("boolean");
 
+                    b.Property<bool>("IsUpdate")
+                        .HasColumnType("boolean");
+
                     b.Property<Guid>("OrganizationId")
                         .HasColumnType("uuid");
 
@@ -312,6 +315,9 @@ namespace TransactionPro.Infrastructure.Migrations
 
                     b.HasIndex(new[] { "OrganizationId", "RealmId", "ConfirmedAt" }, "IX_BulkActionJobs_ReactivationHistory")
                         .HasFilter("\"IsReactivation\" AND \"ConfirmedAt\" IS NOT NULL");
+
+                    b.HasIndex(new[] { "OrganizationId", "RealmId", "ConfirmedAt" }, "IX_BulkActionJobs_UpdateHistory")
+                        .HasFilter("\"IsUpdate\" AND \"ConfirmedAt\" IS NOT NULL");
 
                     b.ToTable("BulkActionJobs");
                 });

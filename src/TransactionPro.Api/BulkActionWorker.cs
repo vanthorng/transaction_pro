@@ -31,10 +31,12 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
         var delete = operation == BulkOperation.Delete ? services.GetRequiredService<IBulkDeleteGateway>() : null;
         var deactivate = operation == BulkOperation.Deactivate ? services.GetRequiredService<IBulkDeactivationGateway>() : null;
         var reactivate = operation == BulkOperation.Reactivate ? services.GetRequiredService<IBulkReactivationGateway>() : null;
+        var update = operation == BulkOperation.Update ? services.GetRequiredService<IBulkUpdateGateway>() : null;
         var (working, complete, unknown) = operation switch
         {
             BulkOperation.Delete => ("Deleting", "Deleted", "delete_outcome_unknown"),
             BulkOperation.Deactivate => ("Deactivating", "Deactivated", "deactivation_outcome_unknown"),
+            BulkOperation.Update => ("Updating", "Updated", "update_outcome_unknown"),
             _ => ("Reactivating", "Reactivated", "reactivation_outcome_unknown")
         };
         var rows = job.ReadCandidates();
@@ -49,11 +51,11 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
 
             var candidate = rows[i];
             var id = candidate.Row.Id;
-            var issue = await RecheckAsync(job, candidate, delete, deactivate, reactivate, ct);
+            var issue = await RecheckAsync(job, candidate, delete, deactivate, reactivate, update, ct);
             if (issue is "already_inactive" or "already_active")
                 rows[i] = WithOutcome(candidate with { Row = candidate.Row with { Active = issue == "already_active" } }, "Skipped", issue);
             else if (issue is not null) rows[i] = WithOutcome(candidate, "Skipped", issue);
-            else if ((job.ScheduledAt is not null || reactivate is not null) && !await store.CanExecuteAsync(job, ct))
+            else if ((job.ScheduledAt is not null || reactivate is not null || update is not null) && !await store.CanExecuteAsync(job, ct))
             {
                 await SkipUnauthorizedAsync(job.Id, rows, i, store, ct);
                 return;
@@ -66,8 +68,12 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
                 {
                     if (delete is not null) await delete.DeleteAsync(job.RealmId, job.Entity, id, candidate.SyncToken!, ct);
                     else if (deactivate is not null) await deactivate.DeactivateAsync(job.RealmId, job.Entity, id, candidate.SyncToken!, ct);
-                    else await reactivate!.ReactivateAsync(job.RealmId, job.Entity, id, candidate.SyncToken!, ct);
-                    rows[i] = WithOutcome(delete is not null ? candidate : candidate with { Row = candidate.Row with { Active = reactivate is not null } }, complete);
+                    else if (reactivate is not null) await reactivate.ReactivateAsync(job.RealmId, job.Entity, id, candidate.SyncToken!, ct);
+                    else await update!.UpdateAsync(job.RealmId, job.Entity, id, candidate.SyncToken!, candidate.Row.Changes!, ct);
+                    var outcome = deactivate is not null || reactivate is not null
+                        ? candidate with { Row = candidate.Row with { Active = reactivate is not null } }
+                        : candidate;
+                    rows[i] = WithOutcome(outcome, complete);
                 }
                 catch (QboRejectedException) { rows[i] = WithOutcome(candidate, "Rejected", "qbo_rejected"); }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -85,7 +91,7 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
     }
 
     private static async Task<string?> RecheckAsync(BulkActionJob job, BulkCandidate candidate, IBulkDeleteGateway? delete,
-        IBulkDeactivationGateway? deactivate, IBulkReactivationGateway? reactivate, CancellationToken ct)
+        IBulkDeactivationGateway? deactivate, IBulkReactivationGateway? reactivate, IBulkUpdateGateway? update, CancellationToken ct)
     {
         try
         {
@@ -99,6 +105,12 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
             {
                 var current = (await deactivate.ReadAsync(job.RealmId, job.Entity, [id], ct)).SingleOrDefault(x => x.Id == id);
                 return BulkDeactivation.EligibilityIssue(current) ?? CheckVersion(current!.SyncToken, candidate);
+            }
+            if (update is not null)
+            {
+                if (candidate.Row.Changes is null) return "missing_preview_changes";
+                var current = (await update.ReadAsync(job.RealmId, job.Entity, [id], ct)).SingleOrDefault(x => x.Id == id);
+                return BulkUpdate.EligibilityIssue(current) ?? CheckVersion(current!.SyncToken, candidate);
             }
             var record = (await reactivate!.ReadAsync(job.RealmId, job.Entity, [id], ct)).SingleOrDefault(x => x.Id == id);
             return BulkReactivation.EligibilityIssue(record) ?? CheckVersion(record!.SyncToken, candidate);

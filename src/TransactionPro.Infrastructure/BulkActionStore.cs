@@ -12,6 +12,7 @@ public sealed class BulkActionJob
     public required string RealmId { get; init; }
     public BulkEntity Entity { get; init; }
     public bool IsReactivation { get; init; }
+    public bool IsUpdate { get; init; }
     public string Status { get; init; } = "Preview";
     public DateTimeOffset CreatedAt { get; init; }
     public DateTimeOffset ExpiresAt { get; init; }
@@ -23,37 +24,41 @@ public sealed class BulkActionJob
 
     public BulkCandidate[] ReadCandidates() => JsonSerializer.Deserialize<BulkCandidate[]>(CandidatesJson)!;
 
-    public BulkOperation GetOperation() => IsReactivation ? BulkOperation.Reactivate
+    public BulkOperation GetOperation() => IsUpdate ? BulkOperation.Update : IsReactivation ? BulkOperation.Reactivate
         : BulkAction.IsDelete(Entity) ? BulkOperation.Delete : BulkOperation.Deactivate;
 
     public string DisplayStatus() => DisplayStatus(Status);
 
     public static string DisplayStatus(string status) => status switch
     {
-        BulkActionStore.ReactivationPreview => "Preview",
-        BulkActionStore.ReactivationQueued => "Queued",
+        BulkActionStore.UpdatePreview or BulkActionStore.ReactivationPreview => "Preview",
+        BulkActionStore.UpdateQueued or BulkActionStore.ReactivationQueued => "Queued",
         BulkActionStore.ReactivationScheduled => "Scheduled",
-        BulkActionStore.ReactivationRunning => "Running",
+        BulkActionStore.UpdateRunning or BulkActionStore.ReactivationRunning => "Running",
         _ => status
     };
 }
 
 public sealed class BulkActionStore(ImportDbContext db)
 {
-    // Older API instances must not claim newer reactivation modes during a deployment.
+    // Operation-specific states keep older workers from claiming a newer operation.
+    public const string UpdatePreview = "UpdatePreview";
+    public const string UpdateQueued = "UpdateQueued";
+    public const string UpdateRunning = "UpdateRunning";
     public const string ReactivationPreview = "ReactivationPreview";
     public const string ReactivationQueued = "ReactivationQueued";
     public const string ReactivationScheduled = "ReactivationScheduled";
     public const string ReactivationRunning = "ReactivationRunning";
 
     public async Task<BulkActionJob> SavePreviewAsync(Guid orgId, Guid userId, string realmId, BulkEntity entity,
-        BulkCandidate[] candidates, CancellationToken ct, DateTimeOffset? scheduledAt = null, bool reactivation = false)
+        BulkCandidate[] candidates, CancellationToken ct, DateTimeOffset? scheduledAt = null, bool reactivation = false, bool update = false)
     {
         var now = DateTimeOffset.UtcNow;
         var expires = now.AddMinutes(15);
         if (scheduledAt is { } due && due < expires) expires = due;
         var job = new BulkActionJob { OrganizationId = orgId, UserId = userId, RealmId = realmId, Entity = entity,
-            IsReactivation = reactivation, Status = reactivation ? ReactivationPreview : "Preview",
+            IsReactivation = reactivation, IsUpdate = update,
+            Status = update ? UpdatePreview : reactivation ? ReactivationPreview : "Preview",
             CreatedAt = now, ExpiresAt = expires, ScheduledAt = scheduledAt, CandidatesJson = JsonSerializer.Serialize(candidates) };
         db.BulkActionJobs.Add(job);
         await db.SaveChangesAsync(ct);
@@ -67,8 +72,8 @@ public sealed class BulkActionStore(ImportDbContext db)
     {
         var now = DateTimeOffset.UtcNow;
         var scheduled = job.ScheduledAt is not null;
-        var previewStatus = job.IsReactivation ? ReactivationPreview : "Preview";
-        var nextStatus = (job.IsReactivation, scheduled) switch
+        var previewStatus = job.IsUpdate ? UpdatePreview : job.IsReactivation ? ReactivationPreview : "Preview";
+        var nextStatus = job.IsUpdate ? UpdateQueued : (job.IsReactivation, scheduled) switch
         {
             (true, true) => ReactivationScheduled,
             (true, false) => ReactivationQueued,
@@ -92,6 +97,7 @@ public sealed class BulkActionStore(ImportDbContext db)
                 (true, BulkOperation.Delete) => "ScheduledBulkDeleteConfirmed",
                 (true, BulkOperation.Deactivate) => "ScheduledBulkDeactivationConfirmed",
                 (false, BulkOperation.Delete) => "BulkDeleteConfirmed",
+                (false, BulkOperation.Update) => "BulkUpdateConfirmed",
                 _ => "BulkDeactivationConfirmed"
             },
             JobId = job.Id, At = now });
@@ -130,8 +136,8 @@ public sealed class BulkActionStore(ImportDbContext db)
         var stale = now.AddMinutes(-15);
         var staleJobs = await db.BulkActionJobs.AsNoTracking()
             .Where(x => ((x.Status == "Queued" || x.Status == "Scheduled" || x.Status == ReactivationQueued ||
-                          x.Status == ReactivationScheduled) && x.ExpiresAt <= now) ||
-                ((x.Status == "Running" || x.Status == ReactivationRunning) && x.ClaimedAt <= stale))
+                          x.Status == ReactivationScheduled || x.Status == UpdateQueued) && x.ExpiresAt <= now) ||
+                ((x.Status == "Running" || x.Status == ReactivationRunning || x.Status == UpdateRunning) && x.ClaimedAt <= stale))
             .OrderBy(x => x.CreatedAt).Take(25).ToListAsync(ct);
         foreach (var expired in staleJobs)
         {
@@ -140,6 +146,7 @@ public sealed class BulkActionStore(ImportDbContext db)
                 "Deleting" => WithOutcome(x, "NeedsReview", "delete_outcome_unknown"),
                 "Deactivating" => WithOutcome(x, "NeedsReview", "deactivation_outcome_unknown"),
                 "Reactivating" => WithOutcome(x, "NeedsReview", "reactivation_outcome_unknown"),
+                "Updating" => WithOutcome(x, "NeedsReview", "update_outcome_unknown"),
                 "Pending" => WithOutcome(x, "Skipped", "execution_expired"),
                 _ => x
             }).ToArray();
@@ -148,19 +155,20 @@ public sealed class BulkActionStore(ImportDbContext db)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, status).SetProperty(x => x.CompletedAt, now)
                     .SetProperty(x => x.CandidatesJson, JsonSerializer.Serialize(rows, (JsonSerializerOptions?)null)), ct);
         }
-        await db.BulkActionJobs.Where(x => (x.Status == "Preview" || x.Status == ReactivationPreview) && x.ExpiresAt <= now.AddDays(-1)).ExecuteDeleteAsync(ct);
+        await db.BulkActionJobs.Where(x => (x.Status == "Preview" || x.Status == ReactivationPreview || x.Status == UpdatePreview) && x.ExpiresAt <= now.AddDays(-1)).ExecuteDeleteAsync(ct);
 
         now = DateTimeOffset.UtcNow;
         var ready = db.BulkActionJobs.Where(x => x.ExpiresAt > now &&
-            ((x.IsReactivation && ((x.Status == ReactivationQueued && x.ScheduledAt == null) ||
+            ((x.IsUpdate && x.Status == UpdateQueued && x.ScheduledAt == null) ||
+             (x.IsReactivation && ((x.Status == ReactivationQueued && x.ScheduledAt == null) ||
                                    (x.Status == ReactivationScheduled && x.ScheduledAt <= now))) ||
-             (!x.IsReactivation && (x.Status == "Queued" || (x.Status == "Scheduled" && x.ScheduledAt <= now)))));
+             (!x.IsUpdate && !x.IsReactivation && (x.Status == "Queued" || (x.Status == "Scheduled" && x.ScheduledAt <= now)))));
         var next = await ready.AsNoTracking()
             .OrderBy(x => x.ConfirmedAt).FirstOrDefaultAsync(ct);
         if (next is null) return null;
         now = DateTimeOffset.UtcNow;
         var claimed = await ready.Where(x => x.Id == next.Id)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, next.IsReactivation ? ReactivationRunning : "Running")
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, next.IsUpdate ? UpdateRunning : next.IsReactivation ? ReactivationRunning : "Running")
                 .SetProperty(x => x.ClaimedAt, now), ct);
         return claimed == 1 ? next : null;
     }
@@ -170,7 +178,7 @@ public sealed class BulkActionStore(ImportDbContext db)
         var now = DateTimeOffset.UtcNow;
         var stale = now.AddMinutes(-15);
         var json = JsonSerializer.Serialize(rows);
-        var count = await db.BulkActionJobs.Where(x => x.Id == id && (x.Status == "Running" || x.Status == ReactivationRunning) && x.ClaimedAt > stale)
+        var count = await db.BulkActionJobs.Where(x => x.Id == id && (x.Status == "Running" || x.Status == ReactivationRunning || x.Status == UpdateRunning) && x.ClaimedAt > stale)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.CandidatesJson, json)
                 .SetProperty(x => x.Status, x => complete ? "Completed" : x.Status)
                 .SetProperty(x => x.CompletedAt, complete ? now : (DateTimeOffset?)null), ct);

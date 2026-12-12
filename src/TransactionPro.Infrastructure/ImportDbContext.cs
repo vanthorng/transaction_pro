@@ -230,6 +230,8 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<BulkActionJob>().HasIndex(x => x.OrganizationId);
         modelBuilder.Entity<BulkActionJob>().HasIndex(x => new { x.OrganizationId, x.RealmId, x.ConfirmedAt }, "IX_BulkActionJobs_ReactivationHistory")
             .HasFilter("\"IsReactivation\" AND \"ConfirmedAt\" IS NOT NULL");
+        modelBuilder.Entity<BulkActionJob>().HasIndex(x => new { x.OrganizationId, x.RealmId, x.ConfirmedAt }, "IX_BulkActionJobs_UpdateHistory")
+            .HasFilter("\"IsUpdate\" AND \"ConfirmedAt\" IS NOT NULL");
         modelBuilder.Entity<BulkActionJob>().HasIndex(x => new { x.OrganizationId, x.RealmId, x.ConfirmedAt })
             .HasFilter("\"ScheduledAt\" IS NOT NULL AND \"ConfirmedAt\" IS NOT NULL");
         modelBuilder.Entity<Organization>().HasKey(x => x.Id);

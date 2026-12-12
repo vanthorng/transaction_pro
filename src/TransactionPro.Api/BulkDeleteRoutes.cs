@@ -2,7 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using TransactionPro.Application;
 using TransactionPro.Infrastructure;
 
-public static class BulkDeleteRoutes
+public static partial class BulkDeleteRoutes
 {
     public static void MapBulkDeleteRoutes(this WebApplication app)
     {
@@ -73,9 +73,10 @@ public static class BulkDeleteRoutes
                 (x.ScheduledAt != null) == scheduled && x.ConfirmedAt != null);
             query = operation switch
             {
-                BulkOperation.Delete => query.Where(x => !x.IsReactivation && (x.Entity == BulkEntity.Invoice || x.Entity == BulkEntity.Bill)),
+                BulkOperation.Delete => query.Where(x => !x.IsUpdate && !x.IsReactivation && (x.Entity == BulkEntity.Invoice || x.Entity == BulkEntity.Bill)),
                 BulkOperation.Deactivate => query.Where(x => !x.IsReactivation && (x.Entity == BulkEntity.Customer || x.Entity == BulkEntity.Vendor ||
                     x.Entity == BulkEntity.Item || x.Entity == BulkEntity.Account)),
+                BulkOperation.Update => query.Where(x => x.IsUpdate),
                 _ => query.Where(x => x.IsReactivation)
             };
             var jobs = await query
@@ -191,7 +192,8 @@ public static class BulkDeleteRoutes
 
     private static string ActionName(BulkOperation operation) => operation switch
     {
-        BulkOperation.Delete => "deletion", BulkOperation.Deactivate => "deactivation", _ => "reactivation"
+        BulkOperation.Delete => "deletion", BulkOperation.Deactivate => "deactivation",
+        BulkOperation.Update => "update", _ => "reactivation"
     };
 
     private static void MapJobEndpoints(RouteGroupBuilder group, string path, BulkOperation operation, bool scheduled = false)
@@ -201,6 +203,7 @@ public static class BulkDeleteRoutes
         {
             BulkOperation.Delete => BulkDelete.ConfirmationPhrase,
             BulkOperation.Deactivate => BulkDeactivation.ConfirmationPhrase,
+            BulkOperation.Update => BulkUpdate.ConfirmationPhrase,
             _ => BulkReactivation.ConfirmationPhrase
         };
         group.MapPost("/{jobId:guid}/confirm", async (Guid jobId, DeleteConfirmRequest request, RequestTenant tenant,
@@ -208,7 +211,8 @@ public static class BulkDeleteRoutes
         {
             if (tenant.UserId is not { } userId || !tenant.CanManageCompanies) return Results.Forbid();
             if (request.Confirmation != phrase) return Results.BadRequest(new { error = "confirmation_required" });
-            if (!BulkAction.TryValidateIds(request.Ids)) return InvalidSelection(operation == BulkOperation.Delete);
+            if (!BulkAction.TryValidateIds(request.Ids))
+                return Results.BadRequest(new { error = "Provide 1 to 25 unique numeric QuickBooks IDs as strings" });
             var job = await store.FindAsync(tenant.OrganizationId, jobId, ct);
             if (!Matches(job, operation, scheduled) || job.UserId != userId || job.RealmId != request.RealmId ||
                 !await tenant.CanUseCompanyAsync(db, job.RealmId, ct))

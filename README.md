@@ -200,6 +200,24 @@ An organization owner or admin with an active trial can schedule a one-time reac
 
 The worker applies the same eligibility checks as immediate reactivation and rechecks access and the QuickBooks version before updating each record. A run expires if it cannot start within 15 minutes of its scheduled time. Review records reported as `NeedsReview` directly in QuickBooks.
 
+### Bulk update QBO invoices and bills
+
+Use an organization owner or admin session with an active trial and a connected QuickBooks company. Take the QuickBooks `Id` from the Invoice or Bill export. Each request accepts one entity type, up to 25 rows, and a CSV or XLSX file up to 10 MB.
+
+```csv
+Id,DueDate,PrivateNote
+221,2027-01-31,Revised due date agreed with the customer
+222,,Follow up next week
+```
+
+Use `Id` and at least one of `DueDate` or `PrivateNote`. Use `YYYY-MM-DD` for dates or native date cells in Excel. A blank value keeps the current value. Remove other columns before uploading.
+
+1. Send `POST /api/updates/preview` as multipart form data with `realmId`, `entity` (`Invoice` or `Bill`), and `file`. For a workbook with multiple sheets, include `sheetName`. Send your bearer token and `X-Organization-Id`. Review the before-and-after values and any blocked rows.
+2. Within 15 minutes, send `POST /api/updates/{jobId}/confirm` as the same user. Select eligible IDs with a body such as `{"realmId":"<id>","ids":["221"],"confirmation":"UPDATE"}`. Repeating the same selection returns the existing job.
+3. List confirmed runs with `GET /api/updates/runs?realmId=<id>`, or read per-row outcomes with `GET /api/updates/{jobId}`. The history supports `limit` and `offset` and returns `nextOffset` when another page is available.
+
+The worker rechecks access and the QuickBooks record version before each sparse update. A record changed since preview is skipped. For a `NeedsReview` outcome, check QuickBooks before starting another run. [Invoice reference](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/invoice) · [Bill reference](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/bill)
+
 ### Schedule QBO imports
 
 Use an organization owner or admin session with an active trial and a connected QuickBooks company. Include the bearer token and `X-Organization-Id` header. Clients supply files through the API, one pending upload per schedule.

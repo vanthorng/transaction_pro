@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 namespace TransactionPro.Application;
 
 public enum BulkEntity { Invoice = 0, Bill = 1, Customer = 2, Vendor = 3, Item = 4, Account = 5 }
-public enum BulkOperation { Delete, Deactivate, Reactivate }
+public enum BulkOperation { Delete, Deactivate, Reactivate, Update }
 
 public sealed record DeleteTransaction(string Id, string SyncToken, string? DocumentNumber,
     DateOnly? Date, string? Payee, decimal? Total, decimal? Balance, string? Currency, bool HasLinks);
@@ -11,6 +11,8 @@ public sealed record DeleteTransaction(string Id, string SyncToken, string? Docu
 public sealed record BulkRow(string Id, string? DocumentNumber, DateOnly? Date, string? Payee,
     decimal? Total, decimal? Balance, string? Currency, string Status, string? Code)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? SourceRow { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public BulkUpdateChanges? Changes { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Name { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Active { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Type { get; init; }
