@@ -22,6 +22,8 @@ public sealed class ExportApiTests
     [InlineData("Item", "Sku", "A-100")]
     [InlineData("Account", "AccountNumber", "1100")]
     [InlineData("Bill", "VendorId", "42")]
+    [InlineData("SalesReceipt", "DepositToAccountId", "12")]
+    [InlineData("CreditMemo", "Balance", "8.25")]
     public async Task OwnerCanPreviewAndDownloadSelectedFields(string entity, string field, string expected)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
@@ -43,14 +45,27 @@ public sealed class ExportApiTests
         }
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
         using (var trial = await client.PostAsync("/api/subscriptions/trial", null)) trial.EnsureSuccessStatusCode();
-        var from = entity == "Bill" ? "2026-11-01" : null;
-        var request = new { realmId = "export-realm", entity, fields = new[] { field, "Id" }, from };
+        var dateFilters = entity is "Bill" or "SalesReceipt" or "CreditMemo";
+        var from = dateFilters ? "2026-11-01" : null;
+        var to = dateFilters ? "2026-11-30" : null;
+        var request = new { realmId = "export-realm", entity, fields = new[] { field, "Id" }, from, to };
+        using var capabilities = await client.GetFromJsonAsync<JsonDocument>($"/api/exports/capabilities/{entity.ToLowerInvariant()}");
+        Assert.NotNull(capabilities);
+        Assert.Equal(entity, capabilities.RootElement.GetProperty("entity").GetString());
+        Assert.Equal(dateFilters, capabilities.RootElement.GetProperty("supportsTransactionDate").GetBoolean());
+        Assert.Contains(capabilities.RootElement.GetProperty("fields").EnumerateArray(), value => value.GetString() == field);
         using var preview = await client.PostAsJsonAsync("/api/exports/preview", request);
         preview.EnsureSuccessStatusCode();
         using var previewBody = JsonDocument.Parse(await preview.Content.ReadAsStringAsync());
         var projected = previewBody.RootElement.GetProperty("rows")[0];
         Assert.Equal(new[] { field, "Id" }, projected.EnumerateObject().Select(x => x.Name));
-        if (entity != "Bill")
+        Assert.Equal(expected.Trim('"'), projected.GetProperty(field).GetString());
+        if (dateFilters)
+        {
+            using var reversed = await client.PostAsJsonAsync("/api/exports/preview", request with { from = to, to = from });
+            Assert.Equal(HttpStatusCode.BadRequest, reversed.StatusCode);
+        }
+        else
         {
             using var invalid = await client.PostAsJsonAsync("/api/exports/preview", request with { from = "2026-11-01" });
             Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
@@ -205,6 +220,10 @@ public sealed class ExportApiTests
             Task.FromResult<IReadOnlyList<IReadOnlyDictionary<string, string>>>([
                 new Dictionary<string, string> { ["Id"] = "7", ["DisplayName"] = "Acme, Inc",
                     ["CompanyName"] = "Supply Co", ["Sku"] = "A-100", ["AccountNumber"] = "1100", ["VendorId"] = "42",
+                    ["DepositToAccountId"] = spec.Entity == "SalesReceipt" &&
+                        from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "12" : "",
+                    ["Balance"] = spec.Entity == "CreditMemo" &&
+                        from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "8.25" : "",
                     ["DocNumber"] = from is DateOnly start && to is DateOnly end && end.DayNumber - start.DayNumber == 5
                         ? "scheduled-bill-window" : "no-window" }
             ]);

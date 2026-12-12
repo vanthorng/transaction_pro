@@ -55,7 +55,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | Operation | Supported now |
 | --- | --- |
 | Import | Invoice, Bill, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. Invoice and Bill support US and Non-US templates. |
-| Export | Invoice, Customer, Bill, Vendor, Item, and Account CSV with selected fields. Invoice and Bill support transaction date filters. |
+| Export | Invoice, Bill, Sales Receipt, Credit Memo, Customer, Vendor, Item, and Account CSV with selected fields. All four transaction types support transaction date filters. |
 | Delete | Immediate and one-time scheduled Invoice and Bill bulk deletion by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
@@ -65,7 +65,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | Trial | 30 days from activation, one company, unlimited monthly records, status endpoint |
 | Paid plans | Essentials, Growth, Premium catalog and monthly or annual pending selections |
 
-Each export has a 50,000-row technical ceiling. Invoice and Bill exports can use a narrower date range if the endpoint returns `422 export_row_limit`. Export artifacts remain downloadable for seven days and export metadata is retained for 90 days. Paid plan choices are pending until billing is implemented. Use `PUT /api/subscriptions/selection` with `{"planKey":"growth","interval":"Annual"}` to record interest, or `DELETE /api/subscriptions/selection` to withdraw it.
+Each export has a 50,000-row technical ceiling. Transaction exports can use a narrower date range if the endpoint returns `422 export_row_limit`. Export artifacts remain downloadable for seven days and export metadata is retained for 90 days. Paid plan choices are pending until billing is implemented. Use `PUT /api/subscriptions/selection` with `{"planKey":"growth","interval":"Annual"}` to record interest, or `DELETE /api/subscriptions/selection` to withdraw it.
 
 ### Phase 2 export example
 
@@ -82,6 +82,24 @@ Use `GET /api/exports/capabilities/Bill` to discover fields and whether a date f
 ```
 
 Dates are inclusive and filter on QBO's transaction date. For scheduled Invoice and Bill exports, `lookbackDays` selects a start date that many days before the run date in the schedule's timezone. The end date is the run date. Vendor, Item, and Account include active and inactive records. These exports contain one row per record, with transaction totals recorded at the header level.
+
+### Export QBO sales receipts and credit memos
+
+Use `GET /api/exports/capabilities/SalesReceipt` or `GET /api/exports/capabilities/CreditMemo` to see available fields. Both exports include one row per document. Sales Receipts include `DepositToAccountId`, and Credit Memos include `Balance` when QuickBooks returns it.
+
+Send the same JSON body to `POST /api/exports/preview` or `POST /api/exports` with your bearer token and `X-Organization-Id`. Use `CreditMemo` as the entity to export credit memos.
+
+```json
+{
+  "realmId": "<connected QBO company ID>",
+  "entity": "SalesReceipt",
+  "fields": ["DocNumber", "TxnDate", "CustomerId", "TotalAmt", "Currency"],
+  "from": "2026-12-01",
+  "to": "2026-12-31"
+}
+```
+
+The dates are inclusive and filter on the QuickBooks transaction date. Either bound can be omitted. Download the resulting CSV from `GET /api/exports/{jobId}/download`. If no transactions match, the CSV contains the selected column headers.
 
 ### Import QBO bills
 

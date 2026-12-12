@@ -7,13 +7,15 @@ public sealed record ExportSpec(string Entity, IReadOnlyList<string> Fields)
         ["Invoice"] = ["Id", "DocNumber", "TxnDate", "CustomerId", "TotalAmt"],
         ["Customer"] = ["Id", "DisplayName", "PrimaryEmail", "Active"],
         ["Bill"] = ["Id", "DocNumber", "TxnDate", "DueDate", "VendorId", "TotalAmt", "Balance", "Currency"],
+        ["SalesReceipt"] = ["Id", "DocNumber", "TxnDate", "CustomerId", "TotalAmt", "Currency", "DepositToAccountId"],
+        ["CreditMemo"] = ["Id", "DocNumber", "TxnDate", "CustomerId", "TotalAmt", "Currency", "Balance"],
         ["Vendor"] = ["Id", "DisplayName", "CompanyName", "PrimaryEmail", "Active"],
         ["Item"] = ["Id", "Name", "Sku", "Type", "UnitPrice", "IncomeAccountId", "Active"],
         ["Account"] = ["Id", "Name", "FullyQualifiedName", "AccountType", "AccountSubType", "AccountNumber", "Active"]
     };
 
     public static IReadOnlyDictionary<string, string[]> Supported => Allowed;
-    public bool SupportsTransactionDate => Entity is "Invoice" or "Bill";
+    public bool SupportsTransactionDate => Entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo";
 
     public bool AcceptsDateRange(DateOnly? from, DateOnly? to) =>
         (SupportsTransactionDate || (from is null && to is null)) &&

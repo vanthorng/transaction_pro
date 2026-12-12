@@ -6,16 +6,22 @@ public sealed class ExportSpecTests
 {
     [Theory]
     [InlineData("bill", "Bill", "VendorId", true)]
+    [InlineData("salesreceipt", "SalesReceipt", "DepositToAccountId", true)]
+    [InlineData("creditmemo", "CreditMemo", "Balance", true)]
     [InlineData("vendor", "Vendor", "PrimaryEmail", false)]
     [InlineData("item", "Item", "IncomeAccountId", false)]
     [InlineData("account", "Account", "AccountType", false)]
-    public void PayablesAndReferenceEntitiesExposeCanonicalFields(string input, string entity, string field, bool dateFilter)
+    public void EntitiesExposeCanonicalFieldsAndDateFilteringSupport(string input, string entity, string field, bool dateFilter)
     {
         Assert.True(ExportSpec.TryCreate(input, [field.ToLowerInvariant()], out var spec));
         Assert.Equal(entity, spec!.Entity);
         Assert.Equal([field], spec.Fields);
         Assert.Equal(dateFilter, spec.AcceptsDateRange(new DateOnly(2026, 1, 1), null));
         Assert.True(spec.AcceptsDateRange(null, null));
+        var day = new DateOnly(2026, 1, 1);
+        Assert.Equal(dateFilter, spec.AcceptsDateRange(null, day));
+        Assert.Equal(dateFilter, spec.AcceptsDateRange(day, day));
+        Assert.False(spec.AcceptsDateRange(day.AddDays(1), day));
     }
 
     [Fact]
@@ -23,6 +29,8 @@ public sealed class ExportSpecTests
     {
         Assert.False(ExportSpec.TryCreate("Payment", ["Id"], out _));
         Assert.False(ExportSpec.TryCreate("Invoice", ["PasswordHash"], out _));
+        Assert.False(ExportSpec.TryCreate("CreditMemo", ["DepositToAccountId"], out _));
+        Assert.False(ExportSpec.TryCreate("SalesReceipt", ["CreditCardPayment"], out _));
         Assert.True(ExportSpec.TryCreate("Invoice", ["Id", "DocNumber"], out var spec));
         Assert.Equal(["Id", "DocNumber"], spec!.Fields);
     }

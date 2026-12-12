@@ -38,6 +38,10 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
                 ("Id", bill.Id), ("DocNumber", bill.DocNumber), ("TxnDate", Date(bill.TxnDate)), ("DueDate", Date(bill.DueDate)),
                 ("VendorId", bill.VendorRef?.Value), ("TotalAmt", bill.TotalAmtSpecified ? Number(bill.TotalAmt) : null),
                 ("Balance", bill.BalanceSpecified ? Number(bill.Balance) : null), ("Currency", bill.CurrencyRef?.Value)), ct),
+            "SalesReceipt" => ReadAsync<SalesReceipt>(context, "SalesReceipt", TransactionDateFilter(from, to), receipt =>
+                SalesRow(receipt, ("DepositToAccountId", receipt.DepositToAccountRef?.Value)), ct),
+            "CreditMemo" => ReadAsync<CreditMemo>(context, "CreditMemo", TransactionDateFilter(from, to), memo =>
+                SalesRow(memo, ("Balance", memo.BalanceSpecified ? Number(memo.Balance) : null)), ct),
             "Vendor" => ReadAsync<Vendor>(context, "Vendor", AllActiveStatuses, vendor => Row(
                 ("Id", vendor.Id), ("DisplayName", vendor.DisplayName), ("CompanyName", vendor.CompanyName),
                 ("PrimaryEmail", vendor.PrimaryEmailAddr?.Address), ("Active", vendor.Active.ToString())), ct),
@@ -84,6 +88,11 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
         if (to is DateOnly end) conditions.Add(FormattableString.Invariant($"TxnDate <= '{end:yyyy-MM-dd}'"));
         return conditions.Count == 0 ? "" : " where " + string.Join(" and ", conditions);
     }
+
+    private static IReadOnlyDictionary<string, string> SalesRow(SalesTransaction document, (string Field, string? Value) extra) =>
+        Row(("Id", document.Id), ("DocNumber", document.DocNumber), ("TxnDate", document.TxnDateSpecified ? Date(document.TxnDate) : null),
+            ("CustomerId", document.CustomerRef?.Value), ("TotalAmt", document.TotalAmtSpecified ? Number(document.TotalAmt) : null),
+            ("Currency", document.CurrencyRef?.Value), extra);
 
     private static string? Date(DateTime value) =>
         value == default ? null : value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);

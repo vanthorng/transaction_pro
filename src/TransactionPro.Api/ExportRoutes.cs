@@ -27,7 +27,8 @@ public static class ExportRoutes
             var fields = spec!.Fields;
             return Results.Ok(new { fields, totalRows = rows.Count, rows = rows.Take(25).Select(row =>
                 fields.ToDictionary(field => field, field => row.TryGetValue(field, out var value) ? value : "")) });
-        }).WithSummary("Preview up to 25 rows of a QBO export");
+        }).WithSummary("Preview up to 25 rows of a QBO export")
+            .WithDescription("Invoice, Bill, SalesReceipt, and CreditMemo accept inclusive from and to filters on the QuickBooks transaction date.");
         group.MapPost("/", async (ExportRequest request, RequestTenant tenant, ImportDbContext db,
             ExportWorkflow workflow, CancellationToken ct) =>
         {
