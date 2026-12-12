@@ -14,10 +14,11 @@ public static class ImportScheduleMapping
     public static string? NormalizeEntity(string? entity) => entity?.ToUpperInvariant() switch
     {
         "INVOICE" => "Invoice", "BILL" => "Bill", "CUSTOMER" => "Customer", "VENDOR" => "Vendor",
-        "ITEM" => "Item", "ACCOUNT" => "Account", _ => null
+        "ITEM" => "Item", "ACCOUNT" => "Account", "SALESRECEIPT" => "SalesReceipt", "CREDITMEMO" => "CreditMemo",
+        _ => null
     };
 
-    public static bool RequiresRegion(string entity) => entity is "Invoice" or "Bill";
+    public static bool RequiresRegion(string entity) => entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo";
 
     public static int RowLimit(string entity) => RequiresRegion(entity) ? MaxRows : MaxListRows;
 
@@ -28,6 +29,8 @@ public static class ImportScheduleMapping
         {
             "Invoice" => (InvoiceMap.SupportedFields, ["RefNumber", "Customer", "TxnDate", "LineItem"]),
             "Bill" => (PreviewBills.SupportedFields, ["RefNumber", "Vendor", "TxnDate"]),
+            "SalesReceipt" or "CreditMemo" => (PreviewSalesDocuments.SupportedFields(Enum.Parse<SalesDocumentEntity>(entity)),
+                PreviewSalesDocuments.RequiredFields),
             "Customer" => (PreviewContacts.SupportedFields(ContactEntity.Customer), []),
             "Vendor" => (PreviewContacts.SupportedFields(ContactEntity.Vendor), []),
             "Item" => (PreviewCatalog.SupportedFields(CatalogEntity.Item), ["Name", "Type", "IncomeAccount"]),
@@ -42,6 +45,9 @@ public static class ImportScheduleMapping
         }
         if (schema.Required.Any(x => !result.ContainsKey(x)))
             throw new InvalidDataException($"Mapping must include {string.Join(", ", schema.Required)}");
+        if (entity is "SalesReceipt" or "CreditMemo" && !result.ContainsKey("LineAmount") &&
+            !(result.ContainsKey("LineQty") && result.ContainsKey("LineUnitPrice")))
+            throw new InvalidDataException("Mapping must include LineAmount or both LineQty and LineUnitPrice");
         if (entity is "Customer" or "Vendor" && !PreviewContacts.NameFields.Any(result.ContainsKey))
             throw new InvalidDataException("Mapping must include a display name, company name, or person name field");
         if (result.Values.Distinct(StringComparer.OrdinalIgnoreCase).Count() != result.Count)

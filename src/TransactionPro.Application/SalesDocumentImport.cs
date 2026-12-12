@@ -50,15 +50,29 @@ public sealed class PreviewSalesDocuments(ITabularReader reader, IQboGateway qbo
     public const int MaxBytes = 10 * 1024 * 1024;
     public const int MaxRows = 5_000;
     public const int MaxDocuments = 500;
+    internal static readonly string[] RequiredFields = ["RefNumber", "Customer", "TxnDate", "LineItem"];
+    private static readonly IReadOnlySet<string> CreditMemoFields =
+        new HashSet<string>(InvoiceMap.SupportedFields.Append("PrivateNote"), StringComparer.OrdinalIgnoreCase);
+    private static readonly IReadOnlySet<string> SalesReceiptFields =
+        new HashSet<string>(CreditMemoFields.Append("DepositToAccount"), StringComparer.OrdinalIgnoreCase);
+
+    internal static IReadOnlySet<string> SupportedFields(SalesDocumentEntity entity) => entity switch
+    {
+        SalesDocumentEntity.SalesReceipt => SalesReceiptFields,
+        SalesDocumentEntity.CreditMemo => CreditMemoFields,
+        _ => throw new ArgumentOutOfRangeException(nameof(entity))
+    };
 
     public async Task<SalesDocumentPreview> ExecuteAsync(string operatorId, string realmId, Region region,
-        SalesDocumentEntity entity, string fileName, Stream file, string? sheetName, CancellationToken ct)
+        SalesDocumentEntity entity, string fileName, Stream file, string? sheetName, CancellationToken ct, string? mappingJson = null)
     {
         using var buffer = new MemoryStream();
         await file.CopyToAsync(buffer, ct);
         var hash = Convert.ToHexString(SHA256.HashData(buffer.GetBuffer().AsSpan(0, (int)buffer.Length)));
         buffer.Position = 0;
         var tabular = reader.Read(buffer, fileName, sheetName, MaxRows);
+        if (mappingJson is not null)
+            tabular = ImportScheduleMapping.Apply(entity.ToString(), tabular, mappingJson);
         ValidateLayout(tabular, entity);
         var rowsByRef = tabular.Rows.ToLookup(row => row.Get("RefNumber"), StringComparer.OrdinalIgnoreCase);
         if (rowsByRef.Count > MaxDocuments) throw new InvalidDataException($"Upload up to {MaxDocuments} documents per file.");
@@ -161,11 +175,10 @@ public sealed class PreviewSalesDocuments(ITabularReader reader, IQboGateway qbo
     {
         if (document.Rows.Count == 0) throw new InvalidDataException("The file contains no data rows.");
         var headers = document.Headers.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var required in new[] { "RefNumber", "Customer", "TxnDate", "LineItem" })
+        foreach (var required in RequiredFields)
             if (!headers.Contains(required)) throw new InvalidDataException($"Missing required column {required}.");
-        var unsupported = headers.Where(name => !InvoiceMap.SupportedFields.Contains(name) &&
-            !name.Equals("PrivateNote", StringComparison.OrdinalIgnoreCase) &&
-            !(entity == SalesDocumentEntity.SalesReceipt && name.Equals("DepositToAccount", StringComparison.OrdinalIgnoreCase)))
+        var supported = SupportedFields(entity);
+        var unsupported = headers.Where(name => !supported.Contains(name))
             .Where(name => document.Rows.Any(row => row.Get(name).Length > 0)).ToArray();
         if (unsupported.Length > 0)
             throw new InvalidDataException($"Remove unsupported populated columns: {string.Join(", ", unsupported)}.");

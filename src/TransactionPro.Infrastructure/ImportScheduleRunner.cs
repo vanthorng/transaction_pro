@@ -6,7 +6,7 @@ using TransactionPro.Domain;
 namespace TransactionPro.Infrastructure;
 
 public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices invoices, PreviewBills bills,
-    PreviewContacts contacts, PreviewCatalog catalog, ImportWorkflow imports)
+    PreviewContacts contacts, PreviewCatalog catalog, PreviewSalesDocuments sales, ImportWorkflow imports)
 {
     public async Task<bool> TickAsync(CancellationToken ct)
     {
@@ -134,6 +134,11 @@ public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices inv
                 var bill = await bills.ExecuteAsync(operatorId, realmId, Enum.Parse<Region>(schedule.Region), fileName, file,
                     run.SourceSheet, ct, schedule.MappingJson);
                 return new(bill.JobId, bill.PreviewVersion, bill.Bills.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
+            case "SalesReceipt" or "CreditMemo":
+                var salesDocument = await sales.ExecuteAsync(operatorId, realmId, Enum.Parse<Region>(schedule.Region),
+                    Enum.Parse<SalesDocumentEntity>(schedule.Entity), fileName, file, run.SourceSheet, ct, schedule.MappingJson);
+                return new(salesDocument.JobId, salesDocument.PreviewVersion,
+                    salesDocument.Documents.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
             case "Customer" or "Vendor":
                 var contact = await contacts.ExecuteAsync(operatorId, realmId, Enum.Parse<ContactEntity>(schedule.Entity), fileName,
                     file, run.SourceSheet, ignoreUnsupportedFields: false, ct, schedule.MappingJson);

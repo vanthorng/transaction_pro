@@ -5,6 +5,7 @@ using System.Text.Json;
 using ClosedXML.Excel;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Testcontainers.PostgreSql;
@@ -143,6 +144,139 @@ public sealed class SalesDocumentImportApiTests
             {
                 var status = await client.GetFromJsonAsync<JsonElement>(location, deadline.Token);
                 if (Field(status, "status") == "Completed") return status;
+                await Task.Delay(250, deadline.Token);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(SalesDocumentEntity.SalesReceipt, false, "US")]
+    [InlineData(SalesDocumentEntity.CreditMemo, true, "NonUS")]
+    public async Task ScheduleUsesSnapshottedMappingAndRecordsValidationAndImportOutcomes(SalesDocumentEntity entity, bool workbook, string region)
+    {
+        const string realm = "scheduled-sales-realm";
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var gateway = new FakeSales(region == "US" ? "USA" : "CA");
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host.ConfigureServices(services =>
+        {
+            services.RemoveAll<IQboGateway>().AddSingleton<IQboGateway>(gateway);
+            services.RemoveAll<ISalesDocumentGateway>().AddSingleton<ISalesDocumentGateway>(gateway);
+        }).UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        using var client = factory.CreateClient();
+        await IntuitTestSession.AuthorizeAsync(factory, client, "sales-scheduler@example.test");
+        using var created = await client.PostAsJsonAsync("/api/organizations", new { name = "Scheduled sales imports" });
+        created.EnsureSuccessStatusCode();
+        var orgId = (await ReadAsync(created)).GetProperty("id").GetGuid();
+        client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+        db.RealmConnections.Add(new RealmConnection { RealmId = realm, OrganizationId = orgId, OperatorId = orgId.ToString() });
+        await db.SaveChangesAsync();
+        using var trial = await client.PostAsync("/api/subscriptions/trial", null);
+        trial.EnsureSuccessStatusCode();
+
+        var fields = new Dictionary<string, string>
+        {
+            ["RefNumber"] = "Document", ["Customer"] = "Client", ["TxnDate"] = "Date",
+            ["LineItem"] = "Product", ["LineAmount"] = "Amount"
+        };
+        if (entity == SalesDocumentEntity.SalesReceipt) fields.Add("DepositToAccount", "Ledger");
+        else
+        {
+            fields.Add("LineTaxCode", "Tax");
+            fields.Add("AmountsInclTax", "Tax calculation");
+        }
+        var mapping = new MappingRequest(realm, "Scheduled sales template", fields, region, entity.ToString());
+        var unsupported = new Dictionary<string, string>(fields)
+        {
+            [entity == SalesDocumentEntity.SalesReceipt ? "ProcessPayment" : "DepositToAccount"] = "Unsupported"
+        };
+        using var disallowedMapping = await client.PostAsJsonAsync("/api/mappings", mapping with { Fields = unsupported });
+        Assert.Equal(HttpStatusCode.BadRequest, disallowedMapping.StatusCode);
+        using var wrongRegion = await client.PostAsJsonAsync("/api/mappings", mapping with { Region = "Any" });
+        Assert.Equal(HttpStatusCode.BadRequest, wrongRegion.StatusCode);
+        using var saved = await client.PostAsJsonAsync("/api/mappings", mapping);
+        saved.EnsureSuccessStatusCode();
+        var preset = (await ReadAsync(saved)).GetProperty("id").GetGuid();
+
+        var now = DateTimeOffset.UtcNow;
+        var create = new CreateImportScheduleRequest("Daily sales", realm, entity.ToString(), preset, "Daily", "UTC", now.AddHours(1));
+        using var wrongEntity = await client.PostAsJsonAsync("/api/import-schedules", create with { Entity = "Invoice" });
+        Assert.Equal(HttpStatusCode.NotFound, wrongEntity.StatusCode);
+        using var scheduled = await client.PostAsJsonAsync("/api/import-schedules", create);
+        Assert.Equal(HttpStatusCode.Created, scheduled.StatusCode);
+        var schedule = (await ReadAsync(scheduled)).GetProperty("id").GetGuid();
+        var root = $"/api/import-schedules/{schedule}";
+
+        // A schedule must continue to use the mapping captured when it was created.
+        await db.MappingPresets.Where(x => x.Id == preset).ExecuteUpdateAsync(s => s.SetProperty(x => x.FieldsJson, "{}"));
+
+        var headers = fields.Values.ToArray();
+        var good = entity == SalesDocumentEntity.SalesReceipt
+            ? new[] { "GOOD", "Acme", "2026-12-12", "Parts", "25", "Checking" }
+            : new[] { "GOOD", "Acme", "2026-12-12", "Parts", "25", "GST", "TaxExcluded" };
+        using var unmapped = MakeUpload(realm, region, workbook, [[..headers, "Card number"], [..good, "unmapped data"]]);
+        using var rejectedSource = await client.PutAsync(root + "/source", unmapped);
+        Assert.Equal(HttpStatusCode.BadRequest, rejectedSource.StatusCode);
+
+        var bad = (string[])good.Clone();
+        bad[0] = "BAD";
+        bad[1] = "Unknown";
+        using var mixed = MakeUpload(realm, region, workbook, [headers, good, bad]);
+        using var pending = await client.PutAsync(root + "/source", mixed);
+        pending.EnsureSuccessStatusCode();
+        Assert.Empty(gateway.Created);
+
+        await MakeDueAsync(now.AddMinutes(-3));
+        var failed = await AwaitRunAsync("ValidationFailed");
+        var failedId = failed.GetProperty("id").GetGuid();
+        var failure = await client.GetFromJsonAsync<JsonElement>($"{root}/runs/{failedId}");
+        var issue = Assert.Single(failure.GetProperty("validation").EnumerateArray());
+        Assert.Equal("BAD", Field(issue, "refNumber"));
+        AssertIssue(issue, "CUSTOMER_NOT_FOUND");
+        Assert.Empty(gateway.Created);
+
+        var failedJob = failed.GetProperty("importJobId").GetGuid();
+        var submitPath = entity == SalesDocumentEntity.SalesReceipt ? "sales-receipts" : "credit-memos";
+        using var manualSubmit = await client.PostAsJsonAsync($"/api/imports/{submitPath}/{failedJob}/submit",
+            new SubmitRequest(realm, 1, ["GOOD"]));
+        Assert.Equal(HttpStatusCode.BadRequest, manualSubmit.StatusCode);
+
+        using var valid = MakeUpload(realm, region, workbook, [headers, good]);
+        using var uploaded = await client.PutAsync(root + "/source", valid);
+        uploaded.EnsureSuccessStatusCode();
+        await MakeDueAsync(now.AddMinutes(-2));
+        var completed = await AwaitRunAsync("Completed");
+        Assert.Equal(1, completed.GetProperty("succeeded").GetInt32());
+        var job = await client.GetFromJsonAsync<JsonElement>(Field(completed, "jobUrl"));
+        Assert.Equal(entity.ToString(), Field(job, "entity"));
+        Assert.Contains("GOOD", await client.GetStringAsync(Field(completed, "resultsUrl")));
+        var written = Assert.Single(gateway.Created);
+        Assert.Equal(entity, written.Entity);
+        Assert.Equal(25m, Assert.Single(written.Document.Lines).Amount);
+        if (workbook) Assert.Equal("gst-1", Assert.Single(written.Document.Lines).TaxCode);
+        else Assert.Equal("bank-1", written.Document.DepositAccountId);
+
+        await MakeDueAsync(now.AddMinutes(-1));
+        await AwaitRunAsync("NoSource");
+        Assert.Single(gateway.Created);
+        Assert.False(await db.ImportScheduleRuns.AnyAsync(x => x.ScheduleId == schedule && x.SourceBytes != null));
+
+        async Task MakeDueAsync(DateTimeOffset at)
+        {
+            await db.ImportSchedules.Where(x => x.Id == schedule).ExecuteUpdateAsync(s => s.SetProperty(x => x.NextRunAt, at));
+        }
+
+        async Task<JsonElement> AwaitRunAsync(string status)
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            while (true)
+            {
+                var history = await client.GetFromJsonAsync<JsonElement>(root + "/runs", deadline.Token);
+                foreach (var run in history.GetProperty("runs").EnumerateArray())
+                    if (Field(run, "status") == status) return run;
                 await Task.Delay(250, deadline.Token);
             }
         }
