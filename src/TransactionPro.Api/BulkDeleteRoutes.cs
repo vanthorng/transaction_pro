@@ -6,11 +6,13 @@ public static partial class BulkDeleteRoutes
 {
     public static void MapBulkDeleteRoutes(this WebApplication app)
     {
-        var group = app.MapGroup("/api/deletes").RequireAuthorization().WithTags("Bulk deletion");
+        const string path = "/api/deletes";
+        var group = app.MapGroup(path).RequireAuthorization().WithTags("Bulk deletion");
         group.MapPost("/preview", (DeletePreviewRequest request, RequestTenant tenant, ImportDbContext db,
             IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct) => PreviewDeleteAsync(request, null, tenant, db, gateway, store, ct))
-            .WithSummary("Preview permanent deletion of selected QuickBooks invoices or bills");
-        MapJobEndpoints(group, "/api/deletes", BulkOperation.Delete);
+            .WithSummary("Preview permanent deletion of QuickBooks invoices, bills, sales receipts, or credit memos");
+        MapJobEndpoints(group, path, BulkOperation.Delete);
+        MapRunHistory(group, path, BulkOperation.Delete, scheduled: false);
     }
 
     public static void MapScheduledDeleteRoutes(this WebApplication app)
@@ -73,7 +75,9 @@ public static partial class BulkDeleteRoutes
                 (x.ScheduledAt != null) == scheduled && x.ConfirmedAt != null);
             query = operation switch
             {
-                BulkOperation.Delete => query.Where(x => !x.IsUpdate && !x.IsReactivation && (x.Entity == BulkEntity.Invoice || x.Entity == BulkEntity.Bill)),
+                BulkOperation.Delete => query.Where(x => !x.IsUpdate && !x.IsReactivation &&
+                    (x.Entity == BulkEntity.Invoice || x.Entity == BulkEntity.Bill ||
+                     (!scheduled && (x.Entity == BulkEntity.SalesReceipt || x.Entity == BulkEntity.CreditMemo)))),
                 BulkOperation.Deactivate => query.Where(x => !x.IsReactivation && (x.Entity == BulkEntity.Customer || x.Entity == BulkEntity.Vendor ||
                     x.Entity == BulkEntity.Item || x.Entity == BulkEntity.Account)),
                 BulkOperation.Update => query.Where(x => x.IsUpdate),
@@ -95,8 +99,17 @@ public static partial class BulkDeleteRoutes
         ImportDbContext db, IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct)
     {
         if (tenant.UserId is not Guid userId || !tenant.CanManageCompanies) return Results.Forbid();
-        var entity = request.Entity?.ToUpperInvariant() switch { "INVOICE" => BulkEntity.Invoice, "BILL" => BulkEntity.Bill, _ => (BulkEntity?)null };
-        if (entity is null || !BulkAction.TryValidateIds(request.Ids)) return InvalidSelection(deletion: true);
+        var scheduled = scheduledAt is not null;
+        var entity = request.Entity?.ToUpperInvariant() switch
+        {
+            "INVOICE" => BulkEntity.Invoice,
+            "BILL" => BulkEntity.Bill,
+            "SALESRECEIPT" when !scheduled => BulkEntity.SalesReceipt,
+            "CREDITMEMO" when !scheduled => BulkEntity.CreditMemo,
+            _ => (BulkEntity?)null
+        };
+        if (entity is null || !BulkAction.TryValidateIds(request.Ids))
+            return InvalidSelection(scheduled ? "Invoice or Bill" : "Invoice, Bill, SalesReceipt, or CreditMemo");
         if (!ValidScheduleTime(scheduledAt))
             return Results.BadRequest(new { error = "ScheduledAt must be a valid future time" });
         if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();
@@ -104,11 +117,13 @@ public static partial class BulkDeleteRoutes
         {
             var ids = request.Ids!;
             var records = (await gateway.ReadAsync(request.RealmId, entity.Value, ids, ct)).ToDictionary(x => x.Id);
-            var candidates = ids.Select(id => BulkDelete.Preview(id, records.GetValueOrDefault(id))).ToArray();
+            var candidates = ids.Select(id => BulkDelete.Preview(entity.Value, id, records.GetValueOrDefault(id))).ToArray();
             if (scheduledAt <= DateTimeOffset.UtcNow) return Results.Conflict(new { error = "scheduled_time_passed" });
             var job = await store.SavePreviewAsync(tenant.OrganizationId, userId, request.RealmId, entity.Value, candidates, ct, scheduledAt);
             return Results.Created(PathFor(scheduledAt is null ? "/api/deletes" : "/api/delete-schedules", job.Id), Response(job));
         }
+        catch (InvalidDataException)
+        { return Results.UnprocessableEntity(new { error = "qbo_validation_limit" }); }
         catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
         { return Results.Problem("Could not read transactions from QuickBooks Online.", statusCode: 502); }
     }
@@ -140,7 +155,7 @@ public static partial class BulkDeleteRoutes
     {
         if (tenant.UserId is not Guid userId || !tenant.CanManageCompanies) return Results.Forbid();
         var entity = ParseListEntity(request.Entity);
-        if (entity is null || !BulkAction.TryValidateIds(request.Ids)) return InvalidSelection(deletion: false);
+        if (entity is null || !BulkAction.TryValidateIds(request.Ids)) return InvalidSelection("Customer, Vendor, Item, or Account");
         if (!ValidScheduleTime(scheduledAt)) return Results.BadRequest(new { error = "ScheduledAt must be a valid future time" });
         if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();
         try
@@ -163,7 +178,7 @@ public static partial class BulkDeleteRoutes
     {
         if (tenant.UserId is not Guid userId || !tenant.CanManageCompanies) return Results.Forbid();
         var entity = ParseListEntity(request.Entity);
-        if (entity is null || !BulkAction.TryValidateIds(request.Ids)) return InvalidSelection(deletion: false);
+        if (entity is null || !BulkAction.TryValidateIds(request.Ids)) return InvalidSelection("Customer, Vendor, Item, or Account");
         if (!ValidScheduleTime(scheduledAt)) return Results.BadRequest(new { error = "ScheduledAt must be a valid future time" });
         if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();
         try
@@ -246,9 +261,9 @@ public static partial class BulkDeleteRoutes
 
     private static string PathFor(string path, Guid id) => $"{path}/{id}";
     private static IResult Accepted(string path, Guid id) => Results.Accepted(PathFor(path, id), new { jobId = id });
-    private static IResult InvalidSelection(bool deletion) => Results.BadRequest(new
+    private static IResult InvalidSelection(string entities) => Results.BadRequest(new
     {
-        error = $"Provide {(deletion ? "Invoice or Bill" : "Customer, Vendor, Item, or Account")} and 1 to 25 unique numeric QuickBooks IDs as strings"
+        error = $"Provide {entities} and 1 to 25 unique numeric QuickBooks IDs as strings"
     });
     private static IResult RepeatedConfirmation(string path, BulkActionJob job, HashSet<string> selectedIds) =>
         selectedIds.SetEquals(job.ReadCandidates().Select(x => x.Row.Id)) ? Accepted(path, job.Id)

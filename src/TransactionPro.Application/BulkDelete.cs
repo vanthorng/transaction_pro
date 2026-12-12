@@ -2,15 +2,17 @@ using System.Text.Json.Serialization;
 
 namespace TransactionPro.Application;
 
-public enum BulkEntity { Invoice = 0, Bill = 1, Customer = 2, Vendor = 3, Item = 4, Account = 5 }
+public enum BulkEntity { Invoice = 0, Bill = 1, Customer = 2, Vendor = 3, Item = 4, Account = 5, SalesReceipt = 6, CreditMemo = 7 }
 public enum BulkOperation { Delete, Deactivate, Reactivate, Update }
 
 public sealed record DeleteTransaction(string Id, string SyncToken, string? DocumentNumber,
-    DateOnly? Date, string? Payee, decimal? Total, decimal? Balance, string? Currency, bool HasLinks);
+    DateOnly? Date, string? Payee, decimal? Total, decimal? Balance, string? Currency, bool HasLinks,
+    string? ProtectionCode = null, string? DepositAccountId = null);
 
 public sealed record BulkRow(string Id, string? DocumentNumber, DateOnly? Date, string? Payee,
     decimal? Total, decimal? Balance, string? Currency, string Status, string? Code)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? DepositAccountId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? SourceRow { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public BulkUpdateChanges? Changes { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Name { get; init; }
@@ -31,7 +33,9 @@ public static class BulkAction
 {
     public const int Limit = 25;
 
-    public static bool IsDelete(BulkEntity entity) => entity is BulkEntity.Invoice or BulkEntity.Bill;
+    public static bool IsDelete(BulkEntity entity) => entity is BulkEntity.Invoice or BulkEntity.Bill || IsSalesDocument(entity);
+
+    public static bool IsSalesDocument(BulkEntity entity) => entity is BulkEntity.SalesReceipt or BulkEntity.CreditMemo;
 
     public static bool TryValidateIds(string[]? ids) => ids is { Length: > 0 and <= Limit } &&
         ids.All(id => id is { Length: > 0 and <= 32 } && id.All(char.IsAsciiDigit)) &&
@@ -42,19 +46,29 @@ public static class BulkDelete
 {
     public const string ConfirmationPhrase = "DELETE";
 
-    public static BulkCandidate Preview(string id, DeleteTransaction? transaction)
+    public static BulkCandidate Preview(BulkEntity entity, string id, DeleteTransaction? transaction)
     {
-        var issue = EligibilityIssue(transaction);
-        return new(new(id, transaction?.DocumentNumber, transaction?.Date, transaction?.Payee, transaction?.Total,
-            transaction?.Balance, transaction?.Currency, issue is null ? "Eligible" : "Blocked", issue), transaction?.SyncToken);
+        var issue = EligibilityIssue(entity, transaction);
+        var row = new BulkRow(id, transaction?.DocumentNumber, transaction?.Date, transaction?.Payee, transaction?.Total,
+            transaction?.Balance, transaction?.Currency, issue is null ? "Eligible" : "Blocked", issue)
+        {
+            DepositAccountId = transaction?.DepositAccountId
+        };
+        return new(row, transaction?.SyncToken);
     }
 
-    public static string? EligibilityIssue(DeleteTransaction? transaction)
+    public static string? EligibilityIssue(BulkEntity entity, DeleteTransaction? transaction)
     {
         if (transaction is null) return "not_found";
         if (transaction.HasLinks) return "linked_transaction";
-        if (string.IsNullOrEmpty(transaction.SyncToken) || transaction.Total is null || transaction.Balance is null)
+        if (transaction.ProtectionCode is { } protection) return protection;
+        if (string.IsNullOrEmpty(transaction.SyncToken) || transaction.Total is null)
             return "incomplete_transaction";
+
+        // A sales receipt records the sale and its payment together, so a zero balance is normal.
+        if (entity == BulkEntity.SalesReceipt && transaction.Balance is null or 0m) return null;
+
+        if (transaction.Balance is null) return "incomplete_transaction";
         return transaction.Balance != transaction.Total ? "applied_payment_or_credit" : null;
     }
 }

@@ -18,6 +18,8 @@ public sealed class BulkDeleteApiTests
     [Theory]
     [InlineData(BulkEntity.Invoice)]
     [InlineData(BulkEntity.Bill)]
+    [InlineData(BulkEntity.SalesReceipt)]
+    [InlineData(BulkEntity.CreditMemo)]
     public async Task RequiresScopedConfirmationAndOnlyDeletesUnchangedEligibleRecords(BulkEntity entity)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
@@ -50,7 +52,17 @@ public sealed class BulkDeleteApiTests
         using var trial = await owner.PostAsync("/api/subscriptions/trial", null);
         trial.EnsureSuccessStatusCode();
 
-        var request = new DeletePreviewRequest(realm, entity.ToString(), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+        var receipt = entity == BulkEntity.SalesReceipt;
+        var salesDocument = BulkAction.IsSalesDocument(entity);
+        var historyUrl = $"/api/deletes/runs?realmId={realm}";
+        var request = new DeletePreviewRequest(realm, entity.ToString(),
+            receipt ? ["1", "2", "3", "4", "5", "6", "7", "8", "10", "11", "12"] : ["1", "2", "3", "4", "5", "6", "7", "8"]);
+        if (salesDocument)
+        {
+            using var scheduled = await owner.PostAsJsonAsync("/api/delete-schedules/preview",
+                new ScheduledDeletePreviewRequest(realm, entity.ToString(), ["1"], DateTimeOffset.UtcNow.AddHours(1)));
+            Assert.Equal(HttpStatusCode.BadRequest, scheduled.StatusCode);
+        }
         using var denied = await member.PostAsJsonAsync("/api/deletes/preview", request);
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
         using var ambiguous = await owner.PostAsJsonAsync("/api/deletes/preview", request with { Ids = ["1", "1"] });
@@ -67,9 +79,20 @@ public sealed class BulkDeleteApiTests
         Assert.Equal("linked_transaction", Field(previewRows["3"], "code"));
         Assert.Equal("applied_payment_or_credit", Field(previewRows["4"], "code"));
         Assert.Equal("not_found", Field(previewRows["5"], "code"));
+        if (receipt)
+        {
+            Assert.Equal(0m, previewRows["1"].GetProperty("balance").GetDecimal());
+            Assert.Equal("100", Field(previewRows["1"], "depositAccountId"));
+            Assert.Equal("card_payment", Field(previewRows["10"], "code"));
+            Assert.Equal("linked_deposit", Field(previewRows["11"], "code"));
+        }
+        using var deniedHistory = await member.GetAsync(historyUrl);
+        Assert.Equal(HttpStatusCode.Forbidden, deniedHistory.StatusCode);
+        var pending = await owner.GetFromJsonAsync<JsonElement>(historyUrl);
+        Assert.Empty(pending.GetProperty("runs").EnumerateArray());
         Assert.Empty(gateway.Attempts);
 
-        var confirm = new DeleteConfirmRequest(realm, ["1", "2", "6", "7"], "DELETE");
+        var confirm = new DeleteConfirmRequest(realm, receipt ? ["1", "2", "6", "7", "12"] : ["1", "2", "6", "7"], "DELETE");
         using var noPhrase = await owner.PostAsJsonAsync(path + "/confirm", confirm with { Confirmation = null });
         Assert.Equal(HttpStatusCode.BadRequest, noPhrase.StatusCode);
         using var blocked = await owner.PostAsJsonAsync(path + "/confirm", confirm with { Ids = ["1", "3"] });
@@ -80,7 +103,7 @@ public sealed class BulkDeleteApiTests
 
         gateway.Changed = true;
         var confirmations = await Task.WhenAll(owner.PostAsJsonAsync(path + "/confirm", confirm),
-            owner.PostAsJsonAsync(path + "/confirm", confirm with { Ids = ["7", "6", "2", "1"] }));
+            owner.PostAsJsonAsync(path + "/confirm", confirm with { Ids = confirm.Ids!.Reverse().ToArray() }));
         foreach (var response in confirmations)
         {
             using (response) Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
@@ -89,7 +112,7 @@ public sealed class BulkDeleteApiTests
         Assert.Equal(HttpStatusCode.Conflict, different.StatusCode);
 
         Dictionary<string, JsonElement>? results = null;
-        for (var i = 0; i < 60; i++)
+        for (var i = 0; i < 120; i++)
         {
             using var job = JsonDocument.Parse(await owner.GetStringAsync(path));
             if (Field(job.RootElement, "status") == "Completed")
@@ -100,7 +123,8 @@ public sealed class BulkDeleteApiTests
             await Task.Delay(250);
         }
         Assert.NotNull(results);
-        Assert.Equal(4, results.Count);
+        Assert.Equal(receipt ? 5 : 4, results.Count);
+        if (receipt) Assert.Equal("linked_deposit", Field(results["12"], "code"));
         Assert.Equal("Deleted", Field(results["1"], "status"));
         Assert.Equal("changed_since_preview", Field(results["2"], "code"));
         Assert.Equal("NeedsReview", Field(results["6"], "status"));
@@ -132,7 +156,8 @@ public sealed class BulkDeleteApiTests
             var json = JsonSerializer.Serialize(interruptedRows);
             var beforeInterruption = DateTimeOffset.UtcNow.AddMinutes(-20);
             await db.BulkActionJobs.Where(x => x.Id == expiredId).ExecuteUpdateAsync(s => s
-                .SetProperty(x => x.Status, "Running").SetProperty(x => x.ClaimedAt, beforeInterruption)
+                .SetProperty(x => x.Status, salesDocument ? BulkActionStore.SalesDeleteRunning : "Running")
+                .SetProperty(x => x.ClaimedAt, beforeInterruption)
                 .SetProperty(x => x.ConfirmedAt, beforeInterruption).SetProperty(x => x.CandidatesJson, json));
             await scope.ServiceProvider.GetRequiredService<BulkActionStore>().ClaimAsync(default);
         }
@@ -142,6 +167,17 @@ public sealed class BulkDeleteApiTests
         Assert.Equal("NeedsReview", Field(interruptedResults["8"], "status"));
         Assert.Equal("Skipped", Field(interruptedResults["9"], "status"));
         Assert.Equal(3, gateway.Attempts.Count);
+
+        var page = await owner.GetFromJsonAsync<JsonElement>(historyUrl + "&limit=1");
+        var run = Assert.Single(page.GetProperty("runs").EnumerateArray());
+        Assert.Equal(id, run.GetProperty("jobId").GetGuid());
+        Assert.Equal(entity.ToString(), Field(run, "entity"));
+        Assert.Equal(path, Field(run, "detailsUrl"));
+        Assert.Equal(1, page.GetProperty("nextOffset").GetInt32());
+        var older = await owner.GetFromJsonAsync<JsonElement>(historyUrl + "&limit=1&offset=1");
+        Assert.Equal("Interrupted", Field(Assert.Single(older.GetProperty("runs").EnumerateArray()), "status"));
+        var scheduledRuns = await owner.GetFromJsonAsync<JsonElement>($"/api/delete-schedules/runs?realmId={realm}");
+        Assert.Empty(scheduledRuns.GetProperty("runs").EnumerateArray());
     }
 
     private static string? Field(JsonElement element, string key) => element.GetProperty(key).GetString();
@@ -156,7 +192,17 @@ public sealed class BulkDeleteApiTests
         public Task<IReadOnlyList<DeleteTransaction>> ReadAsync(string realmId, BulkEntity entity, string[] ids, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<DeleteTransaction>>(ids.Where(id => id != "5").Select(id => new DeleteTransaction(
                 id, Changed && id == "2" ? "1" : "0", "D-" + id, new DateOnly(2026, 12, 1), "Test Payee",
-                100m, id == "4" ? 75m : 100m, "USD", id == "3")).ToArray());
+                100m, id == "4" ? 75m : entity == BulkEntity.SalesReceipt ? 0m : 100m, "USD", id == "3",
+                entity == BulkEntity.SalesReceipt ? ReceiptProtection(id) : null,
+                entity == BulkEntity.SalesReceipt ? "100" : null)).ToArray());
+
+        private string? ReceiptProtection(string id) => id switch
+        {
+            "10" => "card_payment",
+            "11" => "linked_deposit",
+            "12" when Changed => "linked_deposit",
+            _ => null
+        };
 
         public Task DeleteAsync(string realmId, BulkEntity entity, string id, string syncToken, CancellationToken ct)
         {
