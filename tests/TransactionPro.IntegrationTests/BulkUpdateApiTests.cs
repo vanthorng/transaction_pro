@@ -24,6 +24,8 @@ public sealed class BulkUpdateApiTests
     [InlineData(BulkEntity.Bill, true)]
     [InlineData(BulkEntity.SalesReceipt, false)]
     [InlineData(BulkEntity.CreditMemo, false)]
+    [InlineData(BulkEntity.SalesReceipt, true)]
+    [InlineData(BulkEntity.CreditMemo, true)]
     public async Task PreviewsConfirmsAndTracksSelectedChanges(BulkEntity entity, bool scheduled)
     {
         const string realm = "update-test-realm";
@@ -68,11 +70,8 @@ public sealed class BulkUpdateApiTests
 
         if (salesDocument)
         {
-            using var scheduledFile = MakeChangesUpload(realm, entity);
-            scheduledFile.Add(new StringContent(scheduledAt.ToString("O", CultureInfo.InvariantCulture)), "scheduledAt");
-            using var deniedSchedule = await client.PostAsync("/api/update-schedules/preview", scheduledFile);
-            Assert.Equal(HttpStatusCode.BadRequest, deniedSchedule.StatusCode);
             using var dueDate = MakeUpload(realm, entity, new StringContent("Id,DueDate\n1,2027-01-31"), "invalid-date.csv");
+            AddSchedule(dueDate);
             using var deniedField = await client.PostAsync(root + "/preview", dueDate);
             Assert.Equal(HttpStatusCode.BadRequest, deniedField.StatusCode);
         }
@@ -120,7 +119,7 @@ public sealed class BulkUpdateApiTests
         Assert.DoesNotContain("syncToken", preview.GetRawText(), StringComparison.OrdinalIgnoreCase);
         Assert.Empty(qbo.Attempts);
 
-        var confirmation = new DeleteConfirmRequest(realm, ["1", "2", "3"], "UPDATE");
+        var confirmation = new DeleteConfirmRequest(realm, scheduled && salesDocument ? ["1", "2", "3", "7"] : ["1", "2", "3"], "UPDATE");
         using var wrongPhrase = await client.PostAsJsonAsync(path + "/confirm", confirmation with { Confirmation = "DELETE" });
         Assert.Equal(HttpStatusCode.BadRequest, wrongPhrase.StatusCode);
         using var wrongOperation = await client.PostAsJsonAsync($"/api/deletes/{jobId}/confirm", confirmation with { Confirmation = "DELETE" });
@@ -132,7 +131,7 @@ public sealed class BulkUpdateApiTests
         var historyUrl = $"{root}/runs?realmId={realm}";
         Assert.Empty((await client.GetFromJsonAsync<JsonElement>(historyUrl)).GetProperty("runs").EnumerateArray());
 
-        qbo.ChangeSecondRecord();
+        if (!scheduled) qbo.ChangeSecondRecord();
         using var accepted = await client.PostAsJsonAsync(path + "/confirm", confirmation);
         Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
         using var repeated = await client.PostAsJsonAsync(path + "/confirm", confirmation);
@@ -146,7 +145,15 @@ public sealed class BulkUpdateApiTests
             Assert.Equal("Scheduled", Field(queued, "status"));
             Assert.Equal(scheduledAt.AddMinutes(15), queued.GetProperty("expiresAt").GetDateTimeOffset());
             using (var scope = factory.Services.CreateScope())
-                Assert.Null(await scope.ServiceProvider.GetRequiredService<BulkActionStore>().ClaimAsync(default));
+            {
+                var store = scope.ServiceProvider.GetRequiredService<BulkActionStore>();
+                if (salesDocument)
+                {
+                    var saved = await store.FindAsync(orgId, jobId, default);
+                    Assert.Equal(BulkActionStore.SalesUpdateScheduled, saved?.Status);
+                }
+                Assert.Null(await store.ClaimAsync(default));
+            }
             Assert.Empty(qbo.Attempts);
 
             cancelled = await CreateAdditionalScheduleAsync();
@@ -156,6 +163,7 @@ public sealed class BulkUpdateApiTests
             var now = DateTimeOffset.UtcNow;
             await SetJobTimesAsync(expired.Value, now.AddMinutes(-20), now.AddMinutes(-5));
             await SetJobTimesAsync(cancelled.Value, now.AddSeconds(-1), now.AddMinutes(14));
+            qbo.ChangeSecondRecord();
             await SetJobTimesAsync(jobId, now.AddSeconds(-1), now.AddMinutes(14));
         }
 
@@ -171,6 +179,8 @@ public sealed class BulkUpdateApiTests
         Assert.Equal("changed_since_preview", Field(Row(result, "2"), "code"));
         Assert.Equal("NeedsReview", Field(Row(result, "3"), "status"));
         Assert.Equal("update_outcome_unknown", Field(Row(result, "3"), "code"));
+        if (scheduled && salesDocument)
+            Assert.Equal("voided_transaction", Field(Row(result, "7"), "code"));
         Assert.Collection(qbo.Attempts, update =>
         {
             Assert.Equal((realm, entity, "1", "5"), (update.Realm, update.Entity, update.Id, update.Version));
@@ -394,7 +404,7 @@ public sealed class BulkUpdateApiTests
                 ["Id", "PrivateNote", "CustomerMemo"],
                 ["1", entity == BulkEntity.SalesReceipt ? "Receipt checked" : "", "Thanks for your business"],
                 ["2", "New note", ""], ["3", "Revised note", ""], ["4", "", new string('m', 1001)],
-                ["5", "Old note", ""], ["6", "Cannot update", ""], ["9", "New note", ""]
+                ["5", "Old note", ""], ["6", "Cannot update", ""], ["7", "Check again when due", ""], ["9", "New note", ""]
             ];
             return entity == BulkEntity.CreditMemo
                 ? MakeListWorkbook(realm, entity, rows)
@@ -453,7 +463,8 @@ public sealed class BulkUpdateApiTests
                             new DateOnly(2027, 1, 1), "Old note")
                         {
                             CustomerMemo = "Old customer memo",
-                            ProtectionCode = BulkAction.IsSalesDocument(entity) && id == "6" ? "voided_transaction" : null
+                            ProtectionCode = BulkAction.IsSalesDocument(entity) && (id == "6" || (id == "7" && secondRecordChanged))
+                                ? "voided_transaction" : null
                         }
                         : new UpdateRecord(id, version)
                         {

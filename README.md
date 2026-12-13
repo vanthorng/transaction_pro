@@ -292,13 +292,13 @@ Confirm eligible IDs within 15 minutes at `POST /api/updates/{jobId}/confirm` wi
 
 ### Schedule bulk updates of QBO records
 
-Use the same CSV or XLSX layout and organization access as immediate bulk updates. Each schedule runs once and takes up to 25 rows of a single entity type. Supported entities are `Invoice`, `Bill`, `Customer`, `Vendor`, `Item`, and `Account`. Use the editable columns from the matching immediate bulk-update section.
+Use the same CSV or XLSX layout and organization access as immediate bulk updates. Each schedule runs once and takes up to 25 rows of a single entity type. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Customer`, `Vendor`, `Item`, and `Account`. Use the editable columns from the matching immediate bulk-update section. For Sales Receipts and Credit Memos, use `Id` with `PrivateNote`, `CustomerMemo`, or both.
 
 1. Send `POST /api/update-schedules/preview` as multipart form data with `realmId`, `entity`, `file`, and a future `scheduledAt` such as `2027-01-15T09:00:00+07:00`. Include `sheetName` for a workbook with multiple sheets. Review the time, before-and-after values, and any blocked rows.
 2. Send `POST /api/update-schedules/{jobId}/confirm` as the same user within 15 minutes and before the scheduled time. Include `realmId`, the selected eligible `ids`, and `"confirmation":"UPDATE"`. The worker uses those previewed values when the job is due.
 3. List confirmed runs with `GET /api/update-schedules/runs?realmId=<id>` and open `GET /api/update-schedules/{jobId}` for per-row outcomes. Use `DELETE /api/update-schedules/{jobId}` to cancel before the worker claims the job. Cancelled and expired runs stay in history.
 
-The worker checks access and the QuickBooks record version again at execution. Records that changed after preview are skipped. A confirmed run expires if the worker cannot claim it within 15 minutes after the scheduled time.
+The worker checks access and the QuickBooks record version again at execution. Records that changed after preview are skipped. This includes Sales Receipts and Credit Memos voided between preview and execution. A confirmed run expires if the worker cannot claim it within 15 minutes after the scheduled time.
 
 ### Bulk update QBO customers, vendors, items, and accounts
 
