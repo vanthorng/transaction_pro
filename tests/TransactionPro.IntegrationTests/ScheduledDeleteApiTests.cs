@@ -15,8 +15,10 @@ namespace TransactionPro.IntegrationTests;
 
 public sealed class ScheduledDeleteApiTests
 {
-    [Fact]
-    public async Task OnlyConfirmedDueRecordsRunAndHistoryKeepsCancelledExpiredAndChangedRecords()
+    [Theory]
+    [InlineData(BulkEntity.Invoice, BulkEntity.Bill)]
+    [InlineData(BulkEntity.SalesReceipt, BulkEntity.CreditMemo)]
+    public async Task OnlyConfirmedDueRecordsRunAndHistoryKeepsCancelledExpiredAndChangedRecords(BulkEntity firstEntity, BulkEntity secondEntity)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
@@ -43,62 +45,75 @@ public sealed class ScheduledDeleteApiTests
         trial.EnsureSuccessStatusCode();
 
         var scheduledAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()).ToOffset(TimeSpan.FromHours(7));
-        var invoice = await PreviewAsync("Invoice", ["1", "2", "3"]);
-        var preview = await ReadAsync(invoice);
+        var salesDocuments = firstEntity == BulkEntity.SalesReceipt;
+        var firstSelection = salesDocuments ? new[] { "1", "2", "10" } : ["1", "2"];
+        var firstJob = await PreviewAsync(firstEntity.ToString(), [..firstSelection, "3"]);
+        var preview = await ReadAsync(firstJob);
         Assert.Equal(scheduledAt, preview.GetProperty("scheduledAt").GetDateTimeOffset());
         Assert.True(preview.GetProperty("expiresAt").GetDateTimeOffset() < scheduledAt);
         Assert.Equal("linked_transaction", Row(preview, "3").GetProperty("code").GetString());
         Assert.DoesNotContain("syncToken", preview.GetRawText(), StringComparison.OrdinalIgnoreCase);
 
-        var confirmation = new DeleteConfirmRequest(realm, ["1", "2"], "DELETE");
-        using var absentPhrase = await client.PostAsJsonAsync($"/api/delete-schedules/{invoice}/confirm", confirmation with { Confirmation = null });
+        var confirmation = new DeleteConfirmRequest(realm, firstSelection, "DELETE");
+        using var absentPhrase = await client.PostAsJsonAsync($"/api/delete-schedules/{firstJob}/confirm", confirmation with { Confirmation = null });
         Assert.Equal(HttpStatusCode.BadRequest, absentPhrase.StatusCode);
-        using var blocked = await client.PostAsJsonAsync($"/api/delete-schedules/{invoice}/confirm", confirmation with { Ids = ["1", "3"] });
+        using var blocked = await client.PostAsJsonAsync($"/api/delete-schedules/{firstJob}/confirm", confirmation with { Ids = ["1", "3"] });
         Assert.Equal(HttpStatusCode.BadRequest, blocked.StatusCode);
-        using var immediate = await client.PostAsJsonAsync($"/api/deletes/{invoice}/confirm", confirmation);
+        using var immediate = await client.PostAsJsonAsync($"/api/deletes/{firstJob}/confirm", confirmation);
         Assert.Equal(HttpStatusCode.NotFound, immediate.StatusCode);
         using var past = await client.PostAsJsonAsync("/api/delete-schedules/preview",
-            new ScheduledDeletePreviewRequest(realm, "Invoice", ["1"], DateTimeOffset.UtcNow.AddMinutes(-1)));
+            new ScheduledDeletePreviewRequest(realm, firstEntity.ToString(), ["1"], DateTimeOffset.UtcNow.AddMinutes(-1)));
         Assert.Equal(HttpStatusCode.BadRequest, past.StatusCode);
 
-        var confirmations = await Task.WhenAll(client.PostAsJsonAsync($"/api/delete-schedules/{invoice}/confirm", confirmation),
-            client.PostAsJsonAsync($"/api/delete-schedules/{invoice}/confirm", confirmation with { Ids = ["2", "1"] }));
+        var confirmations = await Task.WhenAll(client.PostAsJsonAsync($"/api/delete-schedules/{firstJob}/confirm", confirmation),
+            client.PostAsJsonAsync($"/api/delete-schedules/{firstJob}/confirm", confirmation with { Ids = firstSelection.Reverse().ToArray() }));
         foreach (var response in confirmations)
         {
             using (response) Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         }
-        using var differentIds = await client.PostAsJsonAsync($"/api/delete-schedules/{invoice}/confirm", confirmation with { Ids = ["1"] });
+        using var differentIds = await client.PostAsJsonAsync($"/api/delete-schedules/{firstJob}/confirm", confirmation with { Ids = ["1"] });
         Assert.Equal(HttpStatusCode.Conflict, differentIds.StatusCode);
-        var pending = await ReadAsync(invoice);
+        var pending = await ReadAsync(firstJob);
         Assert.Equal("Scheduled", pending.GetProperty("status").GetString());
         Assert.Equal(scheduledAt.AddMinutes(15), pending.GetProperty("expiresAt").GetDateTimeOffset());
         using (var scope = factory.Services.CreateScope())
         {
             var store = scope.ServiceProvider.GetRequiredService<BulkActionStore>();
+            if (salesDocuments)
+            {
+                var persisted = await store.FindAsync(orgId, firstJob, default);
+                Assert.Equal(BulkActionStore.SalesDeleteScheduled, persisted?.Status);
+            }
             Assert.Null(await store.ClaimAsync(default));
         }
         Assert.Empty(qbo.Attempts);
 
-        var bill = await PreviewAsync("Bill", ["7", "9"]);
-        await ConfirmAsync(bill, ["7", "9"]);
-        var cancelled = await PreviewAsync("Bill", ["4"]);
+        var secondSelection = salesDocuments ? new[] { "7", "9", "11" } : ["7", "9"];
+        var secondJob = await PreviewAsync(secondEntity.ToString(), secondSelection);
+        await ConfirmAsync(secondJob, secondSelection);
+        var cancelled = await PreviewAsync(secondEntity.ToString(), ["4"]);
         await ConfirmAsync(cancelled, ["4"]);
-        var expired = await PreviewAsync("Bill", ["5"]);
+        var expired = await PreviewAsync(secondEntity.ToString(), ["5"]);
         await ConfirmAsync(expired, ["5"]);
-        var unconfirmed = await PreviewAsync("Invoice", ["6"]);
-        var revoked = await PreviewAsync("Invoice", ["8"]);
+        var unconfirmed = await PreviewAsync(firstEntity.ToString(), ["6"]);
+        var revoked = await PreviewAsync(firstEntity.ToString(), ["8"]);
         await ConfirmAsync(revoked, ["8"]);
 
         qbo.Changed = true;
         var now = DateTimeOffset.UtcNow;
-        await SetTimesAsync([invoice, bill], now.AddSeconds(-1), now.AddMinutes(14));
+        await SetTimesAsync([firstJob, secondJob], now.AddSeconds(-1), now.AddMinutes(14));
         await SetTimesAsync([expired, unconfirmed], now.AddMinutes(-20), now.AddMinutes(-5));
-        var invoiceResult = await AwaitStatusAsync(invoice, "Completed");
-        Assert.Equal("Deleted", Row(invoiceResult, "1").GetProperty("status").GetString());
-        Assert.Equal("changed_since_preview", Row(invoiceResult, "2").GetProperty("code").GetString());
-        var billResult = await AwaitStatusAsync(bill, "Completed");
-        Assert.Equal("Deleted", Row(billResult, "7").GetProperty("status").GetString());
-        Assert.Equal("NeedsReview", Row(billResult, "9").GetProperty("status").GetString());
+        var firstResult = await AwaitStatusAsync(firstJob, "Completed");
+        Assert.Equal("Deleted", Row(firstResult, "1").GetProperty("status").GetString());
+        Assert.Equal("changed_since_preview", Row(firstResult, "2").GetProperty("code").GetString());
+        var secondResult = await AwaitStatusAsync(secondJob, "Completed");
+        Assert.Equal("Deleted", Row(secondResult, "7").GetProperty("status").GetString());
+        Assert.Equal("NeedsReview", Row(secondResult, "9").GetProperty("status").GetString());
+        if (salesDocuments)
+        {
+            Assert.Equal("linked_deposit", Row(firstResult, "10").GetProperty("code").GetString());
+            Assert.Equal("applied_payment_or_credit", Row(secondResult, "11").GetProperty("code").GetString());
+        }
         var expiredResult = await AwaitStatusAsync(expired, "Expired");
         Assert.Equal("execution_expired", Row(expiredResult, "5").GetProperty("code").GetString());
         Assert.Equal("Expired", (await ReadAsync(unconfirmed)).GetProperty("status").GetString());
@@ -116,15 +131,19 @@ public sealed class ScheduledDeleteApiTests
         var revokedResult = await AwaitStatusAsync(revoked, "Completed");
         Assert.Equal("authorization_changed", Row(revokedResult, "8").GetProperty("code").GetString());
         Assert.Equal(new[] { "1", "7", "9" }, qbo.Attempts.Select(x => x.Id).Order().ToArray());
-        Assert.Contains((realm, BulkEntity.Invoice, "1", "0"), qbo.Attempts);
-        Assert.Contains((realm, BulkEntity.Bill, "7", "0"), qbo.Attempts);
+        Assert.Contains((realm, firstEntity, "1", "0"), qbo.Attempts);
+        Assert.Contains((realm, secondEntity, "7", "0"), qbo.Attempts);
 
         using var history = JsonDocument.Parse(await client.GetStringAsync($"/api/delete-schedules/runs?realmId={realm}"));
         var runs = history.RootElement.GetProperty("runs").EnumerateArray().ToDictionary(x => x.GetProperty("jobId").GetGuid());
         Assert.Equal(5, runs.Count);
         Assert.DoesNotContain(unconfirmed, runs.Keys);
         Assert.Equal("Cancelled", runs[cancelled].GetProperty("status").GetString());
-        Assert.Equal($"/api/delete-schedules/{bill}", runs[bill].GetProperty("detailsUrl").GetString());
+        Assert.Equal($"/api/delete-schedules/{secondJob}", runs[secondJob].GetProperty("detailsUrl").GetString());
+        Assert.Equal(firstEntity.ToString(), runs[firstJob].GetProperty("entity").GetString());
+        Assert.Equal(secondEntity.ToString(), runs[secondJob].GetProperty("entity").GetString());
+        var immediateHistory = await client.GetFromJsonAsync<JsonElement>($"/api/deletes/runs?realmId={realm}");
+        Assert.Empty(immediateHistory.GetProperty("runs").EnumerateArray());
         using var page = JsonDocument.Parse(await client.GetStringAsync($"/api/delete-schedules/runs?realmId={realm}&limit=2"));
         Assert.Equal(2, page.RootElement.GetProperty("nextOffset").GetInt32());
 
@@ -156,7 +175,7 @@ public sealed class ScheduledDeleteApiTests
         async Task<JsonElement> AwaitStatusAsync(Guid id, string status)
         {
             var last = await ReadAsync(id);
-            for (var i = 0; i < 80; i++)
+            for (var i = 0; i < 160; i++)
             {
                 if (last.GetProperty("status").GetString() == status) return last;
                 await Task.Delay(250);
@@ -189,7 +208,15 @@ public sealed class ScheduledDeleteApiTests
 
         public Task<IReadOnlyList<DeleteTransaction>> ReadAsync(string realmId, BulkEntity entity, string[] ids, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<DeleteTransaction>>(ids.Select(id => new DeleteTransaction(id, Changed && id == "2" ? "1" : "0",
-                "DOC-" + id, new DateOnly(2026, 12, 1), "Example", 100m, 100m, "USD", id == "3")).ToArray());
+                "DOC-" + id, new DateOnly(2026, 12, 1), "Example", 100m, Balance(entity, id), "USD", id == "3",
+                ProtectionCode: Changed && entity == BulkEntity.SalesReceipt && id == "10" ? "linked_deposit" : null)).ToArray());
+
+        private decimal Balance(BulkEntity entity, string id) => entity switch
+        {
+            BulkEntity.SalesReceipt => 0m,
+            BulkEntity.CreditMemo when Changed && id == "11" => 50m,
+            _ => 100m
+        };
 
         public Task DeleteAsync(string realmId, BulkEntity entity, string id, string syncToken, CancellationToken ct)
         {

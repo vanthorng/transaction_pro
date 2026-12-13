@@ -33,7 +33,7 @@ public sealed class BulkActionJob
     {
         BulkActionStore.SalesDeletePreview or BulkActionStore.UpdatePreview or BulkActionStore.ReactivationPreview => "Preview",
         BulkActionStore.SalesDeleteQueued or BulkActionStore.UpdateQueued or BulkActionStore.ReactivationQueued => "Queued",
-        BulkActionStore.UpdateScheduled or BulkActionStore.ReactivationScheduled => "Scheduled",
+        BulkActionStore.SalesDeleteScheduled or BulkActionStore.UpdateScheduled or BulkActionStore.ReactivationScheduled => "Scheduled",
         BulkActionStore.SalesDeleteRunning or BulkActionStore.UpdateRunning or BulkActionStore.ReactivationRunning => "Running",
         _ => status
     };
@@ -44,6 +44,7 @@ public sealed class BulkActionStore(ImportDbContext db)
     // Operation-specific states keep older workers from claiming a newer operation.
     public const string SalesDeletePreview = "SalesDeletePreview";
     public const string SalesDeleteQueued = "SalesDeleteQueued";
+    public const string SalesDeleteScheduled = "SalesDeleteScheduled";
     public const string SalesDeleteRunning = "SalesDeleteRunning";
     public const string UpdatePreview = "UpdatePreview";
     public const string UpdateQueued = "UpdateQueued";
@@ -83,6 +84,7 @@ public sealed class BulkActionStore(ImportDbContext db)
             (BulkOperation.Update, false) => UpdateQueued,
             (BulkOperation.Reactivate, true) => ReactivationScheduled,
             (BulkOperation.Reactivate, false) => ReactivationQueued,
+            (BulkOperation.Delete, true) when BulkAction.IsSalesDocument(job.Entity) => SalesDeleteScheduled,
             (BulkOperation.Delete, false) when BulkAction.IsSalesDocument(job.Entity) => SalesDeleteQueued,
             (_, true) => "Scheduled",
             _ => "Queued"
@@ -121,6 +123,7 @@ public sealed class BulkActionStore(ImportDbContext db)
         {
             BulkOperation.Update => UpdateScheduled,
             BulkOperation.Reactivate => ReactivationScheduled,
+            BulkOperation.Delete when BulkAction.IsSalesDocument(job.Entity) => SalesDeleteScheduled,
             _ => "Scheduled"
         };
         var rows = job.ReadCandidates().Select(x => WithOutcome(x, "Skipped", "cancelled")).ToArray();
@@ -151,7 +154,7 @@ public sealed class BulkActionStore(ImportDbContext db)
         var staleJobs = await db.BulkActionJobs.AsNoTracking()
             .Where(x => ((x.Status == "Queued" || x.Status == "Scheduled" || x.Status == ReactivationQueued ||
                           x.Status == ReactivationScheduled || x.Status == UpdateQueued || x.Status == UpdateScheduled ||
-                          x.Status == SalesDeleteQueued) && x.ExpiresAt <= now) ||
+                          x.Status == SalesDeleteQueued || x.Status == SalesDeleteScheduled) && x.ExpiresAt <= now) ||
                 ((x.Status == "Running" || x.Status == ReactivationRunning || x.Status == UpdateRunning || x.Status == SalesDeleteRunning) && x.ClaimedAt <= stale))
             .OrderBy(x => x.CreatedAt).Take(25).ToListAsync(ct);
         foreach (var expired in staleJobs)
@@ -180,14 +183,15 @@ public sealed class BulkActionStore(ImportDbContext db)
                                   (x.Status == ReactivationScheduled && x.ScheduledAt <= now))) ||
             (!x.IsUpdate && !x.IsReactivation &&
                 (x.Status == "Queued" || (x.Status == "Scheduled" && x.ScheduledAt <= now) ||
-                 (x.Status == SalesDeleteQueued && x.ScheduledAt == null))));
+                 (x.Status == SalesDeleteQueued && x.ScheduledAt == null) ||
+                 (x.Status == SalesDeleteScheduled && x.ScheduledAt <= now))));
         var next = await ready.AsNoTracking()
             .OrderBy(x => x.ConfirmedAt).FirstOrDefaultAsync(ct);
         if (next is null) return null;
         now = DateTimeOffset.UtcNow;
         var runningStatus = next.Status switch
         {
-            SalesDeleteQueued => SalesDeleteRunning,
+            SalesDeleteQueued or SalesDeleteScheduled => SalesDeleteRunning,
             UpdateQueued or UpdateScheduled => UpdateRunning,
             ReactivationQueued or ReactivationScheduled => ReactivationRunning,
             _ => "Running"

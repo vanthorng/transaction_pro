@@ -57,12 +57,6 @@ public sealed class BulkDeleteApiTests
         var historyUrl = $"/api/deletes/runs?realmId={realm}";
         var request = new DeletePreviewRequest(realm, entity.ToString(),
             receipt ? ["1", "2", "3", "4", "5", "6", "7", "8", "10", "11", "12"] : ["1", "2", "3", "4", "5", "6", "7", "8"]);
-        if (salesDocument)
-        {
-            using var scheduled = await owner.PostAsJsonAsync("/api/delete-schedules/preview",
-                new ScheduledDeletePreviewRequest(realm, entity.ToString(), ["1"], DateTimeOffset.UtcNow.AddHours(1)));
-            Assert.Equal(HttpStatusCode.BadRequest, scheduled.StatusCode);
-        }
         using var denied = await member.PostAsJsonAsync("/api/deletes/preview", request);
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
         using var ambiguous = await owner.PostAsJsonAsync("/api/deletes/preview", request with { Ids = ["1", "1"] });
