@@ -47,8 +47,7 @@ public sealed class ExportApiTests
         }
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
         using (var trial = await client.PostAsync("/api/subscriptions/trial", null)) trial.EnsureSuccessStatusCode();
-        var immediateOnly = entity is "Estimate" or "PurchaseOrder";
-        var dateFilters = immediateOnly || entity is "Bill" or "SalesReceipt" or "CreditMemo";
+        var dateFilters = entity is "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder";
         var from = dateFilters ? "2026-11-01" : null;
         var to = dateFilters ? "2026-11-30" : null;
         var request = new { realmId = "export-realm", entity, fields = new[] { field, "Id" }, from, to };
@@ -56,7 +55,7 @@ public sealed class ExportApiTests
         Assert.NotNull(capabilities);
         Assert.Equal(entity, capabilities.RootElement.GetProperty("entity").GetString());
         Assert.Equal(dateFilters, capabilities.RootElement.GetProperty("supportsTransactionDate").GetBoolean());
-        Assert.Equal(!immediateOnly, capabilities.RootElement.GetProperty("supportsScheduling").GetBoolean());
+        Assert.True(capabilities.RootElement.GetProperty("supportsScheduling").GetBoolean());
         Assert.Contains(capabilities.RootElement.GetProperty("fields").EnumerateArray(), value => value.GetString() == field);
         using var preview = await client.PostAsJsonAsync("/api/exports/preview", request);
         preview.EnsureSuccessStatusCode();
@@ -74,16 +73,13 @@ public sealed class ExportApiTests
             using var invalid = await client.PostAsJsonAsync("/api/exports/preview", request with { from = "2026-11-01" });
             Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
         }
-        if (immediateOnly)
+        if (entity is "Estimate" or "PurchaseOrder")
         {
             using var oneSided = await client.PostAsJsonAsync("/api/exports/preview",
                 request with { fields = ["DocNumber"], from = null });
             oneSided.EnsureSuccessStatusCode();
             var oneSidedBody = await oneSided.Content.ReadFromJsonAsync<JsonElement>();
             Assert.Equal($"{entity}::2026-11-30", oneSidedBody.GetProperty("rows")[0].GetProperty("DocNumber").GetString());
-            using var schedule = await client.PostAsJsonAsync("/api/schedules", new CreateExportScheduleRequest(
-                request.realmId, entity, [field], "OneTime", "UTC", DateTimeOffset.UtcNow.AddHours(1)));
-            Assert.Equal(HttpStatusCode.BadRequest, schedule.StatusCode);
         }
         using var response = await client.PostAsJsonAsync("/api/exports", request);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
@@ -143,10 +139,14 @@ public sealed class ExportApiTests
         Assert.Contains("scheduled-bill-window", csv);
     }
 
-    [Fact]
-    public async Task ScheduledSalesExportsUseFixedRangesAndExposeScopedRunHistory()
+    [Theory]
+    [InlineData("SalesReceipt", "CreditMemo", null)]
+    [InlineData("Estimate", "PurchaseOrder", 5)]
+    public async Task ScheduledTransactionExportsUseDateRangesAndExposeScopedRunHistory(
+        string recurringEntity, string oneTimeEntity, int? lookbackDays)
     {
-        const string realm = "sales-export-schedule";
+        const string realm = "transaction-export-schedule";
+        const string zoneId = "Asia/Phnom_Penh";
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
         await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
@@ -167,62 +167,85 @@ public sealed class ExportApiTests
         var from = new DateOnly(2026, 12, 1);
         var to = new DateOnly(2026, 12, 31);
         var now = DateTimeOffset.UtcNow;
-        var receiptRequest = new CreateExportScheduleRequest(realm, "SalesReceipt", ["DocNumber", "Id"],
-            "Daily", "Asia/Phnom_Penh", now.AddHours(1), From: from, To: to);
-        using var reversed = await client.PostAsJsonAsync("/api/schedules", receiptRequest with { From = to, To = from });
+        var recurringRequest = new CreateExportScheduleRequest(realm, recurringEntity, ["DocNumber", "Id"],
+            "Daily", zoneId, now.AddHours(1), From: from, To: to);
+        using var reversed = await client.PostAsJsonAsync("/api/schedules", recurringRequest with { From = to, To = from });
         Assert.Equal(HttpStatusCode.BadRequest, reversed.StatusCode);
-        using var duplicateFilterModes = await client.PostAsJsonAsync("/api/schedules", receiptRequest with { LookbackDays = 5 });
+        using var duplicateFilterModes = await client.PostAsJsonAsync("/api/schedules", recurringRequest with { LookbackDays = 5 });
         Assert.Equal(HttpStatusCode.BadRequest, duplicateFilterModes.StatusCode);
-        using var listRange = await client.PostAsJsonAsync("/api/schedules", receiptRequest with { Entity = "Customer", Fields = ["Id"] });
+        using var listRange = await client.PostAsJsonAsync("/api/schedules", recurringRequest with { Entity = "Customer", Fields = ["Id"] });
         Assert.Equal(HttpStatusCode.BadRequest, listRange.StatusCode);
 
-        var receipt = await CreateScheduleAsync(receiptRequest);
-        var credit = await CreateScheduleAsync(receiptRequest with { Entity = "CreditMemo", Frequency = "OneTime", From = null });
-        var receiptPath = $"/api/schedules/{receipt}/runs";
-        var creditPath = $"/api/schedules/{credit}/runs";
-        var pending = await client.GetFromJsonAsync<JsonElement>(receiptPath);
+        var recurring = await CreateScheduleAsync(recurringRequest);
+        var oneTime = await CreateScheduleAsync(recurringRequest with
+        {
+            Entity = oneTimeEntity, Frequency = "OneTime", From = null, To = lookbackDays is null ? to : null, LookbackDays = lookbackDays
+        });
+        var recurringPath = $"/api/schedules/{recurring}/runs";
+        var oneTimePath = $"/api/schedules/{oneTime}/runs";
+        var pending = await client.GetFromJsonAsync<JsonElement>(recurringPath);
         Assert.Empty(pending.GetProperty("runs").EnumerateArray());
 
-        await MakeDueAsync(receipt, now.AddMinutes(-3));
-        await MakeDueAsync(credit, now.AddMinutes(-3));
-        var receiptRun = await AwaitRunAsync(receiptPath, "Completed");
-        var creditRun = await AwaitRunAsync(creditPath, "Completed");
-        Assert.Equal("2026-12-01", receiptRun.GetProperty("from").GetString());
-        Assert.Equal("2026-12-31", receiptRun.GetProperty("to").GetString());
-        Assert.Equal(JsonValueKind.Null, creditRun.GetProperty("from").ValueKind);
-        Assert.Equal("2026-12-31", creditRun.GetProperty("to").GetString());
-        Assert.Equal("DocNumber,Id\r\nSalesReceipt:2026-12-01:2026-12-31,7\r\n",
-            await client.GetStringAsync(receiptRun.GetProperty("downloadUrl").GetString()));
-        Assert.Equal("DocNumber,Id\r\nCreditMemo::2026-12-31,7\r\n",
-            await client.GetStringAsync(creditRun.GetProperty("downloadUrl").GetString()));
+        var oneTimeDue = now.AddMinutes(-3);
+        DateOnly? oneTimeFrom = null;
+        var oneTimeTo = to;
+        if (lookbackDays is int days)
+        {
+            var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+            oneTimeTo = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, zone).DateTime).AddDays(-1);
+            var localDue = oneTimeTo.ToDateTime(new TimeOnly(0, 5));
+            oneTimeDue = new DateTimeOffset(localDue, zone.GetUtcOffset(localDue)).ToUniversalTime();
+            Assert.NotEqual(oneTimeTo, DateOnly.FromDateTime(oneTimeDue.UtcDateTime));
+            oneTimeFrom = oneTimeTo.AddDays(-days);
+        }
 
-        using var resumeOnce = await client.PatchAsJsonAsync($"/api/schedules/{credit}", new { active = true });
+        await MakeDueAsync(recurring, now.AddMinutes(-3));
+        await MakeDueAsync(oneTime, oneTimeDue);
+        var recurringRun = await AwaitRunAsync(recurringPath, "Completed");
+        var oneTimeRun = await AwaitRunAsync(oneTimePath, "Completed");
+        await AssertExportAsync(recurringRun, recurringEntity, from, to);
+        await AssertExportAsync(oneTimeRun, oneTimeEntity, oneTimeFrom, oneTimeTo);
+        if (lookbackDays is not null)
+            Assert.Equal(oneTimeDue, oneTimeRun.GetProperty("scheduledAt").GetDateTimeOffset());
+
+        using var resumeOnce = await client.PatchAsJsonAsync($"/api/schedules/{oneTime}", new { active = true });
         Assert.Equal(HttpStatusCode.BadRequest, resumeOnce.StatusCode);
 
-        await db.ExportJobs.Where(x => x.Id == receiptRun.GetProperty("jobId").GetGuid())
+        await db.ExportJobs.Where(x => x.Id == recurringRun.GetProperty("jobId").GetGuid())
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.ExpiresAt, now.AddMinutes(-1)));
         await db.OrganizationSubscriptions.Where(x => x.OrganizationId == orgId && x.PlanKey == "trial")
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.EndsAt, now.AddMinutes(-1)));
-        await MakeDueAsync(receipt, now.AddMinutes(-1));
-        var blocked = await AwaitRunAsync(receiptPath, "Blocked");
+        await MakeDueAsync(recurring, now.AddMinutes(-1));
+        var blocked = await AwaitRunAsync(recurringPath, "Blocked");
         Assert.Equal("trial_expired", blocked.GetProperty("error").GetString());
         Assert.Equal("2026-12-01", blocked.GetProperty("from").GetString());
         Assert.Equal(JsonValueKind.Null, blocked.GetProperty("downloadUrl").ValueKind);
 
-        var page = await client.GetFromJsonAsync<JsonElement>(receiptPath + "?limit=1");
+        var page = await client.GetFromJsonAsync<JsonElement>(recurringPath + "?limit=1");
         Assert.Equal("Blocked", Assert.Single(page.GetProperty("runs").EnumerateArray()).GetProperty("status").GetString());
         var cursor = page.GetProperty("nextBefore").GetDateTimeOffset().ToString("O");
-        var older = await client.GetFromJsonAsync<JsonElement>(receiptPath + "?limit=1&before=" + Uri.EscapeDataString(cursor));
+        var older = await client.GetFromJsonAsync<JsonElement>(recurringPath + "?limit=1&before=" + Uri.EscapeDataString(cursor));
         var expired = Assert.Single(older.GetProperty("runs").EnumerateArray());
-        Assert.Equal(receiptRun.GetProperty("jobId").GetGuid(), expired.GetProperty("jobId").GetGuid());
+        Assert.Equal(recurringRun.GetProperty("jobId").GetGuid(), expired.GetProperty("jobId").GetGuid());
         Assert.Equal(JsonValueKind.Null, expired.GetProperty("downloadUrl").ValueKind);
         Assert.Equal(JsonValueKind.Null, older.GetProperty("nextBefore").ValueKind);
 
         var otherOrg = await CreateOrganizationAsync("Other export workspace");
         client.DefaultRequestHeaders.Remove("X-Organization-Id");
         client.DefaultRequestHeaders.Add("X-Organization-Id", otherOrg.ToString());
-        using var denied = await client.GetAsync(receiptPath);
+        using var denied = await client.GetAsync(oneTimePath);
         Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+        using var deniedDownload = await client.GetAsync(oneTimeRun.GetProperty("downloadUrl").GetString());
+        Assert.Equal(HttpStatusCode.NotFound, deniedDownload.StatusCode);
+
+        async Task AssertExportAsync(JsonElement run, string entity, DateOnly? effectiveFrom, DateOnly effectiveTo)
+        {
+            Assert.Equal(entity, run.GetProperty("entity").GetString());
+            Assert.Equal(effectiveFrom, run.GetProperty("from").Deserialize<DateOnly?>());
+            Assert.Equal(effectiveTo, run.GetProperty("to").Deserialize<DateOnly>());
+            var expected = FormattableString.Invariant($"DocNumber,Id\r\n{entity}:{effectiveFrom:yyyy-MM-dd}:{effectiveTo:yyyy-MM-dd},7\r\n");
+            Assert.Equal(expected, await client.GetStringAsync(run.GetProperty("downloadUrl").GetString()));
+        }
 
         async Task<Guid> CreateOrganizationAsync(string name)
         {

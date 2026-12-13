@@ -18,7 +18,6 @@ public sealed class ExportSpecTests
         Assert.True(ExportSpec.TryCreate(input, [field.ToLowerInvariant()], out var spec));
         Assert.Equal(entity, spec!.Entity);
         Assert.Equal([field], spec.Fields);
-        Assert.Equal(entity is not ("Estimate" or "PurchaseOrder"), spec.SupportsScheduling);
         Assert.Equal(dateFilter, spec.AcceptsDateRange(new DateOnly(2026, 1, 1), null));
         Assert.True(spec.AcceptsDateRange(null, null));
         var day = new DateOnly(2026, 1, 1);

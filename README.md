@@ -119,15 +119,17 @@ Send this request to `POST /api/exports/preview` to check the first 25 rows, the
 
 The optional `from` and `to` bounds are inclusive and apply to `TxnDate`. Supply either date on its own for an open-ended range or omit both for all dates. Download the results from `GET /api/exports/{jobId}/download`. [Intuit query filters](https://static.developer.intuit.com/output_html/qbo/docs/learn/explore-the-quickbooks-online-api/data-queries.html)
 
-### Schedule QBO sales receipt and credit memo exports
+### Schedule QBO transaction exports
 
-Create a schedule with `POST /api/schedules` using an authenticated organization session. Set `entity` to `SalesReceipt` or `CreditMemo`, and choose `OneTime`, `Daily`, `Weekly`, or `Monthly`. Use optional inclusive dates `from` and `to` for a fixed transaction-date range on every run, or use `lookbackDays` for a rolling window based on the scheduled run date in its timezone.
+Create a schedule with `POST /api/schedules` using your bearer token and `X-Organization-Id` header. Set `entity` to `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, or `PurchaseOrder`. Choose `OneTime`, `Daily`, `Weekly`, or `Monthly`, and supply a timezone and the first run time.
+
+Use inclusive `from` and `to` transaction dates for a fixed range. Either bound can be omitted. For a rolling range, supply `lookbackDays` from 1 to 365 and omit both fixed dates. The range ends on the scheduled date in the schedule's timezone and starts that many days earlier.
 
 ```json
 {
   "realmId": "<connected QBO company ID>",
-  "entity": "CreditMemo",
-  "fields": ["DocNumber", "TxnDate", "TotalAmt", "Balance"],
+  "entity": "Estimate",
+  "fields": ["DocNumber", "TxnDate", "CustomerId", "ExpirationDate", "TotalAmt"],
   "from": "2026-12-01",
   "to": "2026-12-31",
   "frequency": "OneTime",
@@ -135,6 +137,8 @@ Create a schedule with `POST /api/schedules` using an authenticated organization
   "nextRunAt": "2027-01-01T08:00:00+07:00"
 }
 ```
+
+For Purchase Orders, use `PurchaseOrder` and select fields such as `VendorId`, `POStatus`, and `TotalAmt`. Use the entity's export capabilities endpoint to see all fields.
 
 Use `GET /api/schedules/{scheduleId}/runs` for history. Each entry shows the effective date range, status, and job link. A completed run includes a `downloadUrl` while its CSV is available. Use `limit` and the returned `nextBefore` cursor to page through runs. CSVs remain available for seven days and run metadata for 90 days.
 

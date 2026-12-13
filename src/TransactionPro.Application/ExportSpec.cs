@@ -19,7 +19,6 @@ public sealed record ExportSpec(string Entity, IReadOnlyList<string> Fields)
     public static IReadOnlyDictionary<string, string[]> Supported => Allowed;
     public bool SupportsTransactionDate =>
         Entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder";
-    public bool SupportsScheduling => Entity is not ("Estimate" or "PurchaseOrder");
 
     public bool AcceptsDateRange(DateOnly? from, DateOnly? to) =>
         (SupportsTransactionDate || (from is null && to is null)) &&
