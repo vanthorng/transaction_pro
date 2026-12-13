@@ -55,7 +55,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | Operation | Supported now |
 | --- | --- |
 | Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. All six transaction types support US and Non-US companies. |
-| Export | Invoice, Bill, Sales Receipt, Credit Memo, Customer, Vendor, Item, and Account CSV with selected fields. All four transaction types support transaction date filters. |
+| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Customer, Vendor, Item, and Account CSV with selected fields. All six transaction types support transaction date filters. |
 | Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, and Credit Memo by QuickBooks ID, with preview, confirmation, and run history. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
@@ -100,6 +100,24 @@ Send the same JSON body to `POST /api/exports/preview` or `POST /api/exports` wi
 ```
 
 The dates are inclusive and filter on the QuickBooks transaction date. Either bound can be omitted. Download the resulting CSV from `GET /api/exports/{jobId}/download`. If no transactions match, the CSV contains the selected column headers.
+
+### Export QBO estimates and purchase orders
+
+Use `GET /api/exports/capabilities/Estimate` or `GET /api/exports/capabilities/PurchaseOrder` to discover the available fields. Each CSV contains one row per document. Estimate fields include `CustomerId`, `ExpirationDate`, and `TxnStatus`. Purchase Order fields include `VendorId`, `APAccountId`, and `POStatus`.
+
+Send this request to `POST /api/exports/preview` to check the first 25 rows, then to `POST /api/exports` to create the CSV. Include the bearer token and `X-Organization-Id` header.
+
+```json
+{
+  "realmId": "<connected QBO company ID>",
+  "entity": "PurchaseOrder",
+  "fields": ["DocNumber", "TxnDate", "VendorId", "POStatus", "TotalAmt", "Currency"],
+  "from": "2026-12-01",
+  "to": "2026-12-31"
+}
+```
+
+The optional `from` and `to` bounds are inclusive and apply to `TxnDate`. Supply either date on its own for an open-ended range or omit both for all dates. Download the results from `GET /api/exports/{jobId}/download`. [Intuit query filters](https://static.developer.intuit.com/output_html/qbo/docs/learn/explore-the-quickbooks-online-api/data-queries.html)
 
 ### Schedule QBO sales receipt and credit memo exports
 

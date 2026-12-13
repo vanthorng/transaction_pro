@@ -9,13 +9,17 @@ public sealed record ExportSpec(string Entity, IReadOnlyList<string> Fields)
         ["Bill"] = ["Id", "DocNumber", "TxnDate", "DueDate", "VendorId", "TotalAmt", "Balance", "Currency"],
         ["SalesReceipt"] = ["Id", "DocNumber", "TxnDate", "CustomerId", "TotalAmt", "Currency", "DepositToAccountId"],
         ["CreditMemo"] = ["Id", "DocNumber", "TxnDate", "CustomerId", "TotalAmt", "Currency", "Balance"],
+        ["Estimate"] = ["Id", "DocNumber", "TxnDate", "CustomerId", "TotalAmt", "Currency", "ExpirationDate", "TxnStatus"],
+        ["PurchaseOrder"] = ["Id", "DocNumber", "TxnDate", "VendorId", "TotalAmt", "Currency", "APAccountId", "POStatus"],
         ["Vendor"] = ["Id", "DisplayName", "CompanyName", "PrimaryEmail", "Active"],
         ["Item"] = ["Id", "Name", "Sku", "Type", "UnitPrice", "IncomeAccountId", "Active"],
         ["Account"] = ["Id", "Name", "FullyQualifiedName", "AccountType", "AccountSubType", "AccountNumber", "Active"]
     };
 
     public static IReadOnlyDictionary<string, string[]> Supported => Allowed;
-    public bool SupportsTransactionDate => Entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo";
+    public bool SupportsTransactionDate =>
+        Entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder";
+    public bool SupportsScheduling => Entity is not ("Estimate" or "PurchaseOrder");
 
     public bool AcceptsDateRange(DateOnly? from, DateOnly? to) =>
         (SupportsTransactionDate || (from is null && to is null)) &&

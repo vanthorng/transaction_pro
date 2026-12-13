@@ -7,7 +7,7 @@ public static class PlanCatalog
 {
     public const int TrialCompanyLimit = 1;
     private static readonly IReadOnlyList<string> Features =
-        ["InvoiceImport", "BillImport", "EstimateImport", "PurchaseOrderImport", "SalesReceiptImport", "CreditMemoImport", "CustomerImport", "VendorImport", "ItemImport", "AccountImport", "InvoiceExport", "CustomerExport", "BillExport", "SalesReceiptExport", "CreditMemoExport", "VendorExport",
+        ["InvoiceImport", "BillImport", "EstimateImport", "PurchaseOrderImport", "SalesReceiptImport", "CreditMemoImport", "CustomerImport", "VendorImport", "ItemImport", "AccountImport", "InvoiceExport", "CustomerExport", "BillExport", "SalesReceiptExport", "CreditMemoExport", "EstimateExport", "PurchaseOrderExport", "VendorExport",
             "ItemExport", "AccountExport", "InvoiceDelete", "BillDelete", "SalesReceiptDelete", "CreditMemoDelete", "CustomerDeactivate", "VendorDeactivate", "ItemDeactivate",
             "AccountDeactivate", "CustomerReactivate", "VendorReactivate", "ItemReactivate", "AccountReactivate",
             "ExportSchedules", "ImportSchedules", "DeleteSchedules", "DeactivationSchedules", "ReactivationSchedules", "InvoiceUpdate", "BillUpdate", "SalesReceiptUpdate", "CreditMemoUpdate", "CustomerUpdate", "VendorUpdate", "ItemUpdate", "AccountUpdate", "UpdateSchedules", "TeamManagement"];

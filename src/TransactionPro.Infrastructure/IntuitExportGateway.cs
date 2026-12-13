@@ -42,6 +42,14 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
                 SalesRow(receipt, ("DepositToAccountId", receipt.DepositToAccountRef?.Value)), ct),
             "CreditMemo" => ReadAsync<CreditMemo>(context, "CreditMemo", TransactionDateFilter(from, to), memo =>
                 SalesRow(memo, ("Balance", memo.BalanceSpecified ? Number(memo.Balance) : null)), ct),
+            "Estimate" => ReadAsync<Estimate>(context, "Estimate", TransactionDateFilter(from, to), estimate =>
+                SalesRow(estimate, ("ExpirationDate", estimate.ExpirationDateSpecified ? Date(estimate.ExpirationDate) : null),
+                    ("TxnStatus", estimate.TxnStatus)), ct),
+            "PurchaseOrder" => ReadAsync<PurchaseOrder>(context, "PurchaseOrder", TransactionDateFilter(from, to), order => Row(
+                ("Id", order.Id), ("DocNumber", order.DocNumber), ("TxnDate", order.TxnDateSpecified ? Date(order.TxnDate) : null),
+                ("VendorId", order.VendorRef?.Value), ("TotalAmt", order.TotalAmtSpecified ? Number(order.TotalAmt) : null),
+                ("Currency", order.CurrencyRef?.Value), ("APAccountId", order.APAccountRef?.Value),
+                ("POStatus", order.POStatusSpecified ? order.POStatus.ToString() : null)), ct),
             "Vendor" => ReadAsync<Vendor>(context, "Vendor", AllActiveStatuses, vendor => Row(
                 ("Id", vendor.Id), ("DisplayName", vendor.DisplayName), ("CompanyName", vendor.CompanyName),
                 ("PrimaryEmail", vendor.PrimaryEmailAddr?.Address), ("Active", vendor.Active.ToString())), ct),
@@ -89,10 +97,10 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
         return conditions.Count == 0 ? "" : " where " + string.Join(" and ", conditions);
     }
 
-    private static IReadOnlyDictionary<string, string> SalesRow(SalesTransaction document, (string Field, string? Value) extra) =>
-        Row(("Id", document.Id), ("DocNumber", document.DocNumber), ("TxnDate", document.TxnDateSpecified ? Date(document.TxnDate) : null),
+    private static IReadOnlyDictionary<string, string> SalesRow(SalesTransaction document, params (string Field, string? Value)[] extra) =>
+        Row([("Id", document.Id), ("DocNumber", document.DocNumber), ("TxnDate", document.TxnDateSpecified ? Date(document.TxnDate) : null),
             ("CustomerId", document.CustomerRef?.Value), ("TotalAmt", document.TotalAmtSpecified ? Number(document.TotalAmt) : null),
-            ("Currency", document.CurrencyRef?.Value), extra);
+            ("Currency", document.CurrencyRef?.Value), ..extra]);
 
     private static string? Date(DateTime value) =>
         value == default ? null : value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);

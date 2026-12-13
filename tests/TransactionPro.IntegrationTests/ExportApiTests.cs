@@ -24,6 +24,8 @@ public sealed class ExportApiTests
     [InlineData("Bill", "VendorId", "42")]
     [InlineData("SalesReceipt", "DepositToAccountId", "12")]
     [InlineData("CreditMemo", "Balance", "8.25")]
+    [InlineData("Estimate", "ExpirationDate", "2026-12-01")]
+    [InlineData("PurchaseOrder", "POStatus", "Open")]
     public async Task OwnerCanPreviewAndDownloadSelectedFields(string entity, string field, string expected)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
@@ -45,7 +47,8 @@ public sealed class ExportApiTests
         }
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
         using (var trial = await client.PostAsync("/api/subscriptions/trial", null)) trial.EnsureSuccessStatusCode();
-        var dateFilters = entity is "Bill" or "SalesReceipt" or "CreditMemo";
+        var immediateOnly = entity is "Estimate" or "PurchaseOrder";
+        var dateFilters = immediateOnly || entity is "Bill" or "SalesReceipt" or "CreditMemo";
         var from = dateFilters ? "2026-11-01" : null;
         var to = dateFilters ? "2026-11-30" : null;
         var request = new { realmId = "export-realm", entity, fields = new[] { field, "Id" }, from, to };
@@ -53,6 +56,7 @@ public sealed class ExportApiTests
         Assert.NotNull(capabilities);
         Assert.Equal(entity, capabilities.RootElement.GetProperty("entity").GetString());
         Assert.Equal(dateFilters, capabilities.RootElement.GetProperty("supportsTransactionDate").GetBoolean());
+        Assert.Equal(!immediateOnly, capabilities.RootElement.GetProperty("supportsScheduling").GetBoolean());
         Assert.Contains(capabilities.RootElement.GetProperty("fields").EnumerateArray(), value => value.GetString() == field);
         using var preview = await client.PostAsJsonAsync("/api/exports/preview", request);
         preview.EnsureSuccessStatusCode();
@@ -69,6 +73,17 @@ public sealed class ExportApiTests
         {
             using var invalid = await client.PostAsJsonAsync("/api/exports/preview", request with { from = "2026-11-01" });
             Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        }
+        if (immediateOnly)
+        {
+            using var oneSided = await client.PostAsJsonAsync("/api/exports/preview",
+                request with { fields = ["DocNumber"], from = null });
+            oneSided.EnsureSuccessStatusCode();
+            var oneSidedBody = await oneSided.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal($"{entity}::2026-11-30", oneSidedBody.GetProperty("rows")[0].GetProperty("DocNumber").GetString());
+            using var schedule = await client.PostAsJsonAsync("/api/schedules", new CreateExportScheduleRequest(
+                request.realmId, entity, [field], "OneTime", "UTC", DateTimeOffset.UtcNow.AddHours(1)));
+            Assert.Equal(HttpStatusCode.BadRequest, schedule.StatusCode);
         }
         using var response = await client.PostAsJsonAsync("/api/exports", request);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
@@ -335,7 +350,11 @@ public sealed class ExportApiTests
                         from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "12" : "",
                     ["Balance"] = spec.Entity == "CreditMemo" &&
                         from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "8.25" : "",
-                    ["DocNumber"] = spec.Entity is "SalesReceipt" or "CreditMemo"
+                    ["ExpirationDate"] = spec.Entity == "Estimate" &&
+                        from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "2026-12-01" : "",
+                    ["POStatus"] = spec.Entity == "PurchaseOrder" &&
+                        from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "Open" : "",
+                    ["DocNumber"] = spec.Entity is "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder"
                         ? FormattableString.Invariant($"{spec.Entity}:{from:yyyy-MM-dd}:{to:yyyy-MM-dd}")
                         : from is DateOnly start && to is DateOnly end && end.DayNumber - start.DayNumber == 5
                             ? "scheduled-bill-window" : "no-window" }

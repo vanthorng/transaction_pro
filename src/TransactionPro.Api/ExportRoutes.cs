@@ -13,7 +13,7 @@ public static class ExportRoutes
         group.MapGet("/capabilities/{entity}", (string entity) =>
         {
             if (!ExportSpec.TryCreate(entity, null, out var spec)) return Results.NotFound();
-            return Results.Ok(new { spec!.Entity, spec.Fields, supportsTransactionDate = spec.SupportsTransactionDate });
+            return Results.Ok(new { spec!.Entity, spec.Fields, spec.SupportsTransactionDate, spec.SupportsScheduling });
         }).WithSummary("Get export fields and date filtering support for an entity");
         group.MapPost("/preview", async (ExportRequest request, RequestTenant tenant, ImportDbContext db,
             IExportGateway gateway, CancellationToken ct) =>
@@ -28,7 +28,7 @@ public static class ExportRoutes
             return Results.Ok(new { fields, totalRows = rows.Count, rows = rows.Take(25).Select(row =>
                 fields.ToDictionary(field => field, field => row.TryGetValue(field, out var value) ? value : "")) });
         }).WithSummary("Preview up to 25 rows of a QBO export")
-            .WithDescription("Invoice, Bill, SalesReceipt, and CreditMemo accept inclusive from and to filters on the QuickBooks transaction date.");
+            .WithDescription("Invoice, Bill, SalesReceipt, CreditMemo, Estimate, and PurchaseOrder accept inclusive from and to filters on the QuickBooks transaction date.");
         group.MapPost("/", async (ExportRequest request, RequestTenant tenant, ImportDbContext db,
             ExportWorkflow workflow, CancellationToken ct) =>
         {
