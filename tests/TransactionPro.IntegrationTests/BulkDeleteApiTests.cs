@@ -98,9 +98,6 @@ public sealed class BulkDeleteApiTests
             Assert.Equal(JsonValueKind.Null, previewRows["1"].GetProperty("balance").ValueKind);
             Assert.Equal(entity == BulkEntity.Estimate ? "Pending" : "Open", Field(previewRows["1"], "transactionStatus"));
             Assert.Equal("incomplete_transaction", Field(previewRows["13"], "code"));
-            using var scheduledPreview = await owner.PostAsJsonAsync("/api/delete-schedules/preview",
-                new ScheduledDeletePreviewRequest(realm, entity.ToString(), ["1"], DateTimeOffset.UtcNow.AddHours(1)));
-            Assert.Equal(HttpStatusCode.BadRequest, scheduledPreview.StatusCode);
         }
         using var deniedHistory = await member.GetAsync(historyUrl);
         Assert.Equal(HttpStatusCode.Forbidden, deniedHistory.StatusCode);

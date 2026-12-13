@@ -18,6 +18,7 @@ public sealed class ScheduledDeleteApiTests
     [Theory]
     [InlineData(BulkEntity.Invoice, BulkEntity.Bill)]
     [InlineData(BulkEntity.SalesReceipt, BulkEntity.CreditMemo)]
+    [InlineData(BulkEntity.Estimate, BulkEntity.PurchaseOrder)]
     public async Task OnlyConfirmedDueRecordsRunAndHistoryKeepsCancelledExpiredAndChangedRecords(BulkEntity firstEntity, BulkEntity secondEntity)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
@@ -46,8 +47,16 @@ public sealed class ScheduledDeleteApiTests
 
         var scheduledAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()).ToOffset(TimeSpan.FromHours(7));
         var salesDocuments = firstEntity == BulkEntity.SalesReceipt;
-        var firstSelection = salesDocuments ? new[] { "1", "2", "10" } : ["1", "2"];
+        var orderDocuments = firstEntity == BulkEntity.Estimate;
+        var firstSelection = salesDocuments || orderDocuments ? new[] { "1", "2", "10" } : ["1", "2"];
         var firstJob = await PreviewAsync(firstEntity.ToString(), [..firstSelection, "3"]);
+        if (orderDocuments)
+        {
+            var converted = await PreviewAsync(firstEntity.ToString(), ["12"]);
+            Assert.Equal("converted_estimate", Row(await ReadAsync(converted), "12").GetProperty("code").GetString());
+            var closed = await PreviewAsync(secondEntity.ToString(), ["13"]);
+            Assert.Equal("purchase_order_not_open", Row(await ReadAsync(closed), "13").GetProperty("code").GetString());
+        }
         var preview = await ReadAsync(firstJob);
         Assert.Equal(scheduledAt, preview.GetProperty("scheduledAt").GetDateTimeOffset());
         Assert.True(preview.GetProperty("expiresAt").GetDateTimeOffset() < scheduledAt);
@@ -79,16 +88,15 @@ public sealed class ScheduledDeleteApiTests
         using (var scope = factory.Services.CreateScope())
         {
             var store = scope.ServiceProvider.GetRequiredService<BulkActionStore>();
-            if (salesDocuments)
-            {
-                var persisted = await store.FindAsync(orgId, firstJob, default);
-                Assert.Equal(BulkActionStore.SalesDeleteScheduled, persisted?.Status);
-            }
+            var persisted = await store.FindAsync(orgId, firstJob, default);
+            var expectedState = orderDocuments ? BulkActionStore.OrderDeleteScheduled :
+                salesDocuments ? BulkActionStore.SalesDeleteScheduled : "Scheduled";
+            Assert.Equal(expectedState, persisted?.Status);
             Assert.Null(await store.ClaimAsync(default));
         }
         Assert.Empty(qbo.Attempts);
 
-        var secondSelection = salesDocuments ? new[] { "7", "9", "11" } : ["7", "9"];
+        var secondSelection = salesDocuments || orderDocuments ? new[] { "7", "9", "11" } : ["7", "9"];
         var secondJob = await PreviewAsync(secondEntity.ToString(), secondSelection);
         await ConfirmAsync(secondJob, secondSelection);
         var cancelled = await PreviewAsync(secondEntity.ToString(), ["4"]);
@@ -113,6 +121,11 @@ public sealed class ScheduledDeleteApiTests
         {
             Assert.Equal("linked_deposit", Row(firstResult, "10").GetProperty("code").GetString());
             Assert.Equal("applied_payment_or_credit", Row(secondResult, "11").GetProperty("code").GetString());
+        }
+        if (orderDocuments)
+        {
+            Assert.Equal("linked_transaction", Row(firstResult, "10").GetProperty("code").GetString());
+            Assert.Equal("purchase_order_not_open", Row(secondResult, "11").GetProperty("code").GetString());
         }
         var expiredResult = await AwaitStatusAsync(expired, "Expired");
         Assert.Equal("execution_expired", Row(expiredResult, "5").GetProperty("code").GetString());
@@ -208,12 +221,22 @@ public sealed class ScheduledDeleteApiTests
 
         public Task<IReadOnlyList<DeleteTransaction>> ReadAsync(string realmId, BulkEntity entity, string[] ids, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<DeleteTransaction>>(ids.Select(id => new DeleteTransaction(id, Changed && id == "2" ? "1" : "0",
-                "DOC-" + id, new DateOnly(2026, 12, 1), "Example", 100m, Balance(entity, id), "USD", id == "3",
-                ProtectionCode: Changed && entity == BulkEntity.SalesReceipt && id == "10" ? "linked_deposit" : null)).ToArray());
+                "DOC-" + id, new DateOnly(2026, 12, 1), "Example", 100m, Balance(entity, id), "USD",
+                id == "3" || (Changed && entity == BulkEntity.Estimate && id == "10"),
+                ProtectionCode: Changed && entity == BulkEntity.SalesReceipt && id == "10" ? "linked_deposit" : null,
+                TransactionStatus: Status(entity, id))).ToArray());
 
-        private decimal Balance(BulkEntity entity, string id) => entity switch
+        private string? Status(BulkEntity entity, string id) => entity switch
+        {
+            BulkEntity.Estimate => id == "12" ? "Converted" : "Pending",
+            BulkEntity.PurchaseOrder => id == "13" || (Changed && id == "11") ? "Closed" : "Open",
+            _ => null
+        };
+
+        private decimal? Balance(BulkEntity entity, string id) => entity switch
         {
             BulkEntity.SalesReceipt => 0m,
+            BulkEntity.Estimate or BulkEntity.PurchaseOrder => null,
             BulkEntity.CreditMemo when Changed && id == "11" => 50m,
             _ => 100m
         };

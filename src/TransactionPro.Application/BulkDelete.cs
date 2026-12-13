@@ -34,9 +34,8 @@ public static class BulkAction
 {
     public const int Limit = 25;
 
-    public static bool IsDelete(BulkEntity entity) => IsScheduledDelete(entity) || IsOrderDocument(entity);
-
-    public static bool IsScheduledDelete(BulkEntity entity) => entity is BulkEntity.Invoice or BulkEntity.Bill || IsSalesDocument(entity);
+    public static bool IsDelete(BulkEntity entity) => entity is BulkEntity.Invoice or BulkEntity.Bill ||
+        IsSalesDocument(entity) || IsOrderDocument(entity);
 
     public static bool IsOrderDocument(BulkEntity entity) => entity is BulkEntity.Estimate or BulkEntity.PurchaseOrder;
 

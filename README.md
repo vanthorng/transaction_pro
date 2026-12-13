@@ -56,7 +56,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | --- | --- |
 | Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. All six transaction types support US and Non-US companies. |
 | Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Customer, Vendor, Item, and Account CSV with selected fields. All six transaction types support transaction date filters. |
-| Delete | Bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, and Purchase Order by QuickBooks ID, with preview, confirmation, and run history. Invoice, Bill, Sales Receipt, and Credit Memo also support one-time scheduled deletion. |
+| Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, and Purchase Order by QuickBooks ID, with preview, confirmation, and run history. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
 | Schedule | One-time, daily, weekly, and monthly exports and imports, with pause/resume and import run history. |
@@ -255,9 +255,9 @@ The API records who confirmed each job. Unconfirmed previews are cleaned up one 
 
 ### Schedule bulk deletion of QBO transactions
 
-An organization owner or admin with an active trial can schedule one permanent deletion of up to 25 records of a single type. Use `Invoice`, `Bill`, `SalesReceipt`, or `CreditMemo`, and take the QuickBooks `Id` values from the matching export. Each scheduled deletion requires its own preview and confirmation.
+An organization owner or admin with an active trial can schedule one permanent deletion of up to 25 records of a single type. Use `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, or `PurchaseOrder`, and take the QuickBooks `Id` values from the matching export. Each scheduled deletion requires its own preview and confirmation. Linked documents, converted Estimates, and Purchase Orders that aren’t open are blocked.
 
-1. Send `POST /api/delete-schedules/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"SalesReceipt","ids":["1042","1043"],"scheduledAt":"2027-01-15T09:00:00+07:00"}`. Use a future date and include its UTC offset. Review the returned time and eligible records.
+1. Send `POST /api/delete-schedules/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"PurchaseOrder","ids":["1042","1043"],"scheduledAt":"2027-01-15T09:00:00+07:00"}`. Use a future date and include its UTC offset. Review the returned time and eligible records.
 2. Send `POST /api/delete-schedules/{jobId}/confirm` as the same user before the scheduled time and within 15 minutes of preview. Use `{"realmId":"<id>","ids":["1042"],"confirmation":"DELETE"}` to approve that exact selection. The job remains `Scheduled` until the worker claims it at or after the confirmed time.
 3. Read `GET /api/delete-schedules/runs?realmId=<id>` for confirmed run history. Follow each run's `detailsUrl` or call `GET /api/delete-schedules/{jobId}` for per-record outcomes. History accepts `limit` and `offset` and returns `nextOffset` when more runs are available.
 4. To cancel a confirmed job before it starts, send `DELETE /api/delete-schedules/{jobId}`. The run and its `Cancelled` result remain in history.
