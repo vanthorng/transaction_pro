@@ -8,6 +8,7 @@ namespace TransactionPro.Application;
 public sealed record UpdateRecord(string Id, string SyncToken, string? DocumentNumber = null, DateOnly? TransactionDate = null,
     string? Payee = null, DateOnly? DueDate = null, string? PrivateNote = null)
 {
+    public string? CustomerMemo { get; init; }
     public string? Name { get; init; }
     public bool? Active { get; init; }
     public string? Type { get; init; }
@@ -24,6 +25,7 @@ public sealed record BulkUpdateChanges(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] UpdateField<DateOnly?>? DueDate = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] UpdateField<string?>? PrivateNote = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? CustomerMemo { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? PrimaryEmail { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? PhoneNumber { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? Sku { get; init; }
@@ -48,6 +50,7 @@ public static class BulkUpdate
         string[] fields = entity switch
         {
             BulkEntity.Invoice or BulkEntity.Bill => ["DueDate", "PrivateNote"],
+            BulkEntity.SalesReceipt or BulkEntity.CreditMemo => ["PrivateNote", "CustomerMemo"],
             BulkEntity.Customer or BulkEntity.Vendor => ["PrimaryEmail", "PhoneNumber"],
             BulkEntity.Item => ["SKU", "SalesDescription"],
             BulkEntity.Account => ["Description"],
@@ -72,6 +75,7 @@ public static class BulkUpdate
             (changes, issue) = entity switch
             {
                 BulkEntity.Invoice or BulkEntity.Bill => PreviewTransaction(source, current!),
+                BulkEntity.SalesReceipt or BulkEntity.CreditMemo => PreviewSalesDocument(source, current!),
                 BulkEntity.Customer or BulkEntity.Vendor => PreviewContact(source, current!),
                 BulkEntity.Item => PreviewItem(source, current!),
                 BulkEntity.Account => PreviewAccount(source, current!),
@@ -118,6 +122,18 @@ public static class BulkUpdate
         var note = source.Get("PrivateNote");
         if (note.Length > 4000) return (null, "private_note_too_long");
         return (new(dueChange, Change(current.PrivateNote, note)), null);
+    }
+
+    private static (BulkUpdateChanges?, string?) PreviewSalesDocument(SourceRow source, UpdateRecord current)
+    {
+        var note = source.Get("PrivateNote");
+        if (note.Length > 4000) return (null, "private_note_too_long");
+        var memo = source.Get("CustomerMemo");
+        if (memo.Length > 1000) return (null, "customer_memo_too_long");
+        return (new BulkUpdateChanges(PrivateNote: Change(current.PrivateNote, note))
+        {
+            CustomerMemo = Change(current.CustomerMemo, memo)
+        }, null);
     }
 
     private static (BulkUpdateChanges?, string?) PreviewContact(SourceRow source, UpdateRecord current)

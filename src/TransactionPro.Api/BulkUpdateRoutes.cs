@@ -20,7 +20,7 @@ public static partial class BulkDeleteRoutes
             .Accepts<BulkUpdateUpload>("multipart/form-data")
             .WithMetadata(new RequestSizeLimitAttribute(BulkUpdate.MaxBytes + 64 * 1024))
             .WithSummary("Preview QuickBooks bulk updates from CSV or XLSX")
-            .WithDescription(UpdateColumns);
+            .WithDescription(UpdateColumns + " SalesReceipt/CreditMemo: PrivateNote, CustomerMemo.");
         MapJobEndpoints(group, UpdatePath, BulkOperation.Update);
         MapRunHistory(group, UpdatePath, BulkOperation.Update, scheduled: false);
     }
@@ -65,6 +65,8 @@ public static partial class BulkDeleteRoutes
         {
             "INVOICE" => BulkEntity.Invoice,
             "BILL" => BulkEntity.Bill,
+            "SALESRECEIPT" when !scheduled => BulkEntity.SalesReceipt,
+            "CREDITMEMO" when !scheduled => BulkEntity.CreditMemo,
             _ => ParseListEntity(entityName)
         };
         var file = form.Files.GetFile("file");
@@ -72,7 +74,9 @@ public static partial class BulkDeleteRoutes
             file.Length is <= 0 or > BulkUpdate.MaxBytes)
             return Results.BadRequest(new
             {
-                error = "Provide realmId, Invoice, Bill, Customer, Vendor, Item, or Account, and one CSV or XLSX file up to 10 MB"
+                error = scheduled
+                    ? "Provide realmId, Invoice, Bill, Customer, Vendor, Item, or Account, and one CSV or XLSX file up to 10 MB"
+                    : "Provide realmId, a supported entity, and one CSV or XLSX file up to 10 MB"
             });
         if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
 

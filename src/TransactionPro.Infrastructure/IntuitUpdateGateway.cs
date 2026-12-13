@@ -18,6 +18,8 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
         {
             BulkEntity.Invoice => (await ReadCatalogAsync<Invoice>(context, "Invoice", filter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Bill => (await ReadCatalogAsync<Bill>(context, "Bill", filter, ct)).Select(MapUpdate).ToArray(),
+            BulkEntity.SalesReceipt => (await ReadCatalogAsync<SalesReceipt>(context, "SalesReceipt", filter, ct)).Select(MapSalesUpdate).ToArray(),
+            BulkEntity.CreditMemo => (await ReadCatalogAsync<CreditMemo>(context, "CreditMemo", filter, ct)).Select(MapSalesUpdate).ToArray(),
             BulkEntity.Customer => (await ReadCatalogAsync<Customer>(context, "Customer", listFilter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Vendor => (await ReadCatalogAsync<Vendor>(context, "Vendor", listFilter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Item => (await ReadCatalogAsync<Item>(context, "Item", listFilter, ct)).Select(MapUpdate).ToArray(),
@@ -38,6 +40,8 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
             {
                 Invoice invoice => MapResult(service.Update(invoice), MapUpdate),
                 Bill bill => MapResult(service.Update(bill), MapUpdate),
+                SalesReceipt receipt => MapResult(service.Update(receipt), MapSalesUpdate),
+                CreditMemo memo => MapResult(service.Update(memo), MapSalesUpdate),
                 Customer customer => MapResult(service.Update(customer), MapUpdate),
                 Vendor vendor => MapResult(service.Update(vendor), MapUpdate),
                 Item item => MapResult(service.Update(item), MapUpdate),
@@ -60,6 +64,8 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
         {
             BulkEntity.Invoice => new Invoice { DueDate = dueDate.GetValueOrDefault(), DueDateSpecified = dueDate.HasValue, PrivateNote = changes.PrivateNote?.After },
             BulkEntity.Bill => new Bill { DueDate = dueDate.GetValueOrDefault(), DueDateSpecified = dueDate.HasValue, PrivateNote = changes.PrivateNote?.After },
+            BulkEntity.SalesReceipt => ApplySalesMemos(new SalesReceipt(), changes),
+            BulkEntity.CreditMemo => ApplySalesMemos(new CreditMemo(), changes),
             BulkEntity.Customer => new Customer(),
             BulkEntity.Vendor => new Vendor(),
             BulkEntity.Item => new Item { Sku = changes.Sku?.After, Description = changes.SalesDescription?.After },
@@ -78,8 +84,28 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
         return patch;
     }
 
+    private static SalesTransaction ApplySalesMemos(SalesTransaction patch, BulkUpdateChanges changes)
+    {
+        patch.PrivateNote = changes.PrivateNote?.After;
+        if (changes.CustomerMemo?.After is { } memo) patch.CustomerMemo = new MemoRef { Value = memo };
+        return patch;
+    }
+
+    private static UpdateRecord MapSalesUpdate(SalesTransaction row) =>
+        MapUpdate(row, row.DocNumber, row.CustomerRef, null) with
+        {
+            CustomerMemo = row.CustomerMemo?.Value,
+            ProtectionCode = IsVoidedSalesDocument(row) ? "voided_transaction" : null
+        };
+
+    private static bool IsVoidedSalesDocument(SalesTransaction row) =>
+        row.status == EntityStatusEnum.Voided || string.Equals(row.TxnStatus, "Voided", StringComparison.OrdinalIgnoreCase) ||
+        (row.TotalAmtSpecified && row.TotalAmt == 0m && row.PrivateNote is { } note &&
+         (note.Equals("Voided", StringComparison.OrdinalIgnoreCase) || note.StartsWith("Voided ", StringComparison.OrdinalIgnoreCase)));
+
     private static bool MatchesChanges(UpdateRecord returned, BulkUpdateChanges changes) =>
         Matches(changes.DueDate, returned.DueDate) && Matches(changes.PrivateNote, returned.PrivateNote) &&
+        Matches(changes.CustomerMemo, returned.CustomerMemo) &&
         Matches(changes.PrimaryEmail, returned.PrimaryEmail) && Matches(changes.PhoneNumber, returned.PhoneNumber) &&
         Matches(changes.Sku, returned.Sku) && Matches(changes.SalesDescription, returned.SalesDescription) &&
         Matches(changes.Description, returned.Description);

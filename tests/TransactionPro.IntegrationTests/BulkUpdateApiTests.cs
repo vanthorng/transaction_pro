@@ -22,9 +22,12 @@ public sealed class BulkUpdateApiTests
     [InlineData(BulkEntity.Bill, false)]
     [InlineData(BulkEntity.Invoice, true)]
     [InlineData(BulkEntity.Bill, true)]
+    [InlineData(BulkEntity.SalesReceipt, false)]
+    [InlineData(BulkEntity.CreditMemo, false)]
     public async Task PreviewsConfirmsAndTracksSelectedChanges(BulkEntity entity, bool scheduled)
     {
         const string realm = "update-test-realm";
+        var salesDocument = BulkAction.IsSalesDocument(entity);
         var root = scheduled ? "/api/update-schedules" : "/api/updates";
         var otherRoot = scheduled ? "/api/updates" : "/api/update-schedules";
         var scheduledAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds())
@@ -63,6 +66,17 @@ public sealed class BulkUpdateApiTests
         using var wrongTime = await client.PostAsync(root + "/preview", wrongTimeUpload);
         Assert.Equal(HttpStatusCode.BadRequest, wrongTime.StatusCode);
 
+        if (salesDocument)
+        {
+            using var scheduledFile = MakeChangesUpload(realm, entity);
+            scheduledFile.Add(new StringContent(scheduledAt.ToString("O", CultureInfo.InvariantCulture)), "scheduledAt");
+            using var deniedSchedule = await client.PostAsync("/api/update-schedules/preview", scheduledFile);
+            Assert.Equal(HttpStatusCode.BadRequest, deniedSchedule.StatusCode);
+            using var dueDate = MakeUpload(realm, entity, new StringContent("Id,DueDate\n1,2027-01-31"), "invalid-date.csv");
+            using var deniedField = await client.PostAsync(root + "/preview", dueDate);
+            Assert.Equal(HttpStatusCode.BadRequest, deniedField.StatusCode);
+        }
+
         using var invalidUpload = MakeUpload(realm, entity, new StringContent("Id,TotalAmt\n1,10"), "invalid.csv");
         AddSchedule(invalidUpload);
         using var invalidFile = await client.PostAsync(root + "/preview", invalidUpload);
@@ -86,10 +100,21 @@ public sealed class BulkUpdateApiTests
             Assert.True(preview.GetProperty("expiresAt").GetDateTimeOffset() < scheduledAt);
         }
         var changes = Row(preview, "1").GetProperty("changes");
-        Assert.Equal("2027-01-01", changes.GetProperty("dueDate").GetProperty("before").GetString());
-        Assert.Equal("2027-01-31", changes.GetProperty("dueDate").GetProperty("after").GetString());
+        if (salesDocument)
+        {
+            Assert.Equal("Old customer memo", changes.GetProperty("customerMemo").GetProperty("before").GetString());
+            Assert.Equal("Thanks for your business", changes.GetProperty("customerMemo").GetProperty("after").GetString());
+            Assert.False(changes.TryGetProperty("dueDate", out _));
+            Assert.Equal("customer_memo_too_long", Field(Row(preview, "4"), "code"));
+            Assert.Equal("voided_transaction", Field(Row(preview, "6"), "code"));
+        }
+        else
+        {
+            Assert.Equal("2027-01-01", changes.GetProperty("dueDate").GetProperty("before").GetString());
+            Assert.Equal("2027-01-31", changes.GetProperty("dueDate").GetProperty("after").GetString());
+            Assert.Equal("invalid_due_date", Field(Row(preview, "4"), "code"));
+        }
         Assert.Equal(2, Row(preview, "1").GetProperty("sourceRow").GetInt32());
-        Assert.Equal("invalid_due_date", Field(Row(preview, "4"), "code"));
         Assert.Equal("no_changes", Field(Row(preview, "5"), "code"));
         Assert.Equal("not_found", Field(Row(preview, "9"), "code"));
         Assert.DoesNotContain("syncToken", preview.GetRawText(), StringComparison.OrdinalIgnoreCase);
@@ -149,20 +174,30 @@ public sealed class BulkUpdateApiTests
         Assert.Collection(qbo.Attempts, update =>
         {
             Assert.Equal((realm, entity, "1", "5"), (update.Realm, update.Entity, update.Id, update.Version));
-            Assert.Equal(new DateOnly(2027, 1, 31), update.Changes.DueDate?.After);
-            if (entity == BulkEntity.Bill)
-                Assert.Null(update.Changes.PrivateNote);
+            if (salesDocument)
+            {
+                Assert.Equal(new BulkUpdateChanges(PrivateNote: entity == BulkEntity.SalesReceipt ? new("Old note", "Receipt checked") : null)
+                {
+                    CustomerMemo = new("Old customer memo", "Thanks for your business")
+                }, update.Changes);
+            }
             else
-                Assert.Equal("Agreed extension", update.Changes.PrivateNote?.After);
+            {
+                Assert.Equal(new DateOnly(2027, 1, 31), update.Changes.DueDate?.After);
+                if (entity == BulkEntity.Bill) Assert.Null(update.Changes.PrivateNote);
+                else Assert.Equal("Agreed extension", update.Changes.PrivateNote?.After);
+            }
         }, update =>
         {
             Assert.Equal("3", update.Id);
             Assert.Null(update.Changes.DueDate);
             Assert.Equal("Revised note", update.Changes.PrivateNote?.After);
+            Assert.Null(update.Changes.CustomerMemo);
         });
         var runs = (await client.GetFromJsonAsync<JsonElement>(historyUrl)).GetProperty("runs").EnumerateArray()
             .ToDictionary(x => x.GetProperty("jobId").GetGuid());
         Assert.Equal(path, Field(runs[jobId], "detailsUrl"));
+        Assert.Equal(entity.ToString(), Field(runs[jobId], "entity"));
         if (scheduled)
         {
             Assert.Equal(3, runs.Count);
@@ -352,6 +387,19 @@ public sealed class BulkUpdateApiTests
 
     private static MultipartFormDataContent MakeChangesUpload(string realm, BulkEntity entity)
     {
+        if (BulkAction.IsSalesDocument(entity))
+        {
+            string[][] rows =
+            [
+                ["Id", "PrivateNote", "CustomerMemo"],
+                ["1", entity == BulkEntity.SalesReceipt ? "Receipt checked" : "", "Thanks for your business"],
+                ["2", "New note", ""], ["3", "Revised note", ""], ["4", "", new string('m', 1001)],
+                ["5", "Old note", ""], ["6", "Cannot update", ""], ["9", "New note", ""]
+            ];
+            return entity == BulkEntity.CreditMemo
+                ? MakeListWorkbook(realm, entity, rows)
+                : MakeUpload(realm, entity, new StringContent(string.Join('\n', rows.Select(row => string.Join(',', row)))), "updates.csv");
+        }
         if (entity == BulkEntity.Invoice)
             return MakeUpload(realm, entity, new StringContent("Id,DueDate,PrivateNote\n1,2027-01-31,Agreed extension\n" +
                 "2,,New note\n3,,Revised note\n4,later,\n5,,Old note\n9,,New note"), "updates.csv");
@@ -403,6 +451,10 @@ public sealed class BulkUpdateApiTests
                     return BulkAction.IsDelete(entity)
                         ? new UpdateRecord(id, version, "Ref-" + id, new DateOnly(2026, 12, 1), "Test payee",
                             new DateOnly(2027, 1, 1), "Old note")
+                        {
+                            CustomerMemo = "Old customer memo",
+                            ProtectionCode = BulkAction.IsSalesDocument(entity) && id == "6" ? "voided_transaction" : null
+                        }
                         : new UpdateRecord(id, version)
                         {
                             Name = "Test " + entity, Active = true, PrimaryEmail = "old@example.test",

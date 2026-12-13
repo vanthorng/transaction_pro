@@ -276,6 +276,20 @@ Use `Id` and at least one of `DueDate` or `PrivateNote`. Use `YYYY-MM-DD` for da
 
 The worker rechecks access and the QuickBooks record version before each sparse update. A record changed since preview is skipped. For a `NeedsReview` outcome, check QuickBooks before starting another run. [Invoice reference](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/invoice) · [Bill reference](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/bill)
 
+### Bulk update QBO sales receipts and credit memos
+
+Send `POST /api/updates/preview` as multipart form data with `realmId`, `entity` (`SalesReceipt` or `CreditMemo`), and a CSV or XLSX `file`. Include `sheetName` for a workbook with multiple worksheets. Use the QuickBooks `Id` from the corresponding export, with up to 25 records per file.
+
+```csv
+Id,PrivateNote,CustomerMemo
+221,Reviewed by accounting,Thank you for your business
+222,Checked against our records,
+```
+
+Use `PrivateNote` for the internal memo and `CustomerMemo` for the message that can appear on the customer document. The upload accepts up to 4,000 characters for the private note and 1,000 for the customer memo. Blank cells keep the current value. The preview shows before-and-after values and blocks voided documents.
+
+Confirm eligible IDs within 15 minutes at `POST /api/updates/{jobId}/confirm` with `realmId`, `ids`, and `"confirmation":"UPDATE"`. QuickBooks versions are checked again before the worker sends the selected memo fields. View confirmed runs at `GET /api/updates/runs?realmId=<id>` and follow each run's `detailsUrl` for row outcomes. [Intuit's sparse update guidance](https://github.com/intuit/quickbooks-online-mcp-server#updates-and-deletes)
+
 ### Schedule bulk updates of QBO records
 
 Use the same CSV or XLSX layout and organization access as immediate bulk updates. Each schedule runs once and takes up to 25 rows of a single entity type. Supported entities are `Invoice`, `Bill`, `Customer`, `Vendor`, `Item`, and `Account`. Use the editable columns from the matching immediate bulk-update section.
