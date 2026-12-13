@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Testcontainers.PostgreSql;
@@ -126,6 +127,124 @@ public sealed class PurchaseOrderImportApiTests
         }
     }
 
+    [Theory]
+    [InlineData(false, "US")]
+    [InlineData(true, "NonUS")]
+    public async Task ScheduledPurchaseOrdersUseSavedMappingsAndRecordValidationAndWriteOutcomes(bool workbook, string region)
+    {
+        const string realm = "scheduled-purchase-realm";
+        var gateway = new FakePurchasing(region == "US" ? "USA" : "CA");
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host.ConfigureServices(services =>
+        {
+            services.RemoveAll<IBillGateway>().AddSingleton<IBillGateway>(gateway);
+            services.RemoveAll<IPurchaseOrderGateway>().AddSingleton<IPurchaseOrderGateway>(gateway);
+        }).UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        using var client = factory.CreateClient();
+        await IntuitTestSession.AuthorizeAsync(factory, client, "purchase-scheduler@example.test");
+        using var created = await client.PostAsJsonAsync("/api/organizations", new { name = "Scheduled purchases" });
+        created.EnsureSuccessStatusCode();
+        var orgId = (await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+        db.RealmConnections.Add(new RealmConnection { RealmId = realm, OrganizationId = orgId, OperatorId = orgId.ToString() });
+        await db.SaveChangesAsync();
+        using var trial = await client.PostAsync("/api/subscriptions/trial", null);
+        trial.EnsureSuccessStatusCode();
+
+        var fields = new Dictionary<string, string>
+        {
+            ["RefNumber"] = "Order", ["Vendor"] = "Supplier", ["TxnDate"] = "Order date",
+            ["APAccount"] = "Payables ledger", ["LineItem"] = "Product",
+            ["LineQty"] = "Count", ["LineUnitPrice"] = "Unit cost"
+        };
+        var mapping = new MappingRequest(realm, "Purchasing template", fields, region, "PurchaseOrder");
+        foreach (var required in new[] { "APAccount", "LineUnitPrice" })
+        {
+            var incomplete = new Dictionary<string, string>(fields);
+            incomplete.Remove(required);
+            using var missing = await client.PostAsJsonAsync("/api/mappings", mapping with { Fields = incomplete });
+            Assert.Equal(HttpStatusCode.BadRequest, missing.StatusCode);
+        }
+        using var expenseMapping = await client.PostAsJsonAsync("/api/mappings", mapping with
+        {
+            Fields = new(fields) { ["ExpenseAccount"] = "Expense ledger" }
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, expenseMapping.StatusCode);
+        using var saved = await client.PostAsJsonAsync("/api/mappings", mapping);
+        saved.EnsureSuccessStatusCode();
+        var preset = (await saved.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+
+        var now = DateTimeOffset.UtcNow;
+        using var scheduled = await client.PostAsJsonAsync("/api/import-schedules",
+            new CreateImportScheduleRequest("Daily purchases", realm, "PurchaseOrder", preset, "Daily", "UTC", now.AddHours(1)));
+        Assert.Equal(HttpStatusCode.Created, scheduled.StatusCode);
+        var scheduleId = (await scheduled.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        var root = $"/api/import-schedules/{scheduleId}";
+        await db.MappingPresets.Where(x => x.Id == preset).ExecuteUpdateAsync(x => x.SetProperty(p => p.FieldsJson, "{}"));
+
+        var headers = fields.Values.ToArray();
+        string[] good = ["GOOD", "Acme", "2026-12-12", "Payables", "Parts", "2", "5.50"];
+        using var invalidSource = SalesDocumentImportApiTests.MakeUpload(realm, region, workbook,
+            [[..headers, "Unmapped"], [..good, "extra value"]]);
+        using var invalidUpload = await client.PutAsync(root + "/source", invalidSource);
+        Assert.Equal(HttpStatusCode.BadRequest, invalidUpload.StatusCode);
+
+        await UploadAsync([headers, good, ["DUP", ..good.Skip(1)]]);
+        Assert.Empty(gateway.Created);
+        await MakeDueAsync(now.AddMinutes(-2));
+        var failed = await AwaitRunAsync("ValidationFailed");
+        var failedId = failed.GetProperty("id").GetGuid();
+        var detail = await client.GetFromJsonAsync<JsonElement>($"{root}/runs/{failedId}");
+        var validation = Assert.Single(detail.GetProperty("validation").EnumerateArray());
+        Assert.Equal("DUP", Text(validation, "refNumber"));
+        var issue = Assert.Single(validation.GetProperty("issues").EnumerateArray());
+        Assert.Equal("DUPLICATE_PURCHASE_ORDER", Text(issue, "code"));
+        Assert.Equal(3, Assert.Single(issue.GetProperty("rows").EnumerateArray()).GetInt32());
+        Assert.Empty(gateway.Created);
+
+        gateway.DuplicateOnLateRecheck = true;
+        await UploadAsync([headers, good, ["LATE", ..good.Skip(1)]]);
+        await MakeDueAsync(now.AddMinutes(-1));
+        var completed = await AwaitRunAsync("CompletedWithIssues");
+        Assert.Equal(1, completed.GetProperty("succeeded").GetInt32());
+        Assert.Equal(1, completed.GetProperty("needsReview").GetInt32());
+        var job = await client.GetFromJsonAsync<JsonElement>(Text(completed, "jobUrl"));
+        Assert.Equal("PurchaseOrder", Text(job, "entity"));
+        var csv = await client.GetStringAsync(Text(completed, "resultsUrl"));
+        Assert.Contains("\"GOOD\",\"2\",\"Succeeded\",\"qbo-po-1\"", csv);
+        Assert.Contains("\"LATE\",\"3\",\"NeedsReview\"", csv);
+        var order = Assert.Single(gateway.Created);
+        Assert.Equal("payables-1", order.PayableAccountId);
+        Assert.Equal(11m, Assert.Single(order.Lines).Amount);
+        Assert.False(await db.ImportScheduleRuns.AnyAsync(x => x.ScheduleId == scheduleId && x.SourceBytes != null));
+
+        async Task UploadAsync(string[][] rows)
+        {
+            using var source = SalesDocumentImportApiTests.MakeUpload(realm, region, workbook, rows);
+            using var response = await client.PutAsync(root + "/source", source);
+            Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        }
+
+        async Task MakeDueAsync(DateTimeOffset at) =>
+            await db.ImportSchedules.Where(x => x.Id == scheduleId).ExecuteUpdateAsync(x => x.SetProperty(s => s.NextRunAt, at));
+
+        async Task<JsonElement> AwaitRunAsync(string status)
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            while (true)
+            {
+                var history = await client.GetFromJsonAsync<JsonElement>(root + "/runs", deadline.Token);
+                foreach (var run in history.GetProperty("runs").EnumerateArray())
+                    if (Text(run, "status") == status) return run;
+                await Task.Delay(250, deadline.Token);
+            }
+        }
+    }
+
     private static string? Text(JsonElement row, string field) => row.GetProperty(field).GetString();
     private static JsonElement Document(JsonElement preview, string reference) =>
         preview.GetProperty("purchaseOrders").EnumerateArray().Single(doc => Text(doc, "refNumber") == reference);
@@ -134,7 +253,9 @@ public sealed class PurchaseOrderImportApiTests
 
     private sealed class FakePurchasing(string country) : IBillGateway, IPurchaseOrderGateway
     {
+        private int lateChecks;
         public volatile bool LateDuplicate;
+        public volatile bool DuplicateOnLateRecheck;
         public volatile PurchaseOrderPreferences Preferences = new(true, true, false);
         public ConcurrentQueue<PreparedBill> Created { get; } = new();
 
@@ -154,8 +275,12 @@ public sealed class PurchaseOrderImportApiTests
             throw new NotSupportedException();
         public Task<PurchaseOrderPreferences> ReadPurchaseOrderPreferencesAsync(string realmId, CancellationToken ct) =>
             Task.FromResult(Preferences);
-        public Task<string?> FindPurchaseOrderIdAsync(string realmId, string refNumber, CancellationToken ct) =>
-            Task.FromResult<string?>(refNumber == "DUP" || (refNumber == "LATE" && LateDuplicate) ? "existing" : null);
+        public Task<string?> FindPurchaseOrderIdAsync(string realmId, string refNumber, CancellationToken ct)
+        {
+            var duplicate = refNumber == "DUP" ||
+                (refNumber == "LATE" && (LateDuplicate || (DuplicateOnLateRecheck && Interlocked.Increment(ref lateChecks) > 1)));
+            return Task.FromResult<string?>(duplicate ? "existing" : null);
+        }
         public Task<string> CreatePurchaseOrderAsync(string realmId, PreparedBill purchaseOrder, CancellationToken ct)
         {
             Created.Enqueue(purchaseOrder);

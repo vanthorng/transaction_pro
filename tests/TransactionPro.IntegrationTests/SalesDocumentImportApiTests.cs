@@ -180,6 +180,8 @@ public sealed class SalesDocumentImportApiTests
     [Theory]
     [InlineData(SalesDocumentEntity.SalesReceipt, false, "US")]
     [InlineData(SalesDocumentEntity.CreditMemo, true, "NonUS")]
+    [InlineData(SalesDocumentEntity.Estimate, false, "US")]
+    [InlineData(SalesDocumentEntity.Estimate, true, "NonUS")]
     public async Task ScheduleUsesSnapshottedMappingAndRecordsValidationAndImportOutcomes(SalesDocumentEntity entity, bool workbook, string region)
     {
         const string realm = "scheduled-sales-realm";
@@ -211,6 +213,7 @@ public sealed class SalesDocumentImportApiTests
             ["LineItem"] = "Product", ["LineAmount"] = "Amount"
         };
         if (entity == SalesDocumentEntity.SalesReceipt) fields.Add("DepositToAccount", "Ledger");
+        else if (entity == SalesDocumentEntity.Estimate) fields.Add("ExpirationDate", "Valid until");
         else
         {
             fields.Add("LineTaxCode", "Tax");
@@ -242,16 +245,25 @@ public sealed class SalesDocumentImportApiTests
         await db.MappingPresets.Where(x => x.Id == preset).ExecuteUpdateAsync(s => s.SetProperty(x => x.FieldsJson, "{}"));
 
         var headers = fields.Values.ToArray();
-        var good = entity == SalesDocumentEntity.SalesReceipt
-            ? new[] { "GOOD", "Acme", "2026-12-12", "Parts", "25", "Checking" }
-            : new[] { "GOOD", "Acme", "2026-12-12", "Parts", "25", "GST", "TaxExcluded" };
+        string[][] validRows =
+        [
+            headers,
+            entity switch
+            {
+                SalesDocumentEntity.SalesReceipt => ["GOOD", "Acme", "2026-12-12", "Parts", "25", "Checking"],
+                SalesDocumentEntity.Estimate => ["GOOD", "Acme", "2026-12-12", "Parts", "25", "2027-01-12"],
+                _ => ["GOOD", "Acme", "2026-12-12", "Parts", "25", "GST", "TaxExcluded"]
+            }
+        ];
+        var good = validRows[1];
         using var unmapped = MakeUpload(realm, region, workbook, [[..headers, "Card number"], [..good, "unmapped data"]]);
         using var rejectedSource = await client.PutAsync(root + "/source", unmapped);
         Assert.Equal(HttpStatusCode.BadRequest, rejectedSource.StatusCode);
 
         var bad = (string[])good.Clone();
         bad[0] = "BAD";
-        bad[1] = "Unknown";
+        if (entity == SalesDocumentEntity.Estimate) bad[5] = "2026-12-11";
+        else bad[1] = "Unknown";
         using var mixed = MakeUpload(realm, region, workbook, [headers, good, bad]);
         using var pending = await client.PutAsync(root + "/source", mixed);
         pending.EnsureSuccessStatusCode();
@@ -263,16 +275,23 @@ public sealed class SalesDocumentImportApiTests
         var failure = await client.GetFromJsonAsync<JsonElement>($"{root}/runs/{failedId}");
         var issue = Assert.Single(failure.GetProperty("validation").EnumerateArray());
         Assert.Equal("BAD", Field(issue, "refNumber"));
-        AssertIssue(issue, "CUSTOMER_NOT_FOUND");
+        AssertIssue(issue, entity == SalesDocumentEntity.Estimate ? "EXPIRATION_DATE_INVALID" : "CUSTOMER_NOT_FOUND");
+        Assert.Equal(3, Assert.Single(Assert.Single(issue.GetProperty("issues").EnumerateArray())
+            .GetProperty("rows").EnumerateArray()).GetInt32());
         Assert.Empty(gateway.Created);
 
         var failedJob = failed.GetProperty("importJobId").GetGuid();
-        var submitPath = entity == SalesDocumentEntity.SalesReceipt ? "sales-receipts" : "credit-memos";
+        var submitPath = entity switch
+        {
+            SalesDocumentEntity.SalesReceipt => "sales-receipts",
+            SalesDocumentEntity.Estimate => "estimates",
+            _ => "credit-memos"
+        };
         using var manualSubmit = await client.PostAsJsonAsync($"/api/imports/{submitPath}/{failedJob}/submit",
             new SubmitRequest(realm, 1, ["GOOD"]));
         Assert.Equal(HttpStatusCode.BadRequest, manualSubmit.StatusCode);
 
-        using var valid = MakeUpload(realm, region, workbook, [headers, good]);
+        using var valid = MakeUpload(realm, region, workbook, validRows);
         using var uploaded = await client.PutAsync(root + "/source", valid);
         uploaded.EnsureSuccessStatusCode();
         await MakeDueAsync(now.AddMinutes(-2));
@@ -284,8 +303,9 @@ public sealed class SalesDocumentImportApiTests
         var written = Assert.Single(gateway.Created);
         Assert.Equal(entity, written.Entity);
         Assert.Equal(25m, Assert.Single(written.Document.Lines).Amount);
-        if (workbook) Assert.Equal("gst-1", Assert.Single(written.Document.Lines).TaxCode);
-        else Assert.Equal("bank-1", written.Document.DepositAccountId);
+        if (entity == SalesDocumentEntity.CreditMemo) Assert.Equal("gst-1", Assert.Single(written.Document.Lines).TaxCode);
+        if (entity == SalesDocumentEntity.SalesReceipt) Assert.Equal("bank-1", written.Document.DepositAccountId);
+        if (entity == SalesDocumentEntity.Estimate) Assert.Equal(new DateOnly(2027, 1, 12), written.Document.ExpirationDate);
 
         await MakeDueAsync(now.AddMinutes(-1));
         await AwaitRunAsync("NoSource");

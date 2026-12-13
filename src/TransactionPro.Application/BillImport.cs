@@ -65,7 +65,10 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
         "LineItem", "LineDesc", "LineQty", "LineUnitPrice", "LineAmount", "LineTaxCode"
     };
 
-    private static readonly IReadOnlySet<string> PurchaseOrderFields = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    internal static readonly string[] RequiredBillFields = ["RefNumber", "Vendor", "TxnDate"];
+    internal static readonly string[] RequiredPurchaseOrderFields = [..RequiredBillFields, "APAccount", "LineItem"];
+
+    internal static readonly IReadOnlySet<string> PurchaseOrderFields = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "RefNumber", "Vendor", "TxnDate", "APAccount", "PrivateNote", "AmountsInclTax",
         "LineItem", "LineDesc", "LineQty", "LineUnitPrice", "LineAmount", "LineTaxCode"
@@ -89,8 +92,8 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
         var document = reader.Read(memory, fileName, sheetName, maxRows: 5_000);
         var import = document;
         if (scheduledMappingJson is not null)
-            import = ImportScheduleMapping.Apply("Bill", document, scheduledMappingJson);
-        string[] requiredFields = purchaseOrder ? ["RefNumber", "Vendor", "TxnDate", "APAccount", "LineItem"] : ["RefNumber", "Vendor", "TxnDate"];
+            import = ImportScheduleMapping.Apply(purchaseOrder ? "PurchaseOrder" : "Bill", document, scheduledMappingJson);
+        var requiredFields = purchaseOrder ? RequiredPurchaseOrderFields : RequiredBillFields;
         var missing = requiredFields.Except(import.Headers, StringComparer.OrdinalIgnoreCase).ToArray();
         if (missing.Length > 0) throw new InvalidDataException($"Missing {label} columns: {string.Join(", ", missing)}");
         if (document.Rows.Count == 0) throw new InvalidDataException($"The file contains no {label} rows");

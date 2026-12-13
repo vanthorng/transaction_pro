@@ -349,7 +349,7 @@ Customer projects, item categories, and item groups are blocked. The worker rech
 
 Use an organization owner or admin session with an active trial and a connected QuickBooks company. Include the bearer token and `X-Organization-Id` header. Clients supply files through the API, one pending upload per schedule.
 
-1. Save a mapping with `POST /api/mappings`. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Customer`, `Vendor`, `Item`, and `Account`. Existing presets without an `entity` field are Invoice presets. Send `US` or `NonUS` for Invoice, Bill, Sales Receipt, and Credit Memo. Omit `region` or use `Any` for Customer, Vendor, Item, and Account. Use `GET /api/mappings?realmId=<id>` to find preset IDs.
+1. Save a mapping with `POST /api/mappings`. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Customer`, `Vendor`, `Item`, and `Account`. Existing presets without an `entity` field are Invoice presets. Send `US` or `NonUS` for the six transaction types. Omit `region` or use `Any` for Customer, Vendor, Item, and Account. Use `GET /api/mappings?realmId=<id>` to find preset IDs.
 2. Create a schedule with `POST /api/import-schedules`. Set `name`, `realmId`, `entity`, `presetId`, `frequency`, `timeZoneId`, and a future `nextRunAt` in ISO 8601 format. Frequencies are `OneTime`, `Daily`, `Weekly`, and `Monthly`. The schedule saves the mapping and region from the preset as they were at creation time.
 3. Send `PUT /api/import-schedules/{scheduleId}/source` as multipart form data with one `file` and an optional `sheetName`. Specify the worksheet for a workbook with multiple sheets. A new valid upload replaces the pending file. Each occurrence consumes at most one file. For recurring schedules, upload a new file before each occurrence. An occurrence without a file records `NoSource`.
 4. Read `GET /api/import-schedules/{scheduleId}/runs` for history and `GET /api/import-schedules/{scheduleId}/runs/{runId}` for validation details and links to the import job and results CSV. History accepts `limit` and returns `nextBefore` for the next page. Use `PATCH /api/import-schedules/{scheduleId}` with `{"active":false}` or `{"active":true}` to pause or resume future runs, and `DELETE /api/import-schedules/{scheduleId}/source` to remove a pending file.
@@ -370,7 +370,7 @@ Use an organization owner or admin session with an active trial and a connected 
 }
 ```
 
-Each file may contain up to 10 MB. Invoice, Bill, Sales Receipt, and Credit Memo files allow up to 5,000 rows and 500 documents. Customer, Vendor, Item, and Account files allow up to 500 rows. Map every populated source column to a supported field. The upload checks the file layout, and the run checks references, amounts, duplicates, and company settings through the existing previews. A validation error on any record stops the entire automatic submission. The worker records individual QuickBooks outcomes for submitted batches. `CompletedWithIssues` means at least one submitted record failed or needs review.
+Each file may contain up to 10 MB. Transaction files allow up to 5,000 rows and 500 documents. Customer, Vendor, Item, and Account files allow up to 500 rows. Map every populated source column to a supported field. The upload checks the file layout, and the run checks references, amounts, duplicates, and company settings through the existing previews. A validation error on any record stops the entire automatic submission. The worker records individual QuickBooks outcomes for submitted batches. `CompletedWithIssues` means at least one submitted record failed or needs review.
 
 For a Sales Receipt file, a mapping can use these source headers.
 
@@ -392,6 +392,30 @@ For a Sales Receipt file, a mapping can use these source headers.
 ```
 
 For a Credit Memo mapping, use `CreditMemo` and omit `DepositToAccount`. Both document types require a reference, customer, date, item, and either a line amount or quantity and unit price. At run time the worker checks the same QuickBooks company settings, references, taxes, and duplicates as the immediate import. A failed validation appears in run details with the document reference and source row numbers.
+
+For an Estimate mapping, use `Estimate` with `RefNumber`, `Customer`, `TxnDate`, `LineItem`, and `LineAmount` or both `LineQty` and `LineUnitPrice`. Map `ExpirationDate` if the source includes an expiration date.
+
+For a Purchase Order mapping, use `PurchaseOrder` with `RefNumber`, `Vendor`, `TxnDate`, `APAccount`, `LineItem`, and either `LineAmount` or both `LineQty` and `LineUnitPrice`. For example, map the canonical fields on the left to the file's headers on the right.
+
+```json
+{
+  "realmId": "<connected QBO company ID>",
+  "name": "Purchase order spreadsheet",
+  "entity": "PurchaseOrder",
+  "region": "US",
+  "fields": {
+    "RefNumber": "Order number",
+    "Vendor": "Supplier",
+    "TxnDate": "Order date",
+    "APAccount": "Payables ledger",
+    "LineItem": "Product",
+    "LineQty": "Count",
+    "LineUnitPrice": "Unit cost"
+  }
+}
+```
+
+A file with any Estimate or Purchase Order preview error records `ValidationFailed` and creates no documents. Valid runs submit automatically at the scheduled time. See the [Estimate and Purchase Order import rules](#import-qbo-estimates-and-purchase-orders) for company settings and accepted fields.
 
 For a Customer file with `Client` and `Inbox` headers, save this region-neutral mapping.
 

@@ -15,10 +15,12 @@ public static class ImportScheduleMapping
     {
         "INVOICE" => "Invoice", "BILL" => "Bill", "CUSTOMER" => "Customer", "VENDOR" => "Vendor",
         "ITEM" => "Item", "ACCOUNT" => "Account", "SALESRECEIPT" => "SalesReceipt", "CREDITMEMO" => "CreditMemo",
+        "ESTIMATE" => "Estimate", "PURCHASEORDER" => "PurchaseOrder",
         _ => null
     };
 
-    public static bool RequiresRegion(string entity) => entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo";
+    public static bool RequiresRegion(string entity) =>
+        entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder";
 
     public static int RowLimit(string entity) => RequiresRegion(entity) ? MaxRows : MaxListRows;
 
@@ -28,8 +30,9 @@ public static class ImportScheduleMapping
         (IReadOnlySet<string> Supported, string[] Required) schema = entity switch
         {
             "Invoice" => (InvoiceMap.SupportedFields, ["RefNumber", "Customer", "TxnDate", "LineItem"]),
-            "Bill" => (PreviewBills.SupportedFields, ["RefNumber", "Vendor", "TxnDate"]),
-            "SalesReceipt" or "CreditMemo" => (PreviewSalesDocuments.SupportedFields(Enum.Parse<SalesDocumentEntity>(entity)),
+            "Bill" => (PreviewBills.SupportedFields, PreviewBills.RequiredBillFields),
+            "PurchaseOrder" => (PreviewBills.PurchaseOrderFields, PreviewBills.RequiredPurchaseOrderFields),
+            "SalesReceipt" or "CreditMemo" or "Estimate" => (PreviewSalesDocuments.SupportedFields(Enum.Parse<SalesDocumentEntity>(entity)),
                 PreviewSalesDocuments.RequiredFields),
             "Customer" => (PreviewContacts.SupportedFields(ContactEntity.Customer), []),
             "Vendor" => (PreviewContacts.SupportedFields(ContactEntity.Vendor), []),
@@ -45,7 +48,7 @@ public static class ImportScheduleMapping
         }
         if (schema.Required.Any(x => !result.ContainsKey(x)))
             throw new InvalidDataException($"Mapping must include {string.Join(", ", schema.Required)}");
-        if (entity is "SalesReceipt" or "CreditMemo" && !result.ContainsKey("LineAmount") &&
+        if (entity is ("SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder") && !result.ContainsKey("LineAmount") &&
             !(result.ContainsKey("LineQty") && result.ContainsKey("LineUnitPrice")))
             throw new InvalidDataException("Mapping must include LineAmount or both LineQty and LineUnitPrice");
         if (entity is "Customer" or "Vendor" && !PreviewContacts.NameFields.Any(result.ContainsKey))

@@ -130,11 +130,12 @@ public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices inv
                     file, run.SourceSheet, schedule.MappingJson, null, Scheduled: true), ct);
                 return invoice is null ? null : new(invoice.JobId, invoice.PreviewVersion,
                     invoice.Invoices.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
-            case "Bill":
-                var bill = await bills.ExecuteAsync(operatorId, realmId, Enum.Parse<Region>(schedule.Region), fileName, file,
-                    run.SourceSheet, ct, schedule.MappingJson);
-                return new(bill.JobId, bill.PreviewVersion, bill.Bills.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
-            case "SalesReceipt" or "CreditMemo":
+            case "Bill" or "PurchaseOrder":
+                var purchase = await bills.ExecuteAsync(operatorId, realmId, Enum.Parse<Region>(schedule.Region), fileName, file,
+                    run.SourceSheet, ct, schedule.MappingJson, purchaseOrder: schedule.Entity == "PurchaseOrder");
+                return new(purchase.JobId, purchase.PreviewVersion,
+                    purchase.Bills.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
+            case "SalesReceipt" or "CreditMemo" or "Estimate":
                 var salesDocument = await sales.ExecuteAsync(operatorId, realmId, Enum.Parse<Region>(schedule.Region),
                     Enum.Parse<SalesDocumentEntity>(schedule.Entity), fileName, file, run.SourceSheet, ct, schedule.MappingJson);
                 return new(salesDocument.JobId, salesDocument.PreviewVersion,
