@@ -14,6 +14,11 @@ public static class IntuitSalesDocumentFactory
                 DepositToAccountRef = document.DepositAccountId is { } account ? new ReferenceType { Value = account } : null
             },
             SalesDocumentEntity.CreditMemo => new CreditMemo(),
+            SalesDocumentEntity.Estimate => new Estimate
+            {
+                ExpirationDate = document.ExpirationDate?.ToDateTime(TimeOnly.MinValue) ?? default,
+                ExpirationDateSpecified = document.ExpirationDate.HasValue
+            },
             _ => throw new ArgumentOutOfRangeException(nameof(entity))
         };
         transaction.PrivateNote = string.IsNullOrWhiteSpace(document.PrivateNote) ? null : document.PrivateNote;

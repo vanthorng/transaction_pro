@@ -55,6 +55,7 @@ builder.Services.AddHttpClient<OAuthService>(client => client.Timeout = TimeSpan
 builder.Services.AddScoped<IConnectionService>(sp => sp.GetRequiredService<OAuthService>());
 builder.Services.AddScoped<IQboGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IBillGateway, IntuitQboGateway>();
+builder.Services.AddScoped<IPurchaseOrderGateway, IntuitQboGateway>();
 builder.Services.AddScoped<ISalesDocumentGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IContactGateway, IntuitQboGateway>();
 builder.Services.AddScoped<ICatalogGateway, IntuitQboGateway>();
@@ -69,6 +70,7 @@ builder.Services.AddScoped<ExportWorkflow>();
 builder.Services.AddScoped<ITabularReader, TabularReader>();
 builder.Services.AddScoped<IImportStore, EfImportStore>();
 builder.Services.AddScoped<IBillPreviewStore, EfImportStore>();
+builder.Services.AddScoped<IPurchaseOrderPreviewStore, EfImportStore>();
 builder.Services.AddScoped<ISalesDocumentPreviewStore, EfImportStore>();
 builder.Services.AddScoped<IContactPreviewStore, EfImportStore>();
 builder.Services.AddScoped<ICatalogPreviewStore, EfImportStore>();

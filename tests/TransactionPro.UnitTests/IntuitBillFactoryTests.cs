@@ -1,4 +1,6 @@
+using System.Text.Json;
 using Intuit.Ipp.Data;
+using Intuit.Ipp.Utility;
 using TransactionPro.Application;
 using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
@@ -7,6 +9,29 @@ namespace TransactionPro.UnitTests;
 
 public sealed class IntuitBillFactoryTests
 {
+    [Fact]
+    public void SerializesPurchaseOrderWithItemAndPayablesReferences()
+    {
+        var order = IntuitBillFactory.BuildPurchaseOrder(new PreparedBill("PO-7", "Acme", "vendor-id",
+            new DateOnly(2026, 12, 12), null, "payable-id", null, "Note", Region.NonUS, "TaxExcluded",
+            [new("item-id", true, "Parts", 15m, 2m, 7.5m, "tax-id", 2)], [2], []));
+
+        using var json = JsonDocument.Parse(new JsonObjectSerializer().Serialize(order));
+        var payload = json.RootElement;
+        Assert.Equal("PO-7", payload.GetProperty("DocNumber").GetString());
+        Assert.Equal("vendor-id", payload.GetProperty("VendorRef").GetProperty("value").GetString());
+        Assert.Equal("payable-id", payload.GetProperty("APAccountRef").GetProperty("value").GetString());
+        Assert.Equal("TaxExcluded", payload.GetProperty("GlobalTaxCalculation").GetString());
+        var line = Assert.Single(payload.GetProperty("Line").EnumerateArray());
+        Assert.Equal("ItemBasedExpenseLineDetail", line.GetProperty("DetailType").GetString());
+        Assert.Equal(15m, line.GetProperty("Amount").GetDecimal());
+        var detail = line.GetProperty("ItemBasedExpenseLineDetail");
+        Assert.Equal("item-id", detail.GetProperty("ItemRef").GetProperty("value").GetString());
+        Assert.Equal(2m, detail.GetProperty("Qty").GetDecimal());
+        Assert.Equal(7.5m, detail.GetProperty("UnitPrice").GetDecimal());
+        Assert.Equal("tax-id", detail.GetProperty("TaxCodeRef").GetProperty("value").GetString());
+    }
+
     [Fact]
     public void BuildsVendorBillWithItemExpenseTermAndRegionalTax()
     {

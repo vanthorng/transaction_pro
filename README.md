@@ -54,7 +54,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 
 | Operation | Supported now |
 | --- | --- |
-| Import | Invoice, Bill, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. Invoice and Bill support US and Non-US templates. |
+| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. All six transaction types support US and Non-US companies. |
 | Export | Invoice, Bill, Sales Receipt, Credit Memo, Customer, Vendor, Item, and Account CSV with selected fields. All four transaction types support transaction date filters. |
 | Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, and Credit Memo by QuickBooks ID, with preview, confirmation, and run history. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
@@ -192,6 +192,28 @@ SR-104,,,Parts,1,25,
 - Use a single-currency QuickBooks company. Enable custom transaction numbers so the importer can preserve and check `RefNumber`. Credit Memo imports also require QuickBooks to report that automatic credit application is off. The worker rechecks these settings before writing. [Intuit company preferences](https://developer.intuit.com/docs/api/accounting/preferences) · [Automatic credit application](https://quickbooks.intuit.com/learn-support/en-us/help-article/customer-refunds-credits/create-apply-credit-memos-delayed-credits-online/L5kne9EiI_US_en_US)
 
 Review each preview document's `issues`. Submit eligible references to the matching `POST /api/imports/sales-receipts/{jobId}/submit` or `POST /api/imports/credit-memos/{jobId}/submit` endpoint with `realmId`, `previewVersion`, and `refNumbers`. Follow the returned status URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>`. Reconcile any `NeedsReview` result in QuickBooks before submitting that reference elsewhere.
+
+### Import QBO estimates and purchase orders
+
+Open [Scalar API reference](http://localhost:5000/scalar/v1) and choose **Estimate imports** or **Purchase Order imports**. Call `POST /api/imports/estimates/preview` or `POST /api/imports/purchase-orders/preview` as an organization member with an active trial and company access. Send multipart form data with `realmId`, `region` (`US` or `NonUS`), and a CSV or XLSX `file`. Set `sheetName` to select an XLSX worksheet. Each file supports up to 10 MB, 5,000 rows, and 500 documents.
+
+An Estimate requires `RefNumber`, `Customer`, `TxnDate`, `LineItem`, and either `LineAmount` or both `LineQty` and `LineUnitPrice`. Optional `ExpirationDate` must be on or after `TxnDate`. Use a single-currency company with custom sales transaction numbers enabled. [Intuit Estimate API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Estimate)
+
+```csv
+RefNumber,Customer,TxnDate,ExpirationDate,LineItem,LineAmount,PrivateNote
+EST-104,Acme,2026-12-12,2027-01-12,Consulting,100,December estimate
+EST-104,,,,Parts,25,
+```
+
+A Purchase Order requires `RefNumber`, `Vendor`, `TxnDate`, an `APAccount` that resolves to an Accounts Payable account, and item lines. Use a single-currency company with purchase orders and custom purchase transaction numbers enabled. Optional fields include `PrivateNote` and `LineDesc`. For Non-US purchase orders, use `AmountsInclTax` and `LineTaxCode` for regional tax. [Intuit Purchase Order API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/PurchaseOrder)
+
+```csv
+RefNumber,Vendor,TxnDate,APAccount,LineItem,LineQty,LineUnitPrice
+PO-104,Acme Supply,2026-12-12,Accounts Payable,Parts,4,12.50
+PO-104,,,,Supplies,2,8.25
+```
+
+Repeat `RefNumber` on each line. Preview lists the source rows and validation issues without creating documents. Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/estimates/{jobId}/submit` or `POST /api/imports/purchase-orders/{jobId}/submit`. Follow the returned status URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>`. The worker checks company settings and duplicate numbers again before creation. For `NeedsReview` outcomes, reconcile the reference in QuickBooks.
 
 ### Bulk delete QBO transactions
 

@@ -19,10 +19,17 @@ public sealed class SalesDocumentImportApiTests
     [Theory]
     [InlineData(SalesDocumentEntity.SalesReceipt, false, "US")]
     [InlineData(SalesDocumentEntity.CreditMemo, true, "NonUS")]
+    [InlineData(SalesDocumentEntity.Estimate, false, "US")]
+    [InlineData(SalesDocumentEntity.Estimate, true, "NonUS")]
     public async Task ValidatesPreviewAndImportsOnlySelectedEligibleSalesDocuments(SalesDocumentEntity entity, bool workbook, string region)
     {
         const string realm = "sales-import-realm";
-        var root = entity == SalesDocumentEntity.SalesReceipt ? "/api/imports/sales-receipts" : "/api/imports/credit-memos";
+        var root = entity switch
+        {
+            SalesDocumentEntity.SalesReceipt => "/api/imports/sales-receipts",
+            SalesDocumentEntity.CreditMemo => "/api/imports/credit-memos",
+            _ => "/api/imports/estimates"
+        };
         var other = entity == SalesDocumentEntity.SalesReceipt ? "/api/imports/credit-memos" : "/api/imports/sales-receipts";
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
@@ -53,8 +60,18 @@ public sealed class SalesDocumentImportApiTests
         using var invalidFile = await client.PostAsync(root + "/preview", invalid);
         Assert.Equal(HttpStatusCode.BadRequest, invalidFile.StatusCode);
 
-        var extraHeader = entity == SalesDocumentEntity.SalesReceipt ? "DepositToAccount" : "LineTaxCode";
-        var extraValue = entity == SalesDocumentEntity.SalesReceipt ? "Checking" : "GST";
+        var extraHeader = entity switch
+        {
+            SalesDocumentEntity.SalesReceipt => "DepositToAccount",
+            SalesDocumentEntity.CreditMemo => "LineTaxCode",
+            _ => "ExpirationDate"
+        };
+        var extraValue = entity switch
+        {
+            SalesDocumentEntity.SalesReceipt => "Checking",
+            SalesDocumentEntity.CreditMemo => "GST",
+            _ => "2027-01-12"
+        };
         var taxMode = workbook ? "TaxExcluded" : "";
         string[][] rows =
         [
@@ -67,7 +84,7 @@ public sealed class SalesDocumentImportApiTests
             ["NEG", "Acme", "2026-12-12", "Parts", "-20", extraValue, taxMode],
             ["ACCOUNT-OR-TAX", "Acme", "2026-12-12", "Parts", "20", "Invalid", taxMode]
         ];
-        if (workbook)
+        if (entity == SalesDocumentEntity.CreditMemo)
         {
             string[][] missingMode = [rows[0], ["TAX", "Acme", "2026-12-12", "Parts", "20", "GST", ""]];
             AssertIssue(Document(await PreviewAsync(missingMode), "TAX"), "TAX_MODE_REQUIRED");
@@ -80,7 +97,16 @@ public sealed class SalesDocumentImportApiTests
         AssertIssue(Document(preview, "BAD"), "CUSTOMER_NOT_FOUND");
         AssertIssue(Document(preview, "DUP"), "DUPLICATE_DOC_NUMBER");
         AssertIssue(Document(preview, "NEG"), "LINE_INVALID");
-        AssertIssue(Document(preview, "ACCOUNT-OR-TAX"), workbook ? "TAX_CODE_NOT_FOUND" : "DEPOSIT_ACCOUNT_INVALID");
+        var invalidFieldCode = entity switch
+        {
+            SalesDocumentEntity.SalesReceipt => "DEPOSIT_ACCOUNT_INVALID",
+            SalesDocumentEntity.CreditMemo => "TAX_CODE_NOT_FOUND",
+            _ => "EXPIRATION_DATE_INVALID"
+        };
+        AssertIssue(Document(preview, "ACCOUNT-OR-TAX"), invalidFieldCode);
+        if (entity == SalesDocumentEntity.Estimate)
+            AssertIssue(Document(await PreviewAsync([rows[0], ["EARLY", "Acme", "2026-12-12", "Parts", "20", "2026-12-11", taxMode]]),
+                "EARLY"), "EXPIRATION_DATE_INVALID");
         Assert.Empty(gateway.Created);
 
         var id = preview.GetProperty("jobId").GetGuid();
@@ -102,10 +128,12 @@ public sealed class SalesDocumentImportApiTests
         var createdDocument = Assert.Single(gateway.Created);
         Assert.Equal(entity, createdDocument.Entity);
         Assert.Equal("GOOD", createdDocument.Document.RefNumber);
-        if (workbook)
+        if (entity == SalesDocumentEntity.CreditMemo)
             Assert.All(createdDocument.Document.Lines, line => Assert.Equal("gst-1", line.TaxCode));
-        else
+        if (entity == SalesDocumentEntity.SalesReceipt)
             Assert.Equal("bank-1", createdDocument.Document.DepositAccountId);
+        if (entity == SalesDocumentEntity.Estimate)
+            Assert.Equal(new DateOnly(2027, 1, 12), createdDocument.Document.ExpirationDate);
         var csv = await client.GetStringAsync($"/api/imports/{id}/results.csv?realmId={realm}");
         Assert.Contains("\"2;3\",\"Succeeded\",\"qbo-doc-1\"", csv);
         Assert.DoesNotContain("\"BAD\"", csv);
@@ -282,7 +310,7 @@ public sealed class SalesDocumentImportApiTests
         }
     }
 
-    private static MultipartFormDataContent MakeUpload(string realm, string region, bool workbook, string[][] rows)
+    internal static MultipartFormDataContent MakeUpload(string realm, string region, bool workbook, string[][] rows)
     {
         var content = new MultipartFormDataContent();
         content.Add(new StringContent(realm), "realmId");

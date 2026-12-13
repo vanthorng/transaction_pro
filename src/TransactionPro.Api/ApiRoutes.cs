@@ -54,7 +54,11 @@ public static partial class ApiRoutes
             .WithDescription("Send the preview's realmId, previewVersion, and selected refNumbers. The background worker processes accepted invoices.");
         MapSalesDocumentImport(app, SalesDocumentEntity.SalesReceipt, "sales-receipts", "Sales Receipt");
         MapSalesDocumentImport(app, SalesDocumentEntity.CreditMemo, "credit-memos", "Credit Memo");
-        app.MapPost("/api/imports/bills/preview", BillPreview)
+        MapSalesDocumentImport(app, SalesDocumentEntity.Estimate, "estimates", "Estimate");
+        MapPurchaseOrderImport(app);
+        app.MapPost("/api/imports/bills/preview",
+            (HttpRequest request, PreviewBills preview, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
+                BillPreview(request, preview, db, tenant, ct))
             .Accepts<BillUploadForm>("multipart/form-data")
             .DisableAntiforgery()
             .WithTags("Bill imports").WithSummary("Validate a CSV or XLSX Bill file without writing to QBO")
@@ -266,7 +270,7 @@ public static partial class ApiRoutes
     }
 
     private static async Task<IResult> BillPreview(HttpRequest request, PreviewBills preview, ImportDbContext db,
-        RequestTenant tenant, CancellationToken ct)
+        RequestTenant tenant, CancellationToken ct, bool purchaseOrder = false)
     {
         if (!request.HasFormContentType) return Results.BadRequest(new { error = "Use multipart form data" });
         try
@@ -279,18 +283,25 @@ public static partial class ApiRoutes
                 !regionText.Equals("NonUS", StringComparison.OrdinalIgnoreCase))
                 return Results.BadRequest(new { error = "region must be US or NonUS" });
             var file = form.Files.GetFile("file");
-            if (file is null || file.Length == 0 || file.Length > 10 * 1024 * 1024)
+            if (file is null || file.Length == 0 || file.Length > 10 * 1024 * 1024 || (purchaseOrder && form.Files.Count != 1))
                 return Results.BadRequest(new { error = "File must be 1 byte to 10 MB" });
             await using var stream = file.OpenReadStream();
             var sheet = form["sheetName"].ToString();
-            return Results.Ok(await preview.ExecuteAsync(tenant.OperatorId, realmId, Enum.Parse<Region>(regionText, true),
-                file.FileName, stream, sheet.Length == 0 ? null : sheet, ct));
+            var result = await preview.ExecuteAsync(tenant.OperatorId, realmId, Enum.Parse<Region>(regionText, true),
+                file.FileName, stream, sheet.Length == 0 ? null : sheet, ct, purchaseOrder: purchaseOrder);
+            return purchaseOrder
+                ? Results.Ok(new PurchaseOrderPreviewResult(result.JobId, result.PreviewVersion, result.SheetNames,
+                    result.Headers, result.IgnoredHeaders, result.Bills))
+                : Results.Ok(result);
         }
         catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
         catch (Microsoft.VisualBasic.FileIO.MalformedLineException)
         { return Results.BadRequest(new { error = "Malformed CSV row" }); }
+        catch (Exception ex) when (purchaseOrder && ex is
+            (DocumentFormat.OpenXml.Packaging.OpenXmlPackageException or System.Xml.XmlException or FormatException))
+        { return Results.BadRequest(new { error = "Malformed XLSX file." }); }
         catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
-        { return Results.Problem("Could not validate the bill against QuickBooks Online.", statusCode: 502); }
+        { return Results.Problem("Could not validate the document against QuickBooks Online.", statusCode: 502); }
     }
 
     private static async Task<IResult> Status(Guid jobId, string realmId, IImportStore store, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
@@ -313,8 +324,8 @@ public static partial class ApiRoutes
         }
         var references = job.Entity switch
         {
-            "Bill" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
-            "SalesReceipt" or "CreditMemo" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
+            "Bill" or "PurchaseOrder" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
+            "SalesReceipt" or "CreditMemo" or "Estimate" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.SourceRows)),
             "Item" or "Account" => (JsonSerializer.Deserialize<PreparedCatalogEntry[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.Name, x.SourceRows)),
             _ => (JsonSerializer.Deserialize<PreparedInvoice[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows))

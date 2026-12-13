@@ -29,6 +29,8 @@ public sealed partial class IntuitQboGateway : ISalesDocumentGateway
                 .ExecuteIdsQuery($"select * from SalesReceipt {filter}").FirstOrDefault()?.Id,
             SalesDocumentEntity.CreditMemo => new QueryService<CreditMemo>(context)
                 .ExecuteIdsQuery($"select * from CreditMemo {filter}").FirstOrDefault()?.Id,
+            SalesDocumentEntity.Estimate => new QueryService<Estimate>(context)
+                .ExecuteIdsQuery($"select * from Estimate {filter}").FirstOrDefault()?.Id,
             _ => throw new ArgumentOutOfRangeException(nameof(entity))
         }, ct);
     }
@@ -56,6 +58,7 @@ public sealed partial class IntuitQboGateway : ISalesDocumentGateway
             {
                 SalesReceipt receipt => service.Add(receipt),
                 CreditMemo memo => service.Add(memo),
+                Estimate estimate => service.Add(estimate),
                 _ => throw new ArgumentOutOfRangeException(nameof(entity))
             }, ct);
             if (created?.Id is not { Length: > 0 } id || !string.Equals(created.DocNumber, document.RefNumber, StringComparison.OrdinalIgnoreCase))

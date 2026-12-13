@@ -4,11 +4,11 @@ using TransactionPro.Domain;
 
 namespace TransactionPro.Application;
 
-public enum SalesDocumentEntity { SalesReceipt, CreditMemo }
+public enum SalesDocumentEntity { SalesReceipt, CreditMemo, Estimate }
 
 public sealed record PreparedSalesDocument(string RefNumber, string CustomerId, DateOnly Date, Region Region,
     IReadOnlyList<PreparedLine> Lines, int[] SourceRows, IReadOnlyList<InvoiceIssue> Issues, string AmountsInclTax,
-    string? DepositAccountId, string PrivateNote)
+    string? DepositAccountId, string PrivateNote, DateOnly? ExpirationDate = null)
 {
     public PreparedInvoice SalesLines() => new(RefNumber, CustomerId, Date, Region, Lines, SourceRows, Issues, AmountsInclTax);
 }
@@ -56,10 +56,14 @@ public sealed class PreviewSalesDocuments(ITabularReader reader, IQboGateway qbo
     private static readonly IReadOnlySet<string> SalesReceiptFields =
         new HashSet<string>(CreditMemoFields.Append("DepositToAccount"), StringComparer.OrdinalIgnoreCase);
 
+    private static readonly IReadOnlySet<string> EstimateFields =
+        new HashSet<string>(CreditMemoFields.Append("ExpirationDate"), StringComparer.OrdinalIgnoreCase);
+
     internal static IReadOnlySet<string> SupportedFields(SalesDocumentEntity entity) => entity switch
     {
         SalesDocumentEntity.SalesReceipt => SalesReceiptFields,
         SalesDocumentEntity.CreditMemo => CreditMemoFields,
+        SalesDocumentEntity.Estimate => EstimateFields,
         _ => throw new ArgumentOutOfRangeException(nameof(entity))
     };
 
@@ -93,6 +97,19 @@ public sealed class PreviewSalesDocuments(ITabularReader reader, IQboGateway qbo
             var issues = candidate.Issues.ToList();
             var note = Header(rows, "PrivateNote", candidate, issues);
             var depositAccount = Header(rows, "DepositToAccount", candidate, issues);
+            DateOnly? expirationDate = null;
+            if (entity == SalesDocumentEntity.Estimate)
+            {
+                var expiration = Header(rows, "ExpirationDate", candidate, issues);
+                if (expiration.Length > 0)
+                {
+                    if (!DateOnly.TryParseExact(expiration, ["yyyy-MM-dd", "M/d/yyyy"], CultureInfo.InvariantCulture,
+                            DateTimeStyles.None, out var parsed) || parsed < candidate.Date)
+                        issues.Add(new("EXPIRATION_DATE_INVALID", "ExpirationDate must be a valid date on or after TxnDate.", candidate.SourceRows));
+                    else
+                        expirationDate = parsed;
+                }
+            }
             if (preferences.BlockReason(entity) is { } restriction)
                 issues.Add(new(restriction.Code, restriction.Message, candidate.SourceRows));
             if (candidate.RefNumber.Length > 21 || candidate.RefNumber.Any(char.IsControl) ||
@@ -142,7 +159,7 @@ public sealed class PreviewSalesDocuments(ITabularReader reader, IQboGateway qbo
                     entity.ToString(), (realm, reference, token) => gateway.FindSalesDocumentIdAsync(realm, entity, reference, token), ct);
             }
             documents.Add(new(prepared.RefNumber, prepared.CustomerId, prepared.Date, prepared.Region, prepared.Lines,
-                prepared.SourceRows, prepared.Issues, prepared.AmountsInclTax, accountId, note));
+                prepared.SourceRows, prepared.Issues, prepared.AmountsInclTax, accountId, note, expirationDate));
         }
 
         var saved = await store.SaveSalesPreviewAsync(operatorId, realmId, region, entity, Path.GetFileName(fileName), hash, documents, ct);
