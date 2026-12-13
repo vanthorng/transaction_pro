@@ -55,7 +55,8 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
             if (issue is "already_inactive" or "already_active")
                 rows[i] = WithOutcome(candidate with { Row = candidate.Row with { Active = issue == "already_active" } }, "Skipped", issue);
             else if (issue is not null) rows[i] = WithOutcome(candidate, "Skipped", issue);
-            else if ((job.ScheduledAt is not null || reactivate is not null || update is not null || BulkAction.IsSalesDocument(job.Entity)) && !await store.CanExecuteAsync(job, ct))
+            else if ((job.ScheduledAt is not null || reactivate is not null || update is not null ||
+                BulkAction.IsSalesDocument(job.Entity) || BulkAction.IsOrderDocument(job.Entity)) && !await store.CanExecuteAsync(job, ct))
             {
                 await SkipUnauthorizedAsync(job.Id, rows, i, store, ct);
                 return;

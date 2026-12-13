@@ -56,7 +56,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | --- | --- |
 | Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. All six transaction types support US and Non-US companies. |
 | Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Customer, Vendor, Item, and Account CSV with selected fields. All six transaction types support transaction date filters. |
-| Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, and Credit Memo by QuickBooks ID, with preview, confirmation, and run history. |
+| Delete | Bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, and Purchase Order by QuickBooks ID, with preview, confirmation, and run history. Invoice, Bill, Sales Receipt, and Credit Memo also support one-time scheduled deletion. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
 | Schedule | One-time, daily, weekly, and monthly exports and imports, with pause/resume and import run history. |
@@ -241,13 +241,15 @@ Repeat `RefNumber` on each line. Preview lists the source rows and validation is
 
 An organization owner or admin with an active trial can delete up to 25 records of a single type in one job. Deletion is permanent. Use the QuickBooks `Id` column from the matching export. QuickBooks transaction IDs are strings in these requests.
 
-1. Send `POST /api/deletes/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"Invoice","ids":["1042","1043"]}`. Use `Invoice`, `Bill`, `SalesReceipt`, or `CreditMemo` as the entity. Preview reads QuickBooks and shows each document number, date, payee, totals, and eligibility.
+1. Send `POST /api/deletes/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"Estimate","ids":["1042","1043"]}`. Use `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, or `PurchaseOrder` as the entity. Preview reads QuickBooks and shows each document number, date, payee, totals, and eligibility. Estimates and Purchase Orders also show their QuickBooks transaction status when available.
 2. Within 15 minutes, send `POST /api/deletes/{jobId}/confirm` as the same user with the realm and exact eligible IDs you wish to delete. For example, use `{"realmId":"<id>","ids":["1042"],"confirmation":"DELETE"}`. Repeating the same selection returns the existing job. A different selection requires a new preview once the job is confirmed.
 3. Poll the `Location` URL or call `GET /api/deletes/{jobId}`. The worker verifies access and checks each selected record again before deleting it. A changed or newly linked record is skipped. Results include `Deleted`, `Skipped`, `Rejected`, and `NeedsReview`. A job marked `Completed` can have a mix of outcomes. For `NeedsReview`, verify the record directly in QuickBooks before considering another job. An interrupted job never resumes automatically.
 
 4. Use `GET /api/deletes/runs?realmId=<id>` for confirmed run history. Follow each run's `detailsUrl` for per-record results. Use `limit` and `offset` to paginate.
 
 Linked transactions, missing records, incomplete QuickBooks data, and applied payments or credits block a row. Sales Receipt deletion also checks for card-payment data and bank deposit links in QuickBooks. Credit Memos must still show the full amount available. [Intuit delete operations](https://static.developer.intuit.com/output_html/qbo/docs/learn/explore-the-quickbooks-online-api.html) · [Intuit deposit links](https://developer.intuit.com/docs/api/accounting/deposit)
+
+Converted Estimates are blocked. Purchase Orders must be open in QuickBooks. Both types are blocked when QuickBooks shows a link at the document or line level. The worker rechecks eligibility and uses the QuickBooks version captured at preview to prevent deletion after an edit. [Intuit linked transactions](https://static.developer.intuit.com/output_html/qbo/docs/workflows/manage-linked-transactions.html) · [Purchase Order status](https://quickbooks.intuit.com/learn-support/en-us/help-article/purchase-orders/add-purchase-orders-expenses-bills-checks-online/L9pRK49uC_US_en_US)
 
 The API records who confirmed each job. Unconfirmed previews are cleaned up one day after their confirmation window closes. Confirmed job results are retained in PostgreSQL.
 

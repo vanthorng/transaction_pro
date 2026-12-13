@@ -28,6 +28,18 @@ public sealed partial class IntuitQboGateway : IBulkDeleteGateway
             BulkEntity.CreditMemo => await Task.Run(() => new QueryService<CreditMemo>(context)
                 .ExecuteIdsQuery($"select * from CreditMemo where Id IN ({filter}) maxresults {BulkAction.Limit}")
                 .Select(MapCreditMemoForDelete).ToArray(), ct),
+            BulkEntity.Estimate => await Task.Run(() => new QueryService<Estimate>(context)
+                .ExecuteIdsQuery($"select * from Estimate where Id IN ({filter}) maxresults {BulkAction.Limit}")
+                .Select(x => Map(x, x.DocNumber, x.CustomerRef, x.TotalAmtSpecified ? x.TotalAmt : null, null) with
+                {
+                    TransactionStatus = x.TxnStatus
+                }).ToArray(), ct),
+            BulkEntity.PurchaseOrder => await Task.Run(() => new QueryService<PurchaseOrder>(context)
+                .ExecuteIdsQuery($"select * from PurchaseOrder where Id IN ({filter}) maxresults {BulkAction.Limit}")
+                .Select(x => Map(x, x.DocNumber, x.VendorRef, x.TotalAmtSpecified ? x.TotalAmt : null, null) with
+                {
+                    TransactionStatus = x.POStatusSpecified ? x.POStatus.ToString() : null
+                }).ToArray(), ct),
             _ => throw new ArgumentOutOfRangeException(nameof(entity))
         };
     }
@@ -44,6 +56,8 @@ public sealed partial class IntuitQboGateway : IBulkDeleteGateway
                 BulkEntity.Bill => service.Delete(new Bill { Id = id, SyncToken = syncToken }),
                 BulkEntity.SalesReceipt => service.Delete(new SalesReceipt { Id = id, SyncToken = syncToken }),
                 BulkEntity.CreditMemo => service.Delete(new CreditMemo { Id = id, SyncToken = syncToken }),
+                BulkEntity.Estimate => service.Delete(new Estimate { Id = id, SyncToken = syncToken }),
+                BulkEntity.PurchaseOrder => service.Delete(new PurchaseOrder { Id = id, SyncToken = syncToken }),
                 _ => throw new ArgumentOutOfRangeException(nameof(entity))
             }, ct);
             if (result?.Id != id || result.status != EntityStatusEnum.Deleted)
