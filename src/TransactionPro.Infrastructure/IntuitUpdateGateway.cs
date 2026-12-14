@@ -20,6 +20,8 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
             BulkEntity.Bill => (await ReadCatalogAsync<Bill>(context, "Bill", filter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.SalesReceipt => (await ReadCatalogAsync<SalesReceipt>(context, "SalesReceipt", filter, ct)).Select(MapSalesUpdate).ToArray(),
             BulkEntity.CreditMemo => (await ReadCatalogAsync<CreditMemo>(context, "CreditMemo", filter, ct)).Select(MapSalesUpdate).ToArray(),
+            BulkEntity.Estimate => (await ReadCatalogAsync<Estimate>(context, "Estimate", filter, ct)).Select(MapUpdate).ToArray(),
+            BulkEntity.PurchaseOrder => (await ReadCatalogAsync<PurchaseOrder>(context, "PurchaseOrder", filter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Customer => (await ReadCatalogAsync<Customer>(context, "Customer", listFilter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Vendor => (await ReadCatalogAsync<Vendor>(context, "Vendor", listFilter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Item => (await ReadCatalogAsync<Item>(context, "Item", listFilter, ct)).Select(MapUpdate).ToArray(),
@@ -42,6 +44,8 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
                 Bill bill => MapResult(service.Update(bill), MapUpdate),
                 SalesReceipt receipt => MapResult(service.Update(receipt), MapSalesUpdate),
                 CreditMemo memo => MapResult(service.Update(memo), MapSalesUpdate),
+                Estimate estimate => MapResult(service.Update(estimate), MapUpdate),
+                PurchaseOrder order => MapResult(service.Update(order), MapUpdate),
                 Customer customer => MapResult(service.Update(customer), MapUpdate),
                 Vendor vendor => MapResult(service.Update(vendor), MapUpdate),
                 Item item => MapResult(service.Update(item), MapUpdate),
@@ -57,15 +61,21 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
         }
     }
 
-    private static IntuitEntity CreateUpdatePatch(BulkEntity entity, string id, string syncToken, BulkUpdateChanges changes)
+    internal static IntuitEntity CreateUpdatePatch(BulkEntity entity, string id, string syncToken, BulkUpdateChanges changes)
     {
         var dueDate = changes.DueDate?.After?.ToDateTime(TimeOnly.MinValue);
+        var expirationDate = changes.ExpirationDate?.After?.ToDateTime(TimeOnly.MinValue);
         IntuitEntity patch = entity switch
         {
             BulkEntity.Invoice => new Invoice { DueDate = dueDate.GetValueOrDefault(), DueDateSpecified = dueDate.HasValue, PrivateNote = changes.PrivateNote?.After },
             BulkEntity.Bill => new Bill { DueDate = dueDate.GetValueOrDefault(), DueDateSpecified = dueDate.HasValue, PrivateNote = changes.PrivateNote?.After },
             BulkEntity.SalesReceipt => ApplySalesMemos(new SalesReceipt(), changes),
             BulkEntity.CreditMemo => ApplySalesMemos(new CreditMemo(), changes),
+            BulkEntity.Estimate => ApplySalesMemos(new Estimate
+            {
+                ExpirationDate = expirationDate.GetValueOrDefault(), ExpirationDateSpecified = expirationDate.HasValue
+            }, changes),
+            BulkEntity.PurchaseOrder => new PurchaseOrder { PrivateNote = changes.PrivateNote?.After },
             BulkEntity.Customer => new Customer(),
             BulkEntity.Vendor => new Vendor(),
             BulkEntity.Item => new Item { Sku = changes.Sku?.After, Description = changes.SalesDescription?.After },
@@ -105,7 +115,7 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
 
     private static bool MatchesChanges(UpdateRecord returned, BulkUpdateChanges changes) =>
         Matches(changes.DueDate, returned.DueDate) && Matches(changes.PrivateNote, returned.PrivateNote) &&
-        Matches(changes.CustomerMemo, returned.CustomerMemo) &&
+        Matches(changes.ExpirationDate, returned.ExpirationDate) && Matches(changes.CustomerMemo, returned.CustomerMemo) &&
         Matches(changes.PrimaryEmail, returned.PrimaryEmail) && Matches(changes.PhoneNumber, returned.PhoneNumber) &&
         Matches(changes.Sku, returned.Sku) && Matches(changes.SalesDescription, returned.SalesDescription) &&
         Matches(changes.Description, returned.Description);
@@ -121,6 +131,19 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
 
     private static UpdateRecord MapUpdate(Bill row) =>
         MapUpdate(row, row.DocNumber, row.VendorRef, row.DueDateSpecified ? row.DueDate : null);
+
+    private static UpdateRecord MapUpdate(Estimate row)
+    {
+        var estimate = MapSalesUpdate(row);
+        return estimate with
+        {
+            ExpirationDate = row.ExpirationDateSpecified ? DateOnly.FromDateTime(row.ExpirationDate) : null,
+            ProtectionCode = estimate.ProtectionCode ?? (string.Equals(row.TxnStatus, "Converted", StringComparison.OrdinalIgnoreCase)
+                ? "converted_estimate" : null)
+        };
+    }
+
+    private static UpdateRecord MapUpdate(PurchaseOrder row) => MapUpdate(row, row.DocNumber, row.VendorRef, null);
 
     private static UpdateRecord MapUpdate(Transaction row, string? number, ReferenceType? payee, DateTime? dueDate) =>
         new(row.Id, row.SyncToken, number, row.TxnDateSpecified ? DateOnly.FromDateTime(row.TxnDate) : null,

@@ -20,7 +20,7 @@ public static partial class BulkDeleteRoutes
             .Accepts<BulkUpdateUpload>("multipart/form-data")
             .WithMetadata(new RequestSizeLimitAttribute(BulkUpdate.MaxBytes + 64 * 1024))
             .WithSummary("Preview QuickBooks bulk updates from CSV or XLSX")
-            .WithDescription(UpdateColumns);
+            .WithDescription(UpdateColumns + " Estimate: PrivateNote, CustomerMemo, ExpirationDate. PurchaseOrder: PrivateNote.");
         MapJobEndpoints(group, UpdatePath, BulkOperation.Update);
         MapRunHistory(group, UpdatePath, BulkOperation.Update, scheduled: false);
     }
@@ -67,6 +67,8 @@ public static partial class BulkDeleteRoutes
             "BILL" => BulkEntity.Bill,
             "SALESRECEIPT" => BulkEntity.SalesReceipt,
             "CREDITMEMO" => BulkEntity.CreditMemo,
+            "ESTIMATE" when !scheduled => BulkEntity.Estimate,
+            "PURCHASEORDER" when !scheduled => BulkEntity.PurchaseOrder,
             _ => ParseListEntity(entityName)
         };
         var file = form.Files.GetFile("file");

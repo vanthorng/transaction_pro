@@ -336,6 +336,24 @@ Use `PrivateNote` for the internal memo and `CustomerMemo` for the message that 
 
 Confirm eligible IDs within 15 minutes at `POST /api/updates/{jobId}/confirm` with `realmId`, `ids`, and `"confirmation":"UPDATE"`. QuickBooks versions are checked again before the worker sends the selected memo fields. View confirmed runs at `GET /api/updates/runs?realmId=<id>` and follow each run's `detailsUrl` for row outcomes. [Intuit's sparse update guidance](https://github.com/intuit/quickbooks-online-mcp-server#updates-and-deletes)
 
+### Bulk update QBO estimates and purchase orders
+
+Use `POST /api/updates/preview` with multipart `realmId`, `entity` (`Estimate` or `PurchaseOrder`), and a CSV or XLSX `file`. Include `sheetName` to select a worksheet. Use an organization owner or admin session with an active trial and access to the connected company. Each file accepts up to 25 rows with unique QuickBooks IDs.
+
+| Entity | Update columns |
+| --- | --- |
+| `Estimate` | `PrivateNote`, `CustomerMemo`, `ExpirationDate` |
+| `PurchaseOrder` | `PrivateNote` |
+
+Include `Id` and at least one update column. A blank cell leaves the current value as-is. Estimate expiration dates use `YYYY-MM-DD` or an XLSX date cell and must be on or after the transaction date. The API blocks converted and voided Estimates. The worker sends only the approved fields. [Intuit Estimate API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Estimate) · [Intuit sparse updates](https://github.com/intuit/quickbooks-online-mcp-server#updates-and-deletes)
+
+```csv
+Id,ExpirationDate,CustomerMemo
+1042,2027-01-31,Offer extended through January
+```
+
+Preview shows the old and new values and source row numbers. Within 15 minutes, send `POST /api/updates/{jobId}/confirm` with the same `realmId`, selected eligible `ids`, and `"confirmation":"UPDATE"`. Read `GET /api/updates/runs?realmId=<id>` and follow each run's `detailsUrl` for results. The worker skips records changed since preview and records uncertain writes as `NeedsReview`.
+
 ### Schedule bulk updates of QBO records
 
 Use the same CSV or XLSX layout and organization access as immediate bulk updates. Each schedule runs once and takes up to 25 rows of a single entity type. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Customer`, `Vendor`, `Item`, and `Account`. Use the editable columns from the matching immediate bulk-update section. For Sales Receipts and Credit Memos, use `Id` with `PrivateNote`, `CustomerMemo`, or both.

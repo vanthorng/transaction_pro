@@ -26,10 +26,13 @@ public sealed class BulkUpdateApiTests
     [InlineData(BulkEntity.CreditMemo, false)]
     [InlineData(BulkEntity.SalesReceipt, true)]
     [InlineData(BulkEntity.CreditMemo, true)]
+    [InlineData(BulkEntity.Estimate, false)]
+    [InlineData(BulkEntity.PurchaseOrder, false)]
     public async Task PreviewsConfirmsAndTracksSelectedChanges(BulkEntity entity, bool scheduled)
     {
         const string realm = "update-test-realm";
         var salesDocument = BulkAction.IsSalesDocument(entity);
+        var orderDocument = BulkAction.IsOrderDocument(entity);
         var root = scheduled ? "/api/update-schedules" : "/api/updates";
         var otherRoot = scheduled ? "/api/updates" : "/api/update-schedules";
         var scheduledAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds())
@@ -68,7 +71,15 @@ public sealed class BulkUpdateApiTests
         using var wrongTime = await client.PostAsync(root + "/preview", wrongTimeUpload);
         Assert.Equal(HttpStatusCode.BadRequest, wrongTime.StatusCode);
 
-        if (salesDocument)
+        if (orderDocument)
+        {
+            using var scheduleUpload = MakeChangesUpload(realm, entity);
+            scheduleUpload.Add(new StringContent(scheduledAt.ToString("O", CultureInfo.InvariantCulture)), "scheduledAt");
+            using var scheduledPreview = await client.PostAsync("/api/update-schedules/preview", scheduleUpload);
+            Assert.Equal(HttpStatusCode.BadRequest, scheduledPreview.StatusCode);
+        }
+
+        if (salesDocument || orderDocument)
         {
             using var dueDate = MakeUpload(realm, entity, new StringContent("Id,DueDate\n1,2027-01-31"), "invalid-date.csv");
             AddSchedule(dueDate);
@@ -106,6 +117,26 @@ public sealed class BulkUpdateApiTests
             Assert.False(changes.TryGetProperty("dueDate", out _));
             Assert.Equal("customer_memo_too_long", Field(Row(preview, "4"), "code"));
             Assert.Equal("voided_transaction", Field(Row(preview, "6"), "code"));
+        }
+        else if (orderDocument)
+        {
+            Assert.Equal("Old note", changes.GetProperty("privateNote").GetProperty("before").GetString());
+            Assert.Equal("Reviewed", changes.GetProperty("privateNote").GetProperty("after").GetString());
+            Assert.False(changes.TryGetProperty("dueDate", out _));
+            if (entity == BulkEntity.Estimate)
+            {
+                Assert.Equal("2027-01-01", changes.GetProperty("expirationDate").GetProperty("before").GetString());
+                Assert.Equal("2027-01-31", changes.GetProperty("expirationDate").GetProperty("after").GetString());
+                Assert.Equal("Offer extended", changes.GetProperty("customerMemo").GetProperty("after").GetString());
+                Assert.Equal("invalid_expiration_date", Field(Row(preview, "4"), "code"));
+                Assert.Equal("converted_estimate", Field(Row(preview, "6"), "code"));
+                Assert.Equal("invalid_expiration_date", Field(Row(preview, "8"), "code"));
+            }
+            else
+            {
+                Assert.Single(changes.EnumerateObject());
+                Assert.Equal("private_note_too_long", Field(Row(preview, "4"), "code"));
+            }
         }
         else
         {
@@ -191,6 +222,17 @@ public sealed class BulkUpdateApiTests
                     CustomerMemo = new("Old customer memo", "Thanks for your business")
                 }, update.Changes);
             }
+            else if (orderDocument)
+            {
+                var expected = new BulkUpdateChanges(PrivateNote: new("Old note", "Reviewed"));
+                if (entity == BulkEntity.Estimate)
+                    expected = expected with
+                    {
+                        ExpirationDate = new(new DateOnly(2027, 1, 1), new DateOnly(2027, 1, 31)),
+                        CustomerMemo = new("Old customer memo", "Offer extended")
+                    };
+                Assert.Equal(expected, update.Changes);
+            }
             else
             {
                 Assert.Equal(new DateOnly(2027, 1, 31), update.Changes.DueDate?.After);
@@ -203,6 +245,7 @@ public sealed class BulkUpdateApiTests
             Assert.Null(update.Changes.DueDate);
             Assert.Equal("Revised note", update.Changes.PrivateNote?.After);
             Assert.Null(update.Changes.CustomerMemo);
+            Assert.Null(update.Changes.ExpirationDate);
         });
         var runs = (await client.GetFromJsonAsync<JsonElement>(historyUrl)).GetProperty("runs").EnumerateArray()
             .ToDictionary(x => x.GetProperty("jobId").GetGuid());
@@ -410,6 +453,21 @@ public sealed class BulkUpdateApiTests
                 ? MakeListWorkbook(realm, entity, rows)
                 : MakeUpload(realm, entity, new StringContent(string.Join('\n', rows.Select(row => string.Join(',', row)))), "updates.csv");
         }
+        if (entity == BulkEntity.Estimate)
+        {
+            string[][] rows =
+            [
+                ["Id", "PrivateNote", "CustomerMemo", "ExpirationDate"],
+                ["1", "Reviewed", "Offer extended", "2027-01-31"], ["2", "New note", "", ""],
+                ["3", "Revised note", "", ""], ["4", "", "", "2026-11-30"], ["5", "Old note", "", "2027-01-01"],
+                ["6", "Cannot update", "", ""], ["8", "", "", "later"], ["9", "New note", "", ""]
+            ];
+            return MakeListWorkbook(realm, entity, rows);
+        }
+        if (entity == BulkEntity.PurchaseOrder)
+            return MakeUpload(realm, entity, new StringContent("Id,PrivateNote\n1,Reviewed\n2,New note\n3,Revised note\n4," +
+                new string('n', 4001) + "\n5,Old note\n9,New note"), "updates.csv");
+
         if (entity == BulkEntity.Invoice)
             return MakeUpload(realm, entity, new StringContent("Id,DueDate,PrivateNote\n1,2027-01-31,Agreed extension\n" +
                 "2,,New note\n3,,Revised note\n4,later,\n5,,Old note\n9,,New note"), "updates.csv");
@@ -463,8 +521,14 @@ public sealed class BulkUpdateApiTests
                             new DateOnly(2027, 1, 1), "Old note")
                         {
                             CustomerMemo = "Old customer memo",
-                            ProtectionCode = BulkAction.IsSalesDocument(entity) && (id == "6" || (id == "7" && secondRecordChanged))
-                                ? "voided_transaction" : null
+                            ExpirationDate = entity == BulkEntity.Estimate ? new DateOnly(2027, 1, 1) : null,
+                            ProtectionCode = entity switch
+                            {
+                                BulkEntity.Estimate when id == "6" => "converted_estimate",
+                                BulkEntity.SalesReceipt or BulkEntity.CreditMemo when id == "6" || (id == "7" && secondRecordChanged)
+                                    => "voided_transaction",
+                                _ => null
+                            }
                         }
                         : new UpdateRecord(id, version)
                         {

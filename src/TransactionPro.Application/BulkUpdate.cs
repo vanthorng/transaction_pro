@@ -9,6 +9,7 @@ public sealed record UpdateRecord(string Id, string SyncToken, string? DocumentN
     string? Payee = null, DateOnly? DueDate = null, string? PrivateNote = null)
 {
     public string? CustomerMemo { get; init; }
+    public DateOnly? ExpirationDate { get; init; }
     public string? Name { get; init; }
     public bool? Active { get; init; }
     public string? Type { get; init; }
@@ -25,6 +26,7 @@ public sealed record BulkUpdateChanges(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] UpdateField<DateOnly?>? DueDate = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] UpdateField<string?>? PrivateNote = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<DateOnly?>? ExpirationDate { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? CustomerMemo { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? PrimaryEmail { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateField<string?>? PhoneNumber { get; init; }
@@ -51,6 +53,8 @@ public static class BulkUpdate
         {
             BulkEntity.Invoice or BulkEntity.Bill => ["DueDate", "PrivateNote"],
             BulkEntity.SalesReceipt or BulkEntity.CreditMemo => ["PrivateNote", "CustomerMemo"],
+            BulkEntity.Estimate => ["PrivateNote", "CustomerMemo", "ExpirationDate"],
+            BulkEntity.PurchaseOrder => ["PrivateNote"],
             BulkEntity.Customer or BulkEntity.Vendor => ["PrimaryEmail", "PhoneNumber"],
             BulkEntity.Item => ["SKU", "SalesDescription"],
             BulkEntity.Account => ["Description"],
@@ -76,6 +80,8 @@ public static class BulkUpdate
             {
                 BulkEntity.Invoice or BulkEntity.Bill => PreviewTransaction(source, current!),
                 BulkEntity.SalesReceipt or BulkEntity.CreditMemo => PreviewSalesDocument(source, current!),
+                BulkEntity.Estimate => PreviewEstimate(source, current!),
+                BulkEntity.PurchaseOrder => PreviewPurchaseOrder(source, current!),
                 BulkEntity.Customer or BulkEntity.Vendor => PreviewContact(source, current!),
                 BulkEntity.Item => PreviewItem(source, current!),
                 BulkEntity.Account => PreviewAccount(source, current!),
@@ -134,6 +140,28 @@ public static class BulkUpdate
         {
             CustomerMemo = Change(current.CustomerMemo, memo)
         }, null);
+    }
+
+    private static (BulkUpdateChanges?, string?) PreviewEstimate(SourceRow source, UpdateRecord current)
+    {
+        var (changes, issue) = PreviewSalesDocument(source, current);
+        if (issue is not null) return (null, issue);
+
+        var expiration = source.Get("ExpirationDate");
+        if (expiration.Length == 0) return (changes, null);
+        if (!DateOnly.TryParseExact(expiration, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) ||
+            current.TransactionDate is { } transactionDate && date < transactionDate)
+            return (null, "invalid_expiration_date");
+        if (current.TransactionDate is null) return (null, "incomplete_transaction");
+        if (date == current.ExpirationDate) return (changes, null);
+        return (changes! with { ExpirationDate = new(current.ExpirationDate, date) }, null);
+    }
+
+    private static (BulkUpdateChanges?, string?) PreviewPurchaseOrder(SourceRow source, UpdateRecord current)
+    {
+        var note = source.Get("PrivateNote");
+        if (note.Length > 4000) return (null, "private_note_too_long");
+        return (new BulkUpdateChanges(PrivateNote: Change(current.PrivateNote, note)), null);
     }
 
     private static (BulkUpdateChanges?, string?) PreviewContact(SourceRow source, UpdateRecord current)
