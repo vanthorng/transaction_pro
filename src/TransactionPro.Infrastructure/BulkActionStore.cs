@@ -31,10 +31,10 @@ public sealed class BulkActionJob
 
     public static string DisplayStatus(string status) => status switch
     {
-        BulkActionStore.SalesUpdatePreview or BulkActionStore.SalesDeletePreview or BulkActionStore.OrderDeletePreview or BulkActionStore.PaymentDeletePreview or BulkActionStore.OrderUpdatePreview or BulkActionStore.UpdatePreview or BulkActionStore.ReactivationPreview => "Preview",
-        BulkActionStore.SalesUpdateQueued or BulkActionStore.SalesDeleteQueued or BulkActionStore.OrderDeleteQueued or BulkActionStore.PaymentDeleteQueued or BulkActionStore.OrderUpdateQueued or BulkActionStore.UpdateQueued or BulkActionStore.ReactivationQueued => "Queued",
+        BulkActionStore.SalesUpdatePreview or BulkActionStore.SalesDeletePreview or BulkActionStore.OrderDeletePreview or BulkActionStore.PaymentDeletePreview or BulkActionStore.OrderUpdatePreview or BulkActionStore.PaymentUpdatePreview or BulkActionStore.UpdatePreview or BulkActionStore.ReactivationPreview => "Preview",
+        BulkActionStore.SalesUpdateQueued or BulkActionStore.SalesDeleteQueued or BulkActionStore.OrderDeleteQueued or BulkActionStore.PaymentDeleteQueued or BulkActionStore.OrderUpdateQueued or BulkActionStore.PaymentUpdateQueued or BulkActionStore.UpdateQueued or BulkActionStore.ReactivationQueued => "Queued",
         BulkActionStore.SalesUpdateScheduled or BulkActionStore.SalesDeleteScheduled or BulkActionStore.OrderDeleteScheduled or BulkActionStore.PaymentDeleteScheduled or BulkActionStore.OrderUpdateScheduled or BulkActionStore.UpdateScheduled or BulkActionStore.ReactivationScheduled => "Scheduled",
-        BulkActionStore.SalesUpdateRunning or BulkActionStore.SalesDeleteRunning or BulkActionStore.OrderDeleteRunning or BulkActionStore.PaymentDeleteRunning or BulkActionStore.OrderUpdateRunning or BulkActionStore.UpdateRunning or BulkActionStore.ReactivationRunning => "Running",
+        BulkActionStore.SalesUpdateRunning or BulkActionStore.SalesDeleteRunning or BulkActionStore.OrderDeleteRunning or BulkActionStore.PaymentDeleteRunning or BulkActionStore.OrderUpdateRunning or BulkActionStore.PaymentUpdateRunning or BulkActionStore.UpdateRunning or BulkActionStore.ReactivationRunning => "Running",
         _ => status
     };
 }
@@ -62,6 +62,9 @@ public sealed class BulkActionStore(ImportDbContext db)
     public const string OrderUpdateQueued = "OrderUpdateQueued";
     public const string OrderUpdateScheduled = "OrderUpdateScheduled";
     public const string OrderUpdateRunning = "OrderUpdateRunning";
+    public const string PaymentUpdatePreview = "PaymentUpdatePreview";
+    public const string PaymentUpdateQueued = "PaymentUpdateQueued";
+    public const string PaymentUpdateRunning = "PaymentUpdateRunning";
     public const string UpdatePreview = "UpdatePreview";
     public const string UpdateQueued = "UpdateQueued";
     public const string UpdateScheduled = "UpdateScheduled";
@@ -101,6 +104,7 @@ public sealed class BulkActionStore(ImportDbContext db)
             (BulkOperation.Update, true) => UpdateScheduled,
             (BulkOperation.Update, false) when BulkAction.IsSalesDocument(job.Entity) => SalesUpdateQueued,
             (BulkOperation.Update, false) when BulkAction.IsOrderDocument(job.Entity) => OrderUpdateQueued,
+            (BulkOperation.Update, false) when BulkAction.IsPayment(job.Entity) => PaymentUpdateQueued,
             (BulkOperation.Update, false) => UpdateQueued,
             (BulkOperation.Reactivate, true) => ReactivationScheduled,
             (BulkOperation.Reactivate, false) => ReactivationQueued,
@@ -183,10 +187,10 @@ public sealed class BulkActionStore(ImportDbContext db)
             .Where(x => ((x.Status == "Queued" || x.Status == "Scheduled" || x.Status == ReactivationQueued ||
                           x.Status == ReactivationScheduled || x.Status == UpdateQueued || x.Status == UpdateScheduled ||
                           x.Status == SalesUpdateQueued || x.Status == SalesUpdateScheduled ||
-                          x.Status == OrderUpdateQueued || x.Status == OrderUpdateScheduled ||
+                          x.Status == OrderUpdateQueued || x.Status == OrderUpdateScheduled || x.Status == PaymentUpdateQueued ||
                           x.Status == SalesDeleteQueued || x.Status == SalesDeleteScheduled ||
                           x.Status == OrderDeleteQueued || x.Status == OrderDeleteScheduled || x.Status == PaymentDeleteQueued || x.Status == PaymentDeleteScheduled) && x.ExpiresAt <= now) ||
-                ((x.Status == "Running" || x.Status == ReactivationRunning || x.Status == UpdateRunning || x.Status == SalesUpdateRunning || x.Status == SalesDeleteRunning || x.Status == OrderDeleteRunning || x.Status == OrderUpdateRunning || x.Status == PaymentDeleteRunning) && x.ClaimedAt <= stale))
+                ((x.Status == "Running" || x.Status == ReactivationRunning || x.Status == UpdateRunning || x.Status == SalesUpdateRunning || x.Status == SalesDeleteRunning || x.Status == OrderDeleteRunning || x.Status == OrderUpdateRunning || x.Status == PaymentDeleteRunning || x.Status == PaymentUpdateRunning) && x.ClaimedAt <= stale))
             .OrderBy(x => x.CreatedAt).Take(25).ToListAsync(ct);
         foreach (var expired in staleJobs)
         {
@@ -204,11 +208,11 @@ public sealed class BulkActionStore(ImportDbContext db)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, status).SetProperty(x => x.CompletedAt, now)
                     .SetProperty(x => x.CandidatesJson, JsonSerializer.Serialize(rows, (JsonSerializerOptions?)null)), ct);
         }
-        await db.BulkActionJobs.Where(x => (x.Status == "Preview" || x.Status == ReactivationPreview || x.Status == UpdatePreview || x.Status == SalesUpdatePreview || x.Status == SalesDeletePreview || x.Status == OrderDeletePreview || x.Status == OrderUpdatePreview || x.Status == PaymentDeletePreview) && x.ExpiresAt <= now.AddDays(-1)).ExecuteDeleteAsync(ct);
+        await db.BulkActionJobs.Where(x => (x.Status == "Preview" || x.Status == ReactivationPreview || x.Status == UpdatePreview || x.Status == SalesUpdatePreview || x.Status == SalesDeletePreview || x.Status == OrderDeletePreview || x.Status == OrderUpdatePreview || x.Status == PaymentDeletePreview || x.Status == PaymentUpdatePreview) && x.ExpiresAt <= now.AddDays(-1)).ExecuteDeleteAsync(ct);
 
         now = DateTimeOffset.UtcNow;
         var ready = db.BulkActionJobs.Where(x => x.ExpiresAt > now).Where(x =>
-            (x.IsUpdate && (((x.Status == UpdateQueued || x.Status == SalesUpdateQueued || x.Status == OrderUpdateQueued) && x.ScheduledAt == null) ||
+            (x.IsUpdate && (((x.Status == UpdateQueued || x.Status == SalesUpdateQueued || x.Status == OrderUpdateQueued || x.Status == PaymentUpdateQueued) && x.ScheduledAt == null) ||
                             ((x.Status == UpdateScheduled || x.Status == SalesUpdateScheduled || x.Status == OrderUpdateScheduled) && x.ScheduledAt <= now))) ||
             (x.IsReactivation && ((x.Status == ReactivationQueued && x.ScheduledAt == null) ||
                                   (x.Status == ReactivationScheduled && x.ScheduledAt <= now))) ||
@@ -227,6 +231,7 @@ public sealed class BulkActionStore(ImportDbContext db)
             PaymentDeleteQueued or PaymentDeleteScheduled => PaymentDeleteRunning,
             SalesUpdateQueued or SalesUpdateScheduled => SalesUpdateRunning,
             OrderUpdateQueued or OrderUpdateScheduled => OrderUpdateRunning,
+            PaymentUpdateQueued => PaymentUpdateRunning,
             UpdateQueued or UpdateScheduled => UpdateRunning,
             ReactivationQueued or ReactivationScheduled => ReactivationRunning,
             _ => "Running"
@@ -242,7 +247,7 @@ public sealed class BulkActionStore(ImportDbContext db)
         var now = DateTimeOffset.UtcNow;
         var stale = now.AddMinutes(-15);
         var json = JsonSerializer.Serialize(rows);
-        var count = await db.BulkActionJobs.Where(x => x.Id == id && (x.Status == "Running" || x.Status == ReactivationRunning || x.Status == UpdateRunning || x.Status == SalesUpdateRunning || x.Status == SalesDeleteRunning || x.Status == OrderDeleteRunning || x.Status == OrderUpdateRunning || x.Status == PaymentDeleteRunning) && x.ClaimedAt > stale)
+        var count = await db.BulkActionJobs.Where(x => x.Id == id && (x.Status == "Running" || x.Status == ReactivationRunning || x.Status == UpdateRunning || x.Status == SalesUpdateRunning || x.Status == SalesDeleteRunning || x.Status == OrderDeleteRunning || x.Status == OrderUpdateRunning || x.Status == PaymentDeleteRunning || x.Status == PaymentUpdateRunning) && x.ClaimedAt > stale)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.CandidatesJson, json)
                 .SetProperty(x => x.Status, x => complete ? "Completed" : x.Status)
                 .SetProperty(x => x.CompletedAt, complete ? now : (DateTimeOffset?)null), ct);
@@ -261,6 +266,7 @@ public sealed class BulkActionStore(ImportDbContext db)
         if (update)
         {
             if (BulkAction.IsOrderDocument(entity)) return OrderUpdatePreview;
+            if (BulkAction.IsPayment(entity)) return PaymentUpdatePreview;
             return sales ? SalesUpdatePreview : UpdatePreview;
         }
         if (reactivation) return ReactivationPreview;

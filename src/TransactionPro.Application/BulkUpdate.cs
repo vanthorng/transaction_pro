@@ -54,7 +54,7 @@ public static class BulkUpdate
             BulkEntity.Invoice or BulkEntity.Bill => ["DueDate", "PrivateNote"],
             BulkEntity.SalesReceipt or BulkEntity.CreditMemo => ["PrivateNote", "CustomerMemo"],
             BulkEntity.Estimate => ["PrivateNote", "CustomerMemo", "ExpirationDate"],
-            BulkEntity.PurchaseOrder => ["PrivateNote"],
+            BulkEntity.PurchaseOrder or BulkEntity.Payment or BulkEntity.BillPayment => ["PrivateNote"],
             BulkEntity.Customer or BulkEntity.Vendor => ["PrimaryEmail", "PhoneNumber"],
             BulkEntity.Item => ["SKU", "SalesDescription"],
             BulkEntity.Account => ["Description"],
@@ -81,7 +81,7 @@ public static class BulkUpdate
                 BulkEntity.Invoice or BulkEntity.Bill => PreviewTransaction(source, current!),
                 BulkEntity.SalesReceipt or BulkEntity.CreditMemo => PreviewSalesDocument(source, current!),
                 BulkEntity.Estimate => PreviewEstimate(source, current!),
-                BulkEntity.PurchaseOrder => PreviewPurchaseOrder(source, current!),
+                BulkEntity.PurchaseOrder or BulkEntity.Payment or BulkEntity.BillPayment => PreviewPrivateNote(source, current!),
                 BulkEntity.Customer or BulkEntity.Vendor => PreviewContact(source, current!),
                 BulkEntity.Item => PreviewItem(source, current!),
                 BulkEntity.Account => PreviewAccount(source, current!),
@@ -157,7 +157,7 @@ public static class BulkUpdate
         return (changes! with { ExpirationDate = new(current.ExpirationDate, date) }, null);
     }
 
-    private static (BulkUpdateChanges?, string?) PreviewPurchaseOrder(SourceRow source, UpdateRecord current)
+    private static (BulkUpdateChanges?, string?) PreviewPrivateNote(SourceRow source, UpdateRecord current)
     {
         var note = source.Get("PrivateNote");
         if (note.Length > 4000) return (null, "private_note_too_long");

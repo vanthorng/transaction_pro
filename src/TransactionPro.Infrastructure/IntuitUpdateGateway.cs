@@ -22,6 +22,8 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
             BulkEntity.CreditMemo => (await ReadCatalogAsync<CreditMemo>(context, "CreditMemo", filter, ct)).Select(MapSalesUpdate).ToArray(),
             BulkEntity.Estimate => (await ReadCatalogAsync<Estimate>(context, "Estimate", filter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.PurchaseOrder => (await ReadCatalogAsync<PurchaseOrder>(context, "PurchaseOrder", filter, ct)).Select(MapUpdate).ToArray(),
+            BulkEntity.Payment => (await ReadCatalogAsync<Payment>(context, "Payment", filter, ct)).Select(MapUpdate).ToArray(),
+            BulkEntity.BillPayment => (await ReadCatalogAsync<BillPayment>(context, "BillPayment", filter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Customer => (await ReadCatalogAsync<Customer>(context, "Customer", listFilter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Vendor => (await ReadCatalogAsync<Vendor>(context, "Vendor", listFilter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Item => (await ReadCatalogAsync<Item>(context, "Item", listFilter, ct)).Select(MapUpdate).ToArray(),
@@ -46,6 +48,8 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
                 CreditMemo memo => MapResult(service.Update(memo), MapSalesUpdate),
                 Estimate estimate => MapResult(service.Update(estimate), MapUpdate),
                 PurchaseOrder order => MapResult(service.Update(order), MapUpdate),
+                Payment payment => MapResult(service.Update(payment), MapUpdate),
+                BillPayment payment => MapResult(service.Update(payment), MapUpdate),
                 Customer customer => MapResult(service.Update(customer), MapUpdate),
                 Vendor vendor => MapResult(service.Update(vendor), MapUpdate),
                 Item item => MapResult(service.Update(item), MapUpdate),
@@ -76,6 +80,8 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
                 ExpirationDate = expirationDate.GetValueOrDefault(), ExpirationDateSpecified = expirationDate.HasValue
             }, changes),
             BulkEntity.PurchaseOrder => new PurchaseOrder { PrivateNote = changes.PrivateNote?.After },
+            BulkEntity.Payment => new Payment { PrivateNote = changes.PrivateNote?.After },
+            BulkEntity.BillPayment => new BillPayment { PrivateNote = changes.PrivateNote?.After },
             BulkEntity.Customer => new Customer(),
             BulkEntity.Vendor => new Vendor(),
             BulkEntity.Item => new Item { Sku = changes.Sku?.After, Description = changes.SalesDescription?.After },
@@ -109,8 +115,11 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
         };
 
     private static bool IsVoidedSalesDocument(SalesTransaction row) =>
+        IsVoidedForUpdate(row, row.TotalAmtSpecified && row.TotalAmt == 0m);
+
+    private static bool IsVoidedForUpdate(Transaction row, bool zeroTotal) =>
         row.status == EntityStatusEnum.Voided || string.Equals(row.TxnStatus, "Voided", StringComparison.OrdinalIgnoreCase) ||
-        (row.TotalAmtSpecified && row.TotalAmt == 0m && row.PrivateNote is { } note &&
+        (zeroTotal && row.PrivateNote is { } note &&
          (note.Equals("Voided", StringComparison.OrdinalIgnoreCase) || note.StartsWith("Voided ", StringComparison.OrdinalIgnoreCase)));
 
     private static bool MatchesChanges(UpdateRecord returned, BulkUpdateChanges changes) =>
@@ -144,6 +153,24 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
     }
 
     private static UpdateRecord MapUpdate(PurchaseOrder row) => MapUpdate(row, row.DocNumber, row.VendorRef, null);
+
+    internal static UpdateRecord MapUpdate(Payment row) =>
+        MapUpdate(row, row.PaymentRefNum, row.CustomerRef, null) with
+        {
+            ProtectionCode = PaymentUpdateProtection(row, row.TotalAmtSpecified && row.TotalAmt == 0m, IsMerchantPayment(row))
+        };
+
+    internal static UpdateRecord MapUpdate(BillPayment row) =>
+        MapUpdate(row, row.DocNumber, row.VendorRef, null) with
+        {
+            ProtectionCode = PaymentUpdateProtection(row, row.TotalAmtSpecified && row.TotalAmt == 0m, IsIntuitPayment(row))
+        };
+
+    private static string? PaymentUpdateProtection(Transaction row, bool zeroTotal, bool processed)
+    {
+        if (IsVoidedForUpdate(row, zeroTotal)) return "voided_transaction";
+        return processed ? "processed_payment" : null;
+    }
 
     private static UpdateRecord MapUpdate(Transaction row, string? number, ReferenceType? payee, DateTime? dueDate) =>
         new(row.Id, row.SyncToken, number, row.TxnDateSpecified ? DateOnly.FromDateTime(row.TxnDate) : null,

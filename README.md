@@ -396,6 +396,19 @@ Id,ExpirationDate,CustomerMemo
 
 Preview shows the old and new values and source row numbers. Within 15 minutes, send `POST /api/updates/{jobId}/confirm` with the same `realmId`, selected eligible `ids`, and `"confirmation":"UPDATE"`. Read `GET /api/updates/runs?realmId=<id>` and follow each run's `detailsUrl` for results. The worker skips records changed since preview and records uncertain writes as `NeedsReview`.
 
+### Bulk update QBO payments and bill payments
+
+Send multipart `realmId`, `entity` (`Payment` or `BillPayment`), and a CSV or XLSX `file` to `POST /api/updates/preview`. Use an organization owner or admin session with an active trial and company access. Include `sheetName` to select a worksheet from an XLSX file.
+
+```csv
+Id,PrivateNote
+1042,Reviewed during month-end close
+```
+
+Each upload takes up to 25 unique QuickBooks IDs and supports editing the private note of a recorded payment. Blank notes keep the current value. Notes can contain up to 4,000 characters. Preview shows the source row and before-and-after values, and blocks voided or processor-linked records. The worker sends the approved private note and record version using a sparse update. [Intuit sparse update guidance](https://github.com/intuit/quickbooks-online-mcp-server#updates-and-deletes)
+
+Within 15 minutes, send `POST /api/updates/{jobId}/confirm` with the same `realmId`, selected eligible `ids`, and `"confirmation":"UPDATE"`. View confirmed runs at `GET /api/updates/runs?realmId=<id>` and follow each run's `detailsUrl` for per-row outcomes. The worker rechecks eligibility and skips records changed since preview. Check QuickBooks for any row marked `NeedsReview` before retrying.
+
 ### Schedule bulk updates of QBO records
 
 Use the same CSV or XLSX layout and organization access as immediate bulk updates. Each schedule runs once and takes up to 25 rows of a single entity type. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Customer`, `Vendor`, `Item`, and `Account`. Include `Id` and at least one editable column. Estimates support `PrivateNote`, `CustomerMemo`, and `ExpirationDate`. Purchase Orders support `PrivateNote`.

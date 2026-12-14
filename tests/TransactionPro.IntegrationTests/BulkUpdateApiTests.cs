@@ -30,11 +30,14 @@ public sealed class BulkUpdateApiTests
     [InlineData(BulkEntity.PurchaseOrder, false)]
     [InlineData(BulkEntity.Estimate, true)]
     [InlineData(BulkEntity.PurchaseOrder, true)]
+    [InlineData(BulkEntity.Payment, false)]
+    [InlineData(BulkEntity.BillPayment, false)]
     public async Task PreviewsConfirmsAndTracksSelectedChanges(BulkEntity entity, bool scheduled)
     {
         const string realm = "update-test-realm";
         var salesDocument = BulkAction.IsSalesDocument(entity);
         var orderDocument = BulkAction.IsOrderDocument(entity);
+        var paymentDocument = BulkAction.IsPayment(entity);
         var root = scheduled ? "/api/update-schedules" : "/api/updates";
         var otherRoot = scheduled ? "/api/updates" : "/api/update-schedules";
         var scheduledAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds())
@@ -73,12 +76,20 @@ public sealed class BulkUpdateApiTests
         using var wrongTime = await client.PostAsync(root + "/preview", wrongTimeUpload);
         Assert.Equal(HttpStatusCode.BadRequest, wrongTime.StatusCode);
 
-        if (salesDocument || orderDocument)
+        if (salesDocument || orderDocument || paymentDocument)
         {
             using var dueDate = MakeUpload(realm, entity, new StringContent("Id,DueDate\n1,2027-01-31"), "invalid-date.csv");
             AddSchedule(dueDate);
             using var deniedField = await client.PostAsync(root + "/preview", dueDate);
             Assert.Equal(HttpStatusCode.BadRequest, deniedField.StatusCode);
+        }
+
+        if (paymentDocument)
+        {
+            using var scheduledUpload = MakeChangesUpload(realm, entity);
+            scheduledUpload.Add(new StringContent(scheduledAt.ToString("O")), "scheduledAt");
+            using var unsupportedSchedule = await client.PostAsync(otherRoot + "/preview", scheduledUpload);
+            Assert.Equal(HttpStatusCode.BadRequest, unsupportedSchedule.StatusCode);
         }
 
         using var invalidUpload = MakeUpload(realm, entity, new StringContent("Id,TotalAmt\n1,10"), "invalid.csv");
@@ -112,7 +123,7 @@ public sealed class BulkUpdateApiTests
             Assert.Equal("customer_memo_too_long", Field(Row(preview, "4"), "code"));
             Assert.Equal("voided_transaction", Field(Row(preview, "6"), "code"));
         }
-        else if (orderDocument)
+        else if (orderDocument || paymentDocument)
         {
             Assert.Equal("Old note", changes.GetProperty("privateNote").GetProperty("before").GetString());
             Assert.Equal("Reviewed", changes.GetProperty("privateNote").GetProperty("after").GetString());
@@ -130,6 +141,8 @@ public sealed class BulkUpdateApiTests
             {
                 Assert.Single(changes.EnumerateObject());
                 Assert.Equal("private_note_too_long", Field(Row(preview, "4"), "code"));
+                if (paymentDocument)
+                    Assert.Equal(entity == BulkEntity.Payment ? "processed_payment" : "voided_transaction", Field(Row(preview, "6"), "code"));
             }
         }
         else
@@ -220,7 +233,7 @@ public sealed class BulkUpdateApiTests
                     CustomerMemo = new("Old customer memo", "Thanks for your business")
                 }, update.Changes);
             }
-            else if (orderDocument)
+            else if (orderDocument || paymentDocument)
             {
                 var expected = new BulkUpdateChanges(PrivateNote: new("Old note", "Reviewed"));
                 if (entity == BulkEntity.Estimate)
@@ -463,6 +476,19 @@ public sealed class BulkUpdateApiTests
             ];
             return MakeListWorkbook(realm, entity, rows);
         }
+        if (BulkAction.IsPayment(entity))
+        {
+            string[][] rows =
+            [
+                ["Id", "PrivateNote"],
+                ["1", "Reviewed"], ["2", "New note"], ["3", "Revised note"],
+                ["4", new string('n', 4001)], ["5", "Old note"], ["6", "Cannot update"], ["9", "New note"]
+            ];
+            return entity == BulkEntity.BillPayment
+                ? MakeListWorkbook(realm, entity, rows)
+                : MakeUpload(realm, entity, new StringContent(string.Join('\n', rows.Select(row => string.Join(',', row)))), "updates.csv");
+        }
+
         if (entity == BulkEntity.PurchaseOrder)
             return MakeUpload(realm, entity, new StringContent("Id,PrivateNote\n1,Reviewed\n2,New note\n3,Revised note\n4," +
                 new string('n', 4001) + "\n5,Old note\n9,New note"), "updates.csv");
@@ -526,6 +552,8 @@ public sealed class BulkUpdateApiTests
                                 BulkEntity.Estimate when id == "6" || (id == "7" && secondRecordChanged) => "converted_estimate",
                                 BulkEntity.SalesReceipt or BulkEntity.CreditMemo when id == "6" || (id == "7" && secondRecordChanged)
                                     => "voided_transaction",
+                                BulkEntity.Payment when id == "6" => "processed_payment",
+                                BulkEntity.BillPayment when id == "6" => "voided_transaction",
                                 _ => null
                             }
                         }

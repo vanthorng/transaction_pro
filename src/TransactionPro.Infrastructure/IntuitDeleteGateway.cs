@@ -136,12 +136,10 @@ public sealed partial class IntuitQboGateway : IBulkDeleteGateway
         decimal? total = row.TotalAmtSpecified ? row.TotalAmt : null;
         decimal? unapplied = row.UnappliedAmtSpecified ? row.UnappliedAmt : null;
         var applications = ReadApplications(row, "Invoice", total, unapplied);
-        var merchant = row.ProcessPayment || IsIntuitPayment(row) || row.AnyIntuitObject is CreditCardPayment ||
-            (row.PaymentTypeSpecified && row.PaymentType == PaymentTypeEnum.CreditCard);
         return Map(row, row.PaymentRefNum, row.CustomerRef, total, unapplied) with
         {
             HasLinks = false,
-            ProtectionCode = merchant ? "processed_payment" : PaymentProtection(row, applications),
+            ProtectionCode = IsMerchantPayment(row) ? "processed_payment" : PaymentProtection(row, applications),
             DepositAccountId = row.DepositToAccountRef?.Value,
             TransactionStatus = row.TxnStatus,
             Applications = applications
@@ -162,6 +160,10 @@ public sealed partial class IntuitQboGateway : IBulkDeleteGateway
             Applications = applications
         };
     }
+
+    private static bool IsMerchantPayment(Payment row) =>
+        row.ProcessPayment || IsIntuitPayment(row) || row.AnyIntuitObject is CreditCardPayment ||
+        (row.PaymentTypeSpecified && row.PaymentType == PaymentTypeEnum.CreditCard);
 
     private static bool IsIntuitPayment(Transaction row) =>
         string.Equals(Convert.ToString(row.TxnSource), "IntuitPayment", StringComparison.OrdinalIgnoreCase);
