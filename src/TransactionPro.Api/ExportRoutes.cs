@@ -13,7 +13,7 @@ public static class ExportRoutes
         group.MapGet("/capabilities/{entity}", (string entity) =>
         {
             if (!ExportSpec.TryCreate(entity, null, out var spec)) return Results.NotFound();
-            return Results.Ok(new { spec!.Entity, spec.Fields, spec.SupportsTransactionDate, spec.SupportsScheduling });
+            return Results.Ok(new { spec!.Entity, spec.Fields, spec.SupportsTransactionDate, supportsScheduling = true });
         }).WithSummary("Get export fields and date filtering support for an entity");
         group.MapPost("/preview", async (ExportRequest request, RequestTenant tenant, ImportDbContext db,
             IExportGateway gateway, CancellationToken ct) =>

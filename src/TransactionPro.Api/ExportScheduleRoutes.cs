@@ -12,7 +12,7 @@ public static class ExportScheduleRoutes
             ImportDbContext db, CancellationToken ct) =>
         {
             if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();
-            if (!ExportSpec.TryCreate(request.Entity, request.Fields, out var spec) || !spec!.SupportsScheduling)
+            if (!ExportSpec.TryCreate(request.Entity, request.Fields, out var spec))
                 return Results.BadRequest(new { error = "Unsupported scheduled export entity or fields" });
             if (request.Frequency is not ("OneTime" or "Daily" or "Weekly" or "Monthly"))
                 return Results.BadRequest(new { error = "Frequency must be OneTime, Daily, Weekly, or Monthly" });
@@ -48,7 +48,7 @@ public static class ExportScheduleRoutes
                 schedule.Id, schedule.NextRunAt, schedule.Frequency, schedule.From, schedule.To, schedule.LookbackDays
             });
         }).WithSummary("Create a one-time or recurring QBO export schedule")
-            .WithDescription("Use inclusive from/to dates or LookbackDays for Invoice, Bill, SalesReceipt, CreditMemo, Estimate, and PurchaseOrder exports.");
+            .WithDescription("Use inclusive from/to dates or LookbackDays for Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, and BillPayment exports.");
         group.MapGet("/", async (RequestTenant tenant, ImportDbContext db, CancellationToken ct) =>
         {
             var schedules = await db.ExportSchedules.AsNoTracking().Where(x => x.OrganizationId == tenant.OrganizationId)

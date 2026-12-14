@@ -139,15 +139,15 @@ Either date bound is optional. Inclusive filters use the QuickBooks transaction 
 
 ### Schedule QBO transaction exports
 
-Create a schedule with `POST /api/schedules` using your bearer token and `X-Organization-Id` header. Set `entity` to `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, or `PurchaseOrder`. Choose `OneTime`, `Daily`, `Weekly`, or `Monthly`, and supply a timezone and the first run time.
+Create a schedule with `POST /api/schedules` using your bearer token and `X-Organization-Id` header. Set `entity` to `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, or `BillPayment`. Choose `OneTime`, `Daily`, `Weekly`, or `Monthly`, and supply a timezone and the first run time.
 
 Use inclusive `from` and `to` transaction dates for a fixed range. Either bound can be omitted. For a rolling range, supply `lookbackDays` from 1 to 365 and omit both fixed dates. The range ends on the scheduled date in the schedule's timezone and starts that many days earlier.
 
 ```json
 {
   "realmId": "<connected QBO company ID>",
-  "entity": "Estimate",
-  "fields": ["DocNumber", "TxnDate", "CustomerId", "ExpirationDate", "TotalAmt"],
+  "entity": "BillPayment",
+  "fields": ["DocNumber", "TxnDate", "VendorId", "PayType", "TotalAmt"],
   "from": "2026-12-01",
   "to": "2026-12-31",
   "frequency": "OneTime",
@@ -156,7 +156,7 @@ Use inclusive `from` and `to` transaction dates for a fixed range. Either bound 
 }
 ```
 
-For Purchase Orders, use `PurchaseOrder` and select fields such as `VendorId`, `POStatus`, and `TotalAmt`. Use the entity's export capabilities endpoint to see all fields.
+For received payments, use `Payment` and select fields such as `PaymentRefNum`, `CustomerId`, and `UnappliedAmt`. Use `GET /api/exports/capabilities/{entity}` for all available fields.
 
 Use `GET /api/schedules/{scheduleId}/runs` for history. Each entry shows the effective date range, status, and job link. A completed run includes a `downloadUrl` while its CSV is available. Use `limit` and the returned `nextBefore` cursor to page through runs. CSVs remain available for seven days and run metadata for 90 days.
 

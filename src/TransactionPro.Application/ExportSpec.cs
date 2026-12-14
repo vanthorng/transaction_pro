@@ -24,8 +24,6 @@ public sealed record ExportSpec(string Entity, IReadOnlyList<string> Fields)
     public bool SupportsTransactionDate =>
         Entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder" or "Payment" or "BillPayment";
 
-    public bool SupportsScheduling => Entity is not ("Payment" or "BillPayment");
-
     public bool AcceptsDateRange(DateOnly? from, DateOnly? to) =>
         (SupportsTransactionDate || (from is null && to is null)) &&
         (from is null || to is null || from <= to);
