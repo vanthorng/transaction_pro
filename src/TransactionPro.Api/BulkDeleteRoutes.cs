@@ -21,7 +21,7 @@ public static partial class BulkDeleteRoutes
         group.MapPost("/preview", (ScheduledDeletePreviewRequest request, RequestTenant tenant, ImportDbContext db,
             IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct) =>
             PreviewDeleteAsync(new(request.RealmId, request.Entity, request.Ids), request.ScheduledAt.ToUniversalTime(), tenant, db, gateway, store, ct))
-            .WithSummary("Preview one-time permanent deletion of QuickBooks invoices, bills, sales receipts, credit memos, estimates, or purchase orders");
+            .WithSummary("Preview one-time permanent deletion of QuickBooks invoices, bills, sales receipts, credit memos, estimates, purchase orders, payments, or bill payments");
         MapScheduleEndpoints(group, "/api/delete-schedules", BulkOperation.Delete);
     }
 
@@ -79,7 +79,7 @@ public static partial class BulkDeleteRoutes
                     (x.Entity == BulkEntity.Invoice || x.Entity == BulkEntity.Bill ||
                      x.Entity == BulkEntity.SalesReceipt || x.Entity == BulkEntity.CreditMemo ||
                      x.Entity == BulkEntity.Estimate || x.Entity == BulkEntity.PurchaseOrder ||
-                     (!scheduled && (x.Entity == BulkEntity.Payment || x.Entity == BulkEntity.BillPayment)))),
+                     x.Entity == BulkEntity.Payment || x.Entity == BulkEntity.BillPayment)),
                 BulkOperation.Deactivate => query.Where(x => !x.IsReactivation && (x.Entity == BulkEntity.Customer || x.Entity == BulkEntity.Vendor ||
                     x.Entity == BulkEntity.Item || x.Entity == BulkEntity.Account)),
                 BulkOperation.Update => query.Where(x => x.IsUpdate),
@@ -109,14 +109,12 @@ public static partial class BulkDeleteRoutes
             "CREDITMEMO" => BulkEntity.CreditMemo,
             "ESTIMATE" => BulkEntity.Estimate,
             "PURCHASEORDER" => BulkEntity.PurchaseOrder,
-            "PAYMENT" when scheduledAt is null => BulkEntity.Payment,
-            "BILLPAYMENT" when scheduledAt is null => BulkEntity.BillPayment,
+            "PAYMENT" => BulkEntity.Payment,
+            "BILLPAYMENT" => BulkEntity.BillPayment,
             _ => (BulkEntity?)null
         };
         if (entity is null || !BulkAction.TryValidateIds(request.Ids))
-            return InvalidSelection(scheduledAt is null
-                ? "Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, or BillPayment"
-                : "Invoice, Bill, SalesReceipt, CreditMemo, Estimate, or PurchaseOrder");
+            return InvalidSelection("Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, or BillPayment");
         if (!ValidScheduleTime(scheduledAt))
             return Results.BadRequest(new { error = "ScheduledAt must be a valid future time" });
         if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();

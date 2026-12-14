@@ -113,9 +113,6 @@ public sealed class BulkDeleteApiTests
             Assert.Equal(100m, application.GetProperty("amount").GetDecimal());
             Assert.Equal("incomplete_transaction", Field(previewRows["13"], "code"));
             if (entity == BulkEntity.Payment) Assert.Equal("linked_deposit", Field(previewRows["11"], "code"));
-            using var future = await owner.PostAsJsonAsync("/api/delete-schedules/preview",
-                new ScheduledDeletePreviewRequest(realm, entity.ToString(), ["1"], DateTimeOffset.UtcNow.AddHours(1)));
-            Assert.Equal(HttpStatusCode.BadRequest, future.StatusCode);
         }
         using var deniedHistory = await member.GetAsync(historyUrl);
         Assert.Equal(HttpStatusCode.Forbidden, deniedHistory.StatusCode);

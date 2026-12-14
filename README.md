@@ -56,7 +56,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | --- | --- |
 | Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
 | Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Customer, Vendor, Item, and Account CSV with selected fields. All eight transaction types support transaction date filters. |
-| Delete | Bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, and Bill Payment by QuickBooks ID, with preview, confirmation, and run history. One-time schedules support Invoice, Bill, Sales Receipt, Credit Memo, Estimate, and Purchase Order. |
+| Delete | Bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, and Bill Payment by QuickBooks ID, with preview, confirmation, and run history. All eight types support one-time schedules. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
 | Schedule | One-time, daily, weekly, and monthly exports and imports, with pause/resume and import run history. |
@@ -297,14 +297,14 @@ The API records who confirmed each job. Unconfirmed previews are cleaned up one 
 
 ### Schedule bulk deletion of QBO transactions
 
-An organization owner or admin with an active trial can schedule one permanent deletion of up to 25 records of a single type. Use `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, or `PurchaseOrder`, and take the QuickBooks `Id` values from the matching export. Each scheduled deletion requires its own preview and confirmation. Linked documents, converted Estimates, and Purchase Orders that aren’t open are blocked.
+An organization owner or admin with an active trial can schedule one permanent deletion of up to 25 records of a single type. Use `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, or `BillPayment`, and take the QuickBooks `Id` values from the matching export. Each scheduled deletion requires its own preview and confirmation. Linked documents, converted Estimates, and Purchase Orders that aren’t open are blocked.
 
-1. Send `POST /api/delete-schedules/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"PurchaseOrder","ids":["1042","1043"],"scheduledAt":"2027-01-15T09:00:00+07:00"}`. Use a future date and include its UTC offset. Review the returned time and eligible records.
+1. Send `POST /api/delete-schedules/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"Payment","ids":["1042","1043"],"scheduledAt":"2027-01-15T09:00:00+07:00"}`. Use a future date and include its UTC offset. Review the returned time and eligible records.
 2. Send `POST /api/delete-schedules/{jobId}/confirm` as the same user before the scheduled time and within 15 minutes of preview. Use `{"realmId":"<id>","ids":["1042"],"confirmation":"DELETE"}` to approve that exact selection. The job remains `Scheduled` until the worker claims it at or after the confirmed time.
 3. Read `GET /api/delete-schedules/runs?realmId=<id>` for confirmed run history. Follow each run's `detailsUrl` or call `GET /api/delete-schedules/{jobId}` for per-record outcomes. History accepts `limit` and `offset` and returns `nextOffset` when more runs are available.
 4. To cancel a confirmed job before it starts, send `DELETE /api/delete-schedules/{jobId}`. The run and its `Cancelled` result remain in history.
 
-The worker rechecks membership, trial, company connection, QuickBooks eligibility, and the version from preview before each deletion. It skips changed records, Sales Receipts with card-payment data or deposit links, and Credit Memos with applied credit. A job expires if it cannot start within 15 minutes of its scheduled time. Uncertain writes are marked `NeedsReview` and require checking QuickBooks. Interrupted runs are not replayed automatically.
+The worker rechecks membership, trial, company connection, QuickBooks eligibility, and the version from preview before each deletion. It skips changed records, Sales Receipts with card-payment data or deposit links, and Credit Memos with applied credit. Payment previews show their invoice or bill applications. The worker skips payments with changed applications and applies the same protections as immediate deletion, including the check-only restriction for Bill Payments. A job expires if it cannot start within 15 minutes of its scheduled time. Uncertain writes are marked `NeedsReview` and require checking QuickBooks. Interrupted runs are not replayed automatically.
 
 ### Bulk deactivate QBO customers, vendors, items, and accounts
 
