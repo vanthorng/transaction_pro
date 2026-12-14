@@ -56,7 +56,8 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
                 rows[i] = WithOutcome(candidate with { Row = candidate.Row with { Active = issue == "already_active" } }, "Skipped", issue);
             else if (issue is not null) rows[i] = WithOutcome(candidate, "Skipped", issue);
             else if ((job.ScheduledAt is not null || reactivate is not null || update is not null ||
-                BulkAction.IsSalesDocument(job.Entity) || BulkAction.IsOrderDocument(job.Entity)) && !await store.CanExecuteAsync(job, ct))
+                BulkAction.IsSalesDocument(job.Entity) || BulkAction.IsOrderDocument(job.Entity) ||
+                BulkAction.IsPayment(job.Entity)) && !await store.CanExecuteAsync(job, ct))
             {
                 await SkipUnauthorizedAsync(job.Id, rows, i, store, ct);
                 return;
@@ -100,7 +101,7 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
             if (delete is not null)
             {
                 var current = (await delete.ReadAsync(job.RealmId, job.Entity, [id], ct)).SingleOrDefault(x => x.Id == id);
-                return BulkDelete.EligibilityIssue(job.Entity, current) ?? CheckVersion(current!.SyncToken, candidate);
+                return BulkDelete.Recheck(job.Entity, candidate, current);
             }
             if (deactivate is not null)
             {
