@@ -1,4 +1,6 @@
-using TransactionPro.Core;
+using TransactionPro.Infrastructure;
+using TransactionPro.Application;
+using TransactionPro.Domain;
 
 namespace TransactionPro.UnitTests;
 
@@ -11,8 +13,8 @@ public class SuppliedWorkbookTests
     {
         var path = $@"C:\Users\ThaiVanthorng\Downloads\Transaction_Pro_Importer_Online_Sample_Import_Files_-_{region}_Version.xlsx";
         if (!File.Exists(path)) return;
-        using var stream = File.OpenRead(path);
-        var document = TabularReader.Read(stream, path, "Invoices");
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var document = new TabularReader().Read(stream, path, "Invoices");
         var map = InvoiceMap.FromMatchingHeaders(document);
         var invoices = InvoiceNormalizer.Normalize(map.Apply(document), region == "US" ? Region.US : Region.NonUS);
         Assert.NotEmpty(invoices);
@@ -20,3 +22,5 @@ public class SuppliedWorkbookTests
         Assert.All(invoices, x => Assert.Empty(x.Issues));
     }
 }
+
+

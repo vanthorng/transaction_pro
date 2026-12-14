@@ -1,5 +1,6 @@
 using Intuit.Ipp.Data;
-using TransactionPro.Core;
+using TransactionPro.Application;
+using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
 
 namespace TransactionPro.UnitTests;
@@ -20,3 +21,5 @@ public class IntuitInvoiceFactoryTests
         Assert.Equal("NON", detail.TaxCodeRef.Value);
     }
 }
+
+

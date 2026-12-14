@@ -8,13 +8,31 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Testcontainers.PostgreSql;
-using TransactionPro.Core;
+using TransactionPro.Application;
+using TransactionPro.Domain;
 using TransactionPro.Infrastructure;
 
 namespace TransactionPro.IntegrationTests;
 
 public class PreviewApiTests
 {
+    [Fact]
+    public async Task UnknownRealmReturnsNotFoundBeforeRegionValidation()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host
+            .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        using var client = factory.CreateClient();
+        await IntuitTestSession.UseImportOrganizationAsync(factory, client);
+        using var content = new MultipartFormDataContent();
+        content.Add(new StringContent("unknown"), "realmId");
+        content.Add(new StringContent("invalid-region"), "region");
+        using var response = await client.PostAsync("/api/imports/preview", content);
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, response.StatusCode);
+    }
+
     [Fact]
     public async Task SavedMappingPresetCanPreviewRenamedCsv()
     {
@@ -24,7 +42,6 @@ public class PreviewApiTests
         {
             services.RemoveAll<IQboGateway>(); services.AddScoped<IQboGateway, FakeQbo>();
         }).UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-          .UseSetting("Operator:ApiKey", "test-key")
           .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
@@ -33,7 +50,7 @@ public class PreviewApiTests
         db.MappingPresets.Add(preset);
         await db.SaveChangesAsync();
         using var client = factory.CreateClient();
-        client.DefaultRequestHeaders.Add("X-Api-Key", "test-key");
+        await IntuitTestSession.UseImportOrganizationAsync(factory, client);
         using var content = new MultipartFormDataContent();
         content.Add(new StringContent("realm"), "realmId"); content.Add(new StringContent("US"), "region");
         content.Add(new StringContent(preset.Id.ToString()), "presetId");
@@ -42,6 +59,9 @@ public class PreviewApiTests
         response.EnsureSuccessStatusCode();
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.Equal("A", json.RootElement.GetProperty("invoices")[0].GetProperty("refNumber").GetString());
+        Assert.Equal(1, json.RootElement.GetProperty("previewVersion").GetInt32());
+        Assert.Equal("Number", json.RootElement.GetProperty("headers")[0].GetString());
+        Assert.Equal("Number", json.RootElement.GetProperty("mapping").GetProperty("RefNumber").GetString());
     }
 
     [Fact]
@@ -54,7 +74,6 @@ public class PreviewApiTests
             services.RemoveAll<IQboGateway>();
             services.AddScoped<IQboGateway, FakeQbo>();
         }).UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
-          .UseSetting("Operator:ApiKey", "test-key")
           .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
@@ -72,7 +91,7 @@ public class PreviewApiTests
         }
         using var stream = new MemoryStream(); book.SaveAs(stream);
         using var client = factory.CreateClient();
-        client.DefaultRequestHeaders.Add("X-Api-Key", "test-key");
+        await IntuitTestSession.UseImportOrganizationAsync(factory, client);
         using var content = new MultipartFormDataContent();
         content.Add(new StringContent("realm"), "realmId");
         content.Add(new StringContent("US"), "region");
@@ -113,3 +132,5 @@ public class PreviewApiTests
         public Task<string> CreateInvoiceAsync(string realmId, PreparedInvoice invoice, CancellationToken ct = default) => Task.FromResult("3");
     }
 }
+
+

@@ -1,4 +1,4 @@
-using TransactionPro.Infrastructure;
+using TransactionPro.Application;
 
 public sealed class InvoiceImportWorker(IServiceScopeFactory scopes, ILogger<InvoiceImportWorker> logger) : BackgroundService
 {
@@ -9,7 +9,7 @@ public sealed class InvoiceImportWorker(IServiceScopeFactory scopes, ILogger<Inv
             try
             {
                 using var scope = scopes.CreateScope();
-                var worked = await scope.ServiceProvider.GetRequiredService<ImportService>().RunOneAsync(stoppingToken);
+                var worked = await scope.ServiceProvider.GetRequiredService<ImportWorkflow>().RunOneAsync(stoppingToken);
                 await Task.Delay(worked ? TimeSpan.FromSeconds(1) : TimeSpan.FromSeconds(2), stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }

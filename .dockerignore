@@ -1,0 +1,10 @@
+.git
+.vs
+.dotnet
+.superpowers
+.env
+**/bin
+**/obj
+tests
+docs
+*.user

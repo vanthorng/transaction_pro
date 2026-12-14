@@ -1,6 +1,8 @@
+using TransactionPro.Infrastructure;
 using ClosedXML.Excel;
 using System.IO.Compression;
-using TransactionPro.Core;
+using TransactionPro.Application;
+using TransactionPro.Domain;
 
 namespace TransactionPro.UnitTests;
 
@@ -20,7 +22,7 @@ public class TabularReaderTests
         book.SaveAs(stream);
         stream.Position = 0;
 
-        var doc = TabularReader.Read(stream, "sample.xlsx", "Invoices");
+        var doc = new TabularReader().Read(stream, "sample.xlsx", "Invoices");
 
         Assert.Equal(new[] { "Other", "Invoices" }, doc.SheetNames);
         Assert.Equal(new[] { "RefNumber", "Customer" }, doc.Headers);
@@ -37,14 +39,14 @@ public class TabularReaderTests
         using var stream = new MemoryStream();
         book.SaveAs(stream);
         stream.Position = 0;
-        Assert.Throws<InvalidDataException>(() => TabularReader.Read(stream, "sample.xlsx", null));
+        Assert.Throws<InvalidDataException>(() => new TabularReader().Read(stream, "sample.xlsx", null));
     }
 
     [Fact]
     public void MapsRenamedCsvHeaders()
     {
         using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes("Invoice No,Buyer,When,SKU,Qty,Price\nA,Acme,2026-12-01,Service,2,12.50\n"));
-        var doc = TabularReader.Read(stream, "sample.csv", null);
+        var doc = new TabularReader().Read(stream, "sample.csv", null);
         var map = new InvoiceMap(new Dictionary<string,string> { ["RefNumber"]="Invoice No", ["Customer"]="Buyer", ["TxnDate"]="When", ["LineItem"]="SKU", ["LineQty"]="Qty", ["LineUnitPrice"]="Price" });
         var mapped = map.Apply(doc);
         Assert.Equal("Service", Assert.Single(mapped).Get("LineItem"));
@@ -61,7 +63,9 @@ public class TabularReaderTests
             for (var i = 0; i < 33; i++) entry.Write(block);
         }
         stream.Position = 0;
-        var error = Assert.Throws<InvalidDataException>(() => TabularReader.Read(stream, "large.xlsx", "Invoices"));
+        var error = Assert.Throws<InvalidDataException>(() => new TabularReader().Read(stream, "large.xlsx", "Invoices"));
         Assert.Contains("expanded", error.Message);
     }
 }
+
+

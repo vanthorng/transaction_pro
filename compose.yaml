@@ -1,0 +1,43 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: transaction_pro
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d transaction_pro"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ConnectionStrings__Postgres: Host=db;Port=5432;Database=transaction_pro;Username=postgres
+      ConnectionStrings__PostgresPassword: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      Qbo__ClientId: ${QBO_CLIENT_ID:?Set QBO_CLIENT_ID in .env}
+      Qbo__ClientSecret: ${QBO_CLIENT_SECRET:?Set QBO_CLIENT_SECRET in .env}
+      Qbo__RedirectUri: http://localhost:5000/oauth/callback
+      Qbo__Sandbox: "true"
+      Qbo__TokenEncryptionKey: ${QBO_TOKEN_ENCRYPTION_KEY:?Set QBO_TOKEN_ENCRYPTION_KEY in .env}
+      IntuitSignIn__ClientId: ${INTUIT_SIGNIN_CLIENT_ID:-}
+      IntuitSignIn__ClientSecret: ${INTUIT_SIGNIN_CLIENT_SECRET:-}
+      IntuitSignIn__RedirectUri: ${INTUIT_SIGNIN_REDIRECT_URI:-}
+      IntuitSignIn__ClientSubscriptionUrl: ${INTUIT_SIGNIN_SUBSCRIPTION_URL:-}
+      IntuitSignIn__DiscoveryUrl: ${INTUIT_SIGNIN_DISCOVERY_URL:-https://developer.api.intuit.com/.well-known/openid_sandbox_configuration}
+    ports:
+      - "127.0.0.1:5000:8080"
+
+volumes:
+  postgres_data:

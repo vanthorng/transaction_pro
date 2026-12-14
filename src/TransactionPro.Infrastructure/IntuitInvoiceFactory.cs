@@ -1,27 +1,28 @@
 using Intuit.Ipp.Data;
-using TransactionPro.Core;
+using TransactionPro.Application;
+using TransactionPro.Domain;
 
 namespace TransactionPro.Infrastructure;
 
 public static class IntuitInvoiceFactory
 {
-    public static Invoice Build(PreparedInvoice prepared)
+    public static Invoice Build(PreparedInvoice prepared) => Populate(new Invoice(), prepared);
+
+    internal static T Populate<T>(T transaction, PreparedInvoice prepared) where T : SalesTransaction
     {
-        return new Invoice
+        transaction.DocNumber = prepared.RefNumber;
+        transaction.CustomerRef = new ReferenceType { Value = prepared.CustomerId };
+        transaction.TxnDate = prepared.Date.ToDateTime(TimeOnly.MinValue);
+        transaction.TxnDateSpecified = true;
+        transaction.GlobalTaxCalculation = prepared.AmountsInclTax switch
         {
-            DocNumber = prepared.RefNumber,
-            CustomerRef = new ReferenceType { Value = prepared.CustomerId },
-            TxnDate = prepared.Date.ToDateTime(TimeOnly.MinValue),
-            TxnDateSpecified = true,
-            GlobalTaxCalculation = prepared.AmountsInclTax switch
-            {
-                "TaxInclusive" => GlobalTaxCalculationEnum.TaxInclusive,
-                "TaxExcluded" => GlobalTaxCalculationEnum.TaxExcluded,
-                _ => GlobalTaxCalculationEnum.NotApplicable
-            },
-            GlobalTaxCalculationSpecified = prepared.Region == Region.NonUS,
-            Line = prepared.Lines.Select(ToLine).ToArray()
+            "TaxInclusive" => GlobalTaxCalculationEnum.TaxInclusive,
+            "TaxExcluded" => GlobalTaxCalculationEnum.TaxExcluded,
+            _ => GlobalTaxCalculationEnum.NotApplicable
         };
+        transaction.GlobalTaxCalculationSpecified = prepared.Region == Region.NonUS;
+        transaction.Line = prepared.Lines.Select(ToLine).ToArray();
+        return transaction;
     }
 
     private static Line ToLine(PreparedLine line)
@@ -47,3 +48,5 @@ public static class IntuitInvoiceFactory
         };
     }
 }
+
+

@@ -1,0 +1,6 @@
+# Copy to .env and supply local values. Keep the same encryption key while retaining the database volume.
+POSTGRES_PASSWORD=
+OPERATOR_API_KEY=
+QBO_CLIENT_ID=
+QBO_CLIENT_SECRET=
+QBO_TOKEN_ENCRYPTION_KEY=

@@ -1,4 +1,5 @@
-using TransactionPro.Core;
+using TransactionPro.Application;
+using TransactionPro.Domain;
 
 namespace TransactionPro.UnitTests;
 
@@ -42,3 +43,5 @@ public class PreflightTests
         public Task<string> CreateInvoiceAsync(string realmId, PreparedInvoice invoice, CancellationToken ct = default) => throw new NotImplementedException();
     }
 }
+
+

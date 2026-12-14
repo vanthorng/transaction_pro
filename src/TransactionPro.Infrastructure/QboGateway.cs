@@ -8,7 +8,8 @@ using Intuit.Ipp.DataService;
 using Intuit.Ipp.QueryFilter;
 using Intuit.Ipp.Security;
 using Microsoft.EntityFrameworkCore;
-using TransactionPro.Core;
+using TransactionPro.Application;
+using TransactionPro.Domain;
 using Task = System.Threading.Tasks.Task;
 
 namespace TransactionPro.Infrastructure;
@@ -28,7 +29,9 @@ public sealed class TokenCipher(QboOptions options)
     private static byte[] Decode(string source)
     {
         if (string.IsNullOrEmpty(source)) throw new InvalidOperationException("Qbo:TokenEncryptionKey must be configured");
-        var key = Convert.FromBase64String(source);
+        byte[] key;
+        try { key = Convert.FromBase64String(source); }
+        catch (FormatException ex) { throw new InvalidOperationException("Qbo:TokenEncryptionKey must be 32 bytes in base64", ex); }
         if (key.Length != 32) throw new InvalidOperationException("Qbo:TokenEncryptionKey must be 32 bytes in base64");
         return key;
     }
@@ -52,16 +55,18 @@ public sealed class TokenCipher(QboOptions options)
     }
 }
 
-public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions options, TokenCipher cipher)
+public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions options, TokenCipher cipher) : IConnectionService
 {
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> RefreshLocks = new();
     private const string AuthUrl = "https://appcenter.intuit.com/connect/oauth2";
     private const string TokenUrl = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer";
 
-    public async Task<Uri> BeginAsync(string operatorId, CancellationToken ct)
+    public async Task<Uri> BeginAsync(string operatorId, Guid? initiatedByUserId, CancellationToken ct)
     {
         var state = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
-        db.OAuthStates.Add(new OAuthState { State = state, OperatorId = operatorId, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(10) });
+        db.OAuthStates.Add(new OAuthState { State = state, OperatorId = operatorId,
+            OrganizationId = operatorId == "admin" ? TenantIds.Legacy : Guid.Parse(operatorId),
+            InitiatedByUserId = initiatedByUserId, ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(10) });
         await db.SaveChangesAsync(ct);
         var query = $"client_id={Uri.EscapeDataString(options.ClientId)}&response_type=code&scope=com.intuit.quickbooks.accounting&redirect_uri={Uri.EscapeDataString(options.RedirectUri)}&state={state}";
         return new Uri($"{AuthUrl}?{query}");
@@ -69,19 +74,53 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
 
     public async Task CompleteAsync(string state, string code, string realmId, CancellationToken ct)
     {
-        var pending = await db.OAuthStates.SingleOrDefaultAsync(x => x.State == state, ct);
+        var pending = await db.OAuthStates.AsNoTracking().SingleOrDefaultAsync(x => x.State == state, ct);
         if (pending is null || pending.ExpiresAt <= DateTimeOffset.UtcNow) throw new InvalidOperationException("Invalid or expired OAuth state");
-        db.OAuthStates.Remove(pending);
-        await db.SaveChangesAsync(ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""SELECT 1 FROM "Organizations" WHERE "Id" = {pending.OrganizationId} FOR UPDATE""", ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({realmId}, 48397))", ct);
+        if (pending.InitiatedByUserId is Guid userId)
+        {
+            var authorized = await SubscriptionStore.ActiveTrials(db, DateTimeOffset.UtcNow)
+                .AnyAsync(x => x.OrganizationId == pending.OrganizationId, ct) &&
+                await db.Memberships.AnyAsync(x => x.OrganizationId == pending.OrganizationId && x.UserId == userId &&
+                    (x.Role == "Owner" || x.Role == "Admin"), ct);
+            if (!authorized) throw new InvalidOperationException("OAuth initiator no longer has company access");
+            var connected = db.RealmConnections.Where(x => x.OrganizationId == pending.OrganizationId && x.IsConnected);
+            if (!await connected.AnyAsync(x => x.RealmId == realmId, ct) &&
+                await connected.CountAsync(ct) >= PlanCatalog.TrialCompanyLimit)
+                throw new SubscriptionException("company_limit_reached");
+        }
+        else if (pending.OperatorId != "admin" ||
+            await db.Organizations.AnyAsync(x => x.Id == TenantIds.Legacy && x.IsClaimed, ct))
+            throw new InvalidOperationException("Legacy OAuth state is no longer valid");
+        if (await db.RealmConnections.AnyAsync(x => x.RealmId == realmId && x.OrganizationId != pending.OrganizationId, ct))
+            throw new InvalidOperationException("QBO company belongs to another organization");
+        if (await db.OAuthStates.Where(x => x.State == state && x.ExpiresAt > DateTimeOffset.UtcNow).ExecuteDeleteAsync(ct) != 1)
+            throw new InvalidOperationException("Invalid or expired OAuth state");
         var tokens = await ExchangeAsync(new Dictionary<string,string> { ["grant_type"]="authorization_code", ["code"]=code, ["redirect_uri"]=options.RedirectUri }, ct);
+        var access = tokens.GetProperty("access_token").GetString()!;
+        var host = options.Sandbox ? "sandbox-quickbooks.api.intuit.com" : "quickbooks.api.intuit.com";
+        var escapedRealm = Uri.EscapeDataString(realmId);
+        using var companyRequest = new HttpRequestMessage(HttpMethod.Get, $"https://{host}/v3/company/{escapedRealm}/companyinfo/{escapedRealm}");
+        companyRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access);
+        companyRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        using var company = await http.SendAsync(companyRequest, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!company.IsSuccessStatusCode)
+            throw new InvalidOperationException("The QBO token could not be verified for the requested company");
         var connection = await db.RealmConnections.FindAsync([realmId], ct) ?? new RealmConnection { RealmId = realmId };
+        if (db.Entry(connection).State != EntityState.Detached && connection.OrganizationId != pending.OrganizationId)
+            throw new InvalidOperationException("QBO company is connected to another organization");
+        connection.OrganizationId = pending.OrganizationId;
         connection.OperatorId = pending.OperatorId;
         connection.IsSandbox = options.Sandbox;
-        connection.AccessTokenCipher = cipher.Encrypt(tokens.GetProperty("access_token").GetString()!);
+        connection.IsConnected = true;
+        connection.AccessTokenCipher = cipher.Encrypt(access);
         connection.RefreshTokenCipher = cipher.Encrypt(tokens.GetProperty("refresh_token").GetString()!);
         connection.AccessExpiresAt = DateTimeOffset.UtcNow.AddSeconds(tokens.GetProperty("expires_in").GetInt32() - 60);
         if (db.Entry(connection).State == EntityState.Detached) db.RealmConnections.Add(connection);
         await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
     }
 
     public async Task<string> GetAccessTokenAsync(string realmId, CancellationToken ct)
@@ -122,7 +161,7 @@ public sealed class OAuthService(ImportDbContext db, HttpClient http, QboOptions
     }
 }
 
-public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : IQboGateway
+public sealed partial class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : IQboGateway, IBillGateway, IContactGateway
 {
     private async Task<ServiceContext> Context(string realmId, CancellationToken ct)
     {
@@ -187,6 +226,111 @@ public sealed class IntuitQboGateway(OAuthService oauth, ImportDbContext db) : I
             throw new QboRejectedException(ex.Message, ex);
         }
     }
+
+    public async Task<string?> ResolveAsync(string realmId, BillReference type, string name, CancellationToken ct)
+    {
+        var context = await Context(realmId, ct);
+        var escaped = Escape(name);
+        var qualified = name.Contains(':') ? "FullyQualifiedName" : "Name";
+        return type switch
+        {
+            BillReference.Vendor => await ResolveId<Vendor>(context, "Vendor", "DisplayName", escaped, x => x.Id, ct),
+            BillReference.Item => await ResolveId<Item>(context, "Item", qualified, escaped, x => x.Id, ct),
+            BillReference.Term => await ResolveId<Term>(context, "Term", "Name", escaped, x => x.Id, ct),
+            BillReference.TaxCode => await ResolveId<TaxCode>(context, "TaxCode", "Name", escaped, x => x.Id, ct),
+            BillReference.PayableAccount or BillReference.ExpenseAccount => await ResolveId<Account>(
+                context, "Account", qualified, escaped,
+                account => (account.AccountType == AccountTypeEnum.AccountsPayable) == (type == BillReference.PayableAccount) ? account.Id : null, ct),
+            _ => throw new ArgumentOutOfRangeException(nameof(type))
+        };
+    }
+
+    private static async Task<string?> ResolveId<T>(ServiceContext ctx, string entity, string field, string escaped,
+        Func<T, string?> getId, CancellationToken ct) where T : IEntity
+    {
+        var found = await Task.Run(() => new QueryService<T>(ctx)
+            .ExecuteIdsQuery($"select * from {entity} where {field} = '{escaped}' maxresults 2"), ct);
+        if (found.Count > 1) throw new AmbiguousReferenceException(entity, escaped);
+        return found.Count == 0 ? null : getId(found[0]);
+    }
+
+    public async Task<string?> FindBillIdAsync(string realmId, string vendorId, string refNumber, CancellationToken ct)
+    {
+        var ctx = await Context(realmId, ct);
+        var query = new QueryService<Bill>(ctx);
+        for (var offset = 1; ; offset += 1000)
+        {
+            ct.ThrowIfCancellationRequested();
+            var page = await Task.Run(() => query.ExecuteIdsQuery(FormattableString.Invariant(
+                $"select * from Bill where DocNumber = '{Escape(refNumber)}' startposition {offset} maxresults 1000")), ct);
+            var match = page.FirstOrDefault(bill => bill.VendorRef?.Value == vendorId);
+            if (match is not null) return match.Id;
+            if (page.Count < 1000) return null;
+        }
+    }
+
+    public async Task<string> CreateBillAsync(string realmId, PreparedBill prepared, CancellationToken ct)
+    {
+        var ctx = await Context(realmId, ct);
+        var bill = IntuitBillFactory.Build(prepared);
+        try
+        {
+            var created = await Task.Run(() => new DataService(ctx).Add(bill), ct);
+            return !string.IsNullOrEmpty(created.Id) ? created.Id : throw new InvalidOperationException("QBO did not return a bill ID");
+        }
+        catch (Intuit.Ipp.Exception.ValidationException ex)
+        {
+            throw new QboRejectedException("QuickBooks rejected the bill. Review the vendor and line details.", ex);
+        }
+    }
+
+    public async Task<IReadOnlyList<ContactConflict>> FindConflictsAsync(string realmId, IReadOnlyList<string> displayNames, CancellationToken ct)
+    {
+        if (displayNames.Count == 0) return [];
+        var ctx = await Context(realmId, ct);
+        var matches = new List<ContactConflict>();
+        foreach (var names in displayNames.Chunk(20))
+        {
+            var values = string.Join(", ", names.Select(name => $"'{Escape(name)}'"));
+            var filter = $"where DisplayName IN ({values}) and Active IN (true, false)";
+            await ReadConflicts<Customer>(ctx, "Customer", filter, contact => contact.DisplayName, matches, ct);
+            await ReadConflicts<Vendor>(ctx, "Vendor", filter, contact => contact.DisplayName, matches, ct);
+            await ReadConflicts<Employee>(ctx, "Employee", filter, contact => contact.DisplayName, matches, ct);
+        }
+        return matches;
+    }
+
+    private static async Task ReadConflicts<T>(ServiceContext context, string entity, string filter,
+        Func<T, string?> getName, List<ContactConflict> matches, CancellationToken ct) where T : IEntity
+    {
+        ct.ThrowIfCancellationRequested();
+        var page = await Task.Run(() => new QueryService<T>(context)
+            .ExecuteIdsQuery($"select * from {entity} {filter} maxresults 1000"), ct);
+        foreach (var row in page)
+            if (getName(row) is { Length: > 0 } name)
+                matches.Add(new ContactConflict(entity, name));
+    }
+
+    public async Task<string> CreateContactAsync(string realmId, ContactEntity entity, ContactDetails details, CancellationToken ct)
+    {
+        var ctx = await Context(realmId, ct);
+        var service = new DataService(ctx);
+        try
+        {
+            var id = await Task.Run(() => entity switch
+            {
+                ContactEntity.Customer => service.Add(IntuitContactFactory.BuildCustomer(details)).Id,
+                ContactEntity.Vendor => service.Add(IntuitContactFactory.BuildVendor(details)).Id,
+                _ => throw new ArgumentOutOfRangeException(nameof(entity))
+            }, ct);
+            return !string.IsNullOrEmpty(id) ? id : throw new InvalidOperationException("QBO did not return a contact ID");
+        }
+        catch (Intuit.Ipp.Exception.ValidationException ex)
+        {
+            throw new QboRejectedException("QuickBooks rejected the contact. Review its display name and fields.", ex);
+        }
+    }
 }
 
-public sealed class QboRejectedException(string message, Exception inner) : Exception(message, inner);
+
+
