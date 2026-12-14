@@ -33,7 +33,7 @@ public sealed class BulkActionJob
     {
         BulkActionStore.SalesUpdatePreview or BulkActionStore.SalesDeletePreview or BulkActionStore.OrderDeletePreview or BulkActionStore.PaymentDeletePreview or BulkActionStore.OrderUpdatePreview or BulkActionStore.PaymentUpdatePreview or BulkActionStore.UpdatePreview or BulkActionStore.ReactivationPreview => "Preview",
         BulkActionStore.SalesUpdateQueued or BulkActionStore.SalesDeleteQueued or BulkActionStore.OrderDeleteQueued or BulkActionStore.PaymentDeleteQueued or BulkActionStore.OrderUpdateQueued or BulkActionStore.PaymentUpdateQueued or BulkActionStore.UpdateQueued or BulkActionStore.ReactivationQueued => "Queued",
-        BulkActionStore.SalesUpdateScheduled or BulkActionStore.SalesDeleteScheduled or BulkActionStore.OrderDeleteScheduled or BulkActionStore.PaymentDeleteScheduled or BulkActionStore.OrderUpdateScheduled or BulkActionStore.UpdateScheduled or BulkActionStore.ReactivationScheduled => "Scheduled",
+        BulkActionStore.SalesUpdateScheduled or BulkActionStore.SalesDeleteScheduled or BulkActionStore.OrderDeleteScheduled or BulkActionStore.PaymentDeleteScheduled or BulkActionStore.OrderUpdateScheduled or BulkActionStore.PaymentUpdateScheduled or BulkActionStore.UpdateScheduled or BulkActionStore.ReactivationScheduled => "Scheduled",
         BulkActionStore.SalesUpdateRunning or BulkActionStore.SalesDeleteRunning or BulkActionStore.OrderDeleteRunning or BulkActionStore.PaymentDeleteRunning or BulkActionStore.OrderUpdateRunning or BulkActionStore.PaymentUpdateRunning or BulkActionStore.UpdateRunning or BulkActionStore.ReactivationRunning => "Running",
         _ => status
     };
@@ -64,6 +64,7 @@ public sealed class BulkActionStore(ImportDbContext db)
     public const string OrderUpdateRunning = "OrderUpdateRunning";
     public const string PaymentUpdatePreview = "PaymentUpdatePreview";
     public const string PaymentUpdateQueued = "PaymentUpdateQueued";
+    public const string PaymentUpdateScheduled = "PaymentUpdateScheduled";
     public const string PaymentUpdateRunning = "PaymentUpdateRunning";
     public const string UpdatePreview = "UpdatePreview";
     public const string UpdateQueued = "UpdateQueued";
@@ -101,6 +102,7 @@ public sealed class BulkActionStore(ImportDbContext db)
         {
             (BulkOperation.Update, true) when BulkAction.IsSalesDocument(job.Entity) => SalesUpdateScheduled,
             (BulkOperation.Update, true) when BulkAction.IsOrderDocument(job.Entity) => OrderUpdateScheduled,
+            (BulkOperation.Update, true) when BulkAction.IsPayment(job.Entity) => PaymentUpdateScheduled,
             (BulkOperation.Update, true) => UpdateScheduled,
             (BulkOperation.Update, false) when BulkAction.IsSalesDocument(job.Entity) => SalesUpdateQueued,
             (BulkOperation.Update, false) when BulkAction.IsOrderDocument(job.Entity) => OrderUpdateQueued,
@@ -151,6 +153,7 @@ public sealed class BulkActionStore(ImportDbContext db)
         {
             BulkOperation.Update when BulkAction.IsSalesDocument(job.Entity) => SalesUpdateScheduled,
             BulkOperation.Update when BulkAction.IsOrderDocument(job.Entity) => OrderUpdateScheduled,
+            BulkOperation.Update when BulkAction.IsPayment(job.Entity) => PaymentUpdateScheduled,
             BulkOperation.Update => UpdateScheduled,
             BulkOperation.Reactivate => ReactivationScheduled,
             BulkOperation.Delete when BulkAction.IsSalesDocument(job.Entity) => SalesDeleteScheduled,
@@ -187,7 +190,7 @@ public sealed class BulkActionStore(ImportDbContext db)
             .Where(x => ((x.Status == "Queued" || x.Status == "Scheduled" || x.Status == ReactivationQueued ||
                           x.Status == ReactivationScheduled || x.Status == UpdateQueued || x.Status == UpdateScheduled ||
                           x.Status == SalesUpdateQueued || x.Status == SalesUpdateScheduled ||
-                          x.Status == OrderUpdateQueued || x.Status == OrderUpdateScheduled || x.Status == PaymentUpdateQueued ||
+                          x.Status == OrderUpdateQueued || x.Status == OrderUpdateScheduled || x.Status == PaymentUpdateQueued || x.Status == PaymentUpdateScheduled ||
                           x.Status == SalesDeleteQueued || x.Status == SalesDeleteScheduled ||
                           x.Status == OrderDeleteQueued || x.Status == OrderDeleteScheduled || x.Status == PaymentDeleteQueued || x.Status == PaymentDeleteScheduled) && x.ExpiresAt <= now) ||
                 ((x.Status == "Running" || x.Status == ReactivationRunning || x.Status == UpdateRunning || x.Status == SalesUpdateRunning || x.Status == SalesDeleteRunning || x.Status == OrderDeleteRunning || x.Status == OrderUpdateRunning || x.Status == PaymentDeleteRunning || x.Status == PaymentUpdateRunning) && x.ClaimedAt <= stale))
@@ -213,7 +216,7 @@ public sealed class BulkActionStore(ImportDbContext db)
         now = DateTimeOffset.UtcNow;
         var ready = db.BulkActionJobs.Where(x => x.ExpiresAt > now).Where(x =>
             (x.IsUpdate && (((x.Status == UpdateQueued || x.Status == SalesUpdateQueued || x.Status == OrderUpdateQueued || x.Status == PaymentUpdateQueued) && x.ScheduledAt == null) ||
-                            ((x.Status == UpdateScheduled || x.Status == SalesUpdateScheduled || x.Status == OrderUpdateScheduled) && x.ScheduledAt <= now))) ||
+                            ((x.Status == UpdateScheduled || x.Status == SalesUpdateScheduled || x.Status == OrderUpdateScheduled || x.Status == PaymentUpdateScheduled) && x.ScheduledAt <= now))) ||
             (x.IsReactivation && ((x.Status == ReactivationQueued && x.ScheduledAt == null) ||
                                   (x.Status == ReactivationScheduled && x.ScheduledAt <= now))) ||
             (!x.IsUpdate && !x.IsReactivation &&
@@ -231,7 +234,7 @@ public sealed class BulkActionStore(ImportDbContext db)
             PaymentDeleteQueued or PaymentDeleteScheduled => PaymentDeleteRunning,
             SalesUpdateQueued or SalesUpdateScheduled => SalesUpdateRunning,
             OrderUpdateQueued or OrderUpdateScheduled => OrderUpdateRunning,
-            PaymentUpdateQueued => PaymentUpdateRunning,
+            PaymentUpdateQueued or PaymentUpdateScheduled => PaymentUpdateRunning,
             UpdateQueued or UpdateScheduled => UpdateRunning,
             ReactivationQueued or ReactivationScheduled => ReactivationRunning,
             _ => "Running"
