@@ -50,6 +50,8 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
                 ("VendorId", order.VendorRef?.Value), ("TotalAmt", order.TotalAmtSpecified ? Number(order.TotalAmt) : null),
                 ("Currency", order.CurrencyRef?.Value), ("APAccountId", order.APAccountRef?.Value),
                 ("POStatus", order.POStatusSpecified ? order.POStatus.ToString() : null)), ct),
+            "Payment" => ReadAsync<Payment>(context, "Payment", TransactionDateFilter(from, to), PaymentRow, ct),
+            "BillPayment" => ReadAsync<BillPayment>(context, "BillPayment", TransactionDateFilter(from, to), BillPaymentRow, ct),
             "Vendor" => ReadAsync<Vendor>(context, "Vendor", AllActiveStatuses, vendor => Row(
                 ("Id", vendor.Id), ("DisplayName", vendor.DisplayName), ("CompanyName", vendor.CompanyName),
                 ("PrimaryEmail", vendor.PrimaryEmailAddr?.Address), ("Active", vendor.Active.ToString())), ct),
@@ -101,6 +103,22 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
         Row([("Id", document.Id), ("DocNumber", document.DocNumber), ("TxnDate", document.TxnDateSpecified ? Date(document.TxnDate) : null),
             ("CustomerId", document.CustomerRef?.Value), ("TotalAmt", document.TotalAmtSpecified ? Number(document.TotalAmt) : null),
             ("Currency", document.CurrencyRef?.Value), ..extra]);
+
+    internal static IReadOnlyDictionary<string, string> PaymentRow(Payment payment) =>
+        Row(("Id", payment.Id), ("PaymentRefNum", payment.PaymentRefNum),
+            ("TxnDate", payment.TxnDateSpecified ? Date(payment.TxnDate) : null),
+            ("CustomerId", payment.CustomerRef?.Value), ("TotalAmt", payment.TotalAmtSpecified ? Number(payment.TotalAmt) : null),
+            ("UnappliedAmt", payment.UnappliedAmtSpecified ? Number(payment.UnappliedAmt) : null), ("Currency", payment.CurrencyRef?.Value),
+            ("DepositToAccountId", payment.DepositToAccountRef?.Value), ("PaymentMethodId", payment.PaymentMethodRef?.Value));
+
+    internal static IReadOnlyDictionary<string, string> BillPaymentRow(BillPayment payment) =>
+        Row(("Id", payment.Id), ("DocNumber", payment.DocNumber),
+            ("TxnDate", payment.TxnDateSpecified ? Date(payment.TxnDate) : null),
+            ("VendorId", payment.VendorRef?.Value), ("TotalAmt", payment.TotalAmtSpecified ? Number(payment.TotalAmt) : null),
+            ("Currency", payment.CurrencyRef?.Value), ("PayType", payment.PayTypeSpecified ? payment.PayType.ToString() : null),
+            ("APAccountId", payment.APAccountRef?.Value),
+            ("BankAccountId", (payment.AnyIntuitObject as BillPaymentCheck)?.BankAccountRef?.Value),
+            ("CreditCardAccountId", (payment.AnyIntuitObject as BillPaymentCreditCard)?.CCAccountRef?.Value));
 
     private static string? Date(DateTime value) =>
         value == default ? null : value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);

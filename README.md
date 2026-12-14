@@ -55,7 +55,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 | Operation | Supported now |
 | --- | --- |
 | Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
-| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Customer, Vendor, Item, and Account CSV with selected fields. All six transaction types support transaction date filters. |
+| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Customer, Vendor, Item, and Account CSV with selected fields. All eight transaction types support transaction date filters. |
 | Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, and Purchase Order by QuickBooks ID, with preview, confirmation, and run history. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
@@ -118,6 +118,24 @@ Send this request to `POST /api/exports/preview` to check the first 25 rows, the
 ```
 
 The optional `from` and `to` bounds are inclusive and apply to `TxnDate`. Supply either date on its own for an open-ended range or omit both for all dates. Download the results from `GET /api/exports/{jobId}/download`. [Intuit query filters](https://static.developer.intuit.com/output_html/qbo/docs/learn/explore-the-quickbooks-online-api/data-queries.html)
+
+### Export QBO payments and bill payments
+
+Use `GET /api/exports/capabilities/Payment` or `GET /api/exports/capabilities/BillPayment` to discover available columns. Each CSV has one row per QuickBooks record. Payment columns include `PaymentRefNum`, `CustomerId`, `TotalAmt`, and `UnappliedAmt`. Bill Payment columns include `DocNumber`, `VendorId`, `PayType`, and the applicable funding account ID.
+
+Send the same body to `POST /api/exports/preview` and `POST /api/exports` with your bearer token and `X-Organization-Id` header.
+
+```json
+{
+  "realmId": "<connected QBO company ID>",
+  "entity": "Payment",
+  "fields": ["Id", "PaymentRefNum", "TxnDate", "CustomerId", "TotalAmt", "UnappliedAmt"],
+  "from": "2026-12-01",
+  "to": "2026-12-31"
+}
+```
+
+Either date bound is optional. Inclusive filters use the QuickBooks transaction date. Download the CSV with `GET /api/exports/{jobId}/download`. [Intuit Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Payment) · [Intuit Bill Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment)
 
 ### Schedule QBO transaction exports
 

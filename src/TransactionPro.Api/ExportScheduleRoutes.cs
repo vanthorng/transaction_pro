@@ -12,7 +12,7 @@ public static class ExportScheduleRoutes
             ImportDbContext db, CancellationToken ct) =>
         {
             if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();
-            if (!ExportSpec.TryCreate(request.Entity, request.Fields, out var spec))
+            if (!ExportSpec.TryCreate(request.Entity, request.Fields, out var spec) || !spec!.SupportsScheduling)
                 return Results.BadRequest(new { error = "Unsupported scheduled export entity or fields" });
             if (request.Frequency is not ("OneTime" or "Daily" or "Weekly" or "Monthly"))
                 return Results.BadRequest(new { error = "Frequency must be OneTime, Daily, Weekly, or Monthly" });

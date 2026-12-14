@@ -10,6 +10,8 @@ public sealed class ExportSpecTests
     [InlineData("creditmemo", "CreditMemo", "Balance", true)]
     [InlineData("estimate", "Estimate", "ExpirationDate", true)]
     [InlineData("purchaseorder", "PurchaseOrder", "POStatus", true)]
+    [InlineData("payment", "Payment", "PaymentRefNum", true)]
+    [InlineData("billpayment", "BillPayment", "BankAccountId", true)]
     [InlineData("vendor", "Vendor", "PrimaryEmail", false)]
     [InlineData("item", "Item", "IncomeAccountId", false)]
     [InlineData("account", "Account", "AccountType", false)]
@@ -18,6 +20,7 @@ public sealed class ExportSpecTests
         Assert.True(ExportSpec.TryCreate(input, [field.ToLowerInvariant()], out var spec));
         Assert.Equal(entity, spec!.Entity);
         Assert.Equal([field], spec.Fields);
+        Assert.Equal(entity is not ("Payment" or "BillPayment"), spec.SupportsScheduling);
         Assert.Equal(dateFilter, spec.AcceptsDateRange(new DateOnly(2026, 1, 1), null));
         Assert.True(spec.AcceptsDateRange(null, null));
         var day = new DateOnly(2026, 1, 1);
@@ -29,7 +32,9 @@ public sealed class ExportSpecTests
     [Fact]
     public void UnsupportedEntityOrFieldIsRejected()
     {
-        Assert.False(ExportSpec.TryCreate("Payment", ["Id"], out _));
+        Assert.False(ExportSpec.TryCreate("RefundReceipt", ["Id"], out _));
+        Assert.False(ExportSpec.TryCreate("Payment", ["ProcessPayment"], out _));
+        Assert.False(ExportSpec.TryCreate("BillPayment", ["CreditCardPayment"], out _));
         Assert.False(ExportSpec.TryCreate("Invoice", ["PasswordHash"], out _));
         Assert.False(ExportSpec.TryCreate("CreditMemo", ["DepositToAccountId"], out _));
         Assert.False(ExportSpec.TryCreate("SalesReceipt", ["CreditCardPayment"], out _));
