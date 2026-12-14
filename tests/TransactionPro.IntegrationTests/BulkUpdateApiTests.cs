@@ -28,6 +28,8 @@ public sealed class BulkUpdateApiTests
     [InlineData(BulkEntity.CreditMemo, true)]
     [InlineData(BulkEntity.Estimate, false)]
     [InlineData(BulkEntity.PurchaseOrder, false)]
+    [InlineData(BulkEntity.Estimate, true)]
+    [InlineData(BulkEntity.PurchaseOrder, true)]
     public async Task PreviewsConfirmsAndTracksSelectedChanges(BulkEntity entity, bool scheduled)
     {
         const string realm = "update-test-realm";
@@ -70,14 +72,6 @@ public sealed class BulkUpdateApiTests
             : scheduledAt.ToString("O")), "scheduledAt");
         using var wrongTime = await client.PostAsync(root + "/preview", wrongTimeUpload);
         Assert.Equal(HttpStatusCode.BadRequest, wrongTime.StatusCode);
-
-        if (orderDocument)
-        {
-            using var scheduleUpload = MakeChangesUpload(realm, entity);
-            scheduleUpload.Add(new StringContent(scheduledAt.ToString("O", CultureInfo.InvariantCulture)), "scheduledAt");
-            using var scheduledPreview = await client.PostAsync("/api/update-schedules/preview", scheduleUpload);
-            Assert.Equal(HttpStatusCode.BadRequest, scheduledPreview.StatusCode);
-        }
 
         if (salesDocument || orderDocument)
         {
@@ -150,7 +144,7 @@ public sealed class BulkUpdateApiTests
         Assert.DoesNotContain("syncToken", preview.GetRawText(), StringComparison.OrdinalIgnoreCase);
         Assert.Empty(qbo.Attempts);
 
-        var confirmation = new DeleteConfirmRequest(realm, scheduled && salesDocument ? ["1", "2", "3", "7"] : ["1", "2", "3"], "UPDATE");
+        var confirmation = new DeleteConfirmRequest(realm, scheduled && (salesDocument || entity == BulkEntity.Estimate) ? ["1", "2", "3", "7"] : ["1", "2", "3"], "UPDATE");
         using var wrongPhrase = await client.PostAsJsonAsync(path + "/confirm", confirmation with { Confirmation = "DELETE" });
         Assert.Equal(HttpStatusCode.BadRequest, wrongPhrase.StatusCode);
         using var wrongOperation = await client.PostAsJsonAsync($"/api/deletes/{jobId}/confirm", confirmation with { Confirmation = "DELETE" });
@@ -178,11 +172,10 @@ public sealed class BulkUpdateApiTests
             using (var scope = factory.Services.CreateScope())
             {
                 var store = scope.ServiceProvider.GetRequiredService<BulkActionStore>();
-                if (salesDocument)
-                {
-                    var saved = await store.FindAsync(orgId, jobId, default);
-                    Assert.Equal(BulkActionStore.SalesUpdateScheduled, saved?.Status);
-                }
+                var saved = await store.FindAsync(orgId, jobId, default);
+                var expectedState = orderDocument ? BulkActionStore.OrderUpdateScheduled :
+                    salesDocument ? BulkActionStore.SalesUpdateScheduled : BulkActionStore.UpdateScheduled;
+                Assert.Equal(expectedState, saved?.Status);
                 Assert.Null(await store.ClaimAsync(default));
             }
             Assert.Empty(qbo.Attempts);
@@ -212,6 +205,11 @@ public sealed class BulkUpdateApiTests
         Assert.Equal("update_outcome_unknown", Field(Row(result, "3"), "code"));
         if (scheduled && salesDocument)
             Assert.Equal("voided_transaction", Field(Row(result, "7"), "code"));
+        if (scheduled && entity == BulkEntity.Estimate)
+        {
+            Assert.Equal("Skipped", Field(Row(result, "7"), "status"));
+            Assert.Equal("converted_estimate", Field(Row(result, "7"), "code"));
+        }
         Assert.Collection(qbo.Attempts, update =>
         {
             Assert.Equal((realm, entity, "1", "5"), (update.Realm, update.Entity, update.Id, update.Version));
@@ -460,7 +458,8 @@ public sealed class BulkUpdateApiTests
                 ["Id", "PrivateNote", "CustomerMemo", "ExpirationDate"],
                 ["1", "Reviewed", "Offer extended", "2027-01-31"], ["2", "New note", "", ""],
                 ["3", "Revised note", "", ""], ["4", "", "", "2026-11-30"], ["5", "Old note", "", "2027-01-01"],
-                ["6", "Cannot update", "", ""], ["8", "", "", "later"], ["9", "New note", "", ""]
+                ["6", "Cannot update", "", ""], ["7", "Recheck when due", "", ""],
+                ["8", "", "", "later"], ["9", "New note", "", ""]
             ];
             return MakeListWorkbook(realm, entity, rows);
         }
@@ -524,7 +523,7 @@ public sealed class BulkUpdateApiTests
                             ExpirationDate = entity == BulkEntity.Estimate ? new DateOnly(2027, 1, 1) : null,
                             ProtectionCode = entity switch
                             {
-                                BulkEntity.Estimate when id == "6" => "converted_estimate",
+                                BulkEntity.Estimate when id == "6" || (id == "7" && secondRecordChanged) => "converted_estimate",
                                 BulkEntity.SalesReceipt or BulkEntity.CreditMemo when id == "6" || (id == "7" && secondRecordChanged)
                                     => "voided_transaction",
                                 _ => null

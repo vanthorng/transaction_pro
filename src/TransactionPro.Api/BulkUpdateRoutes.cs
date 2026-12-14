@@ -8,7 +8,7 @@ public static partial class BulkDeleteRoutes
 {
     private const string UpdatePath = "/api/updates";
     private const string UpdateSchedulePath = "/api/update-schedules";
-    private const string UpdateColumns = "Use Id and entity-specific columns. Invoice/Bill: DueDate, PrivateNote. Customer/Vendor: PrimaryEmail, PhoneNumber. Item: SKU, SalesDescription. Account: Description. SalesReceipt/CreditMemo: PrivateNote, CustomerMemo.";
+    private const string UpdateColumns = "Use Id and entity-specific columns. Invoice/Bill: DueDate, PrivateNote. Customer/Vendor: PrimaryEmail, PhoneNumber. Item: SKU, SalesDescription. Account: Description. SalesReceipt/CreditMemo: PrivateNote, CustomerMemo. Estimate: PrivateNote, CustomerMemo, ExpirationDate. PurchaseOrder: PrivateNote.";
     private static readonly string[] ScheduleFormats = ["yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"];
 
     public static void MapBulkUpdateRoutes(this WebApplication app)
@@ -20,7 +20,7 @@ public static partial class BulkDeleteRoutes
             .Accepts<BulkUpdateUpload>("multipart/form-data")
             .WithMetadata(new RequestSizeLimitAttribute(BulkUpdate.MaxBytes + 64 * 1024))
             .WithSummary("Preview QuickBooks bulk updates from CSV or XLSX")
-            .WithDescription(UpdateColumns + " Estimate: PrivateNote, CustomerMemo, ExpirationDate. PurchaseOrder: PrivateNote.");
+            .WithDescription(UpdateColumns);
         MapJobEndpoints(group, UpdatePath, BulkOperation.Update);
         MapRunHistory(group, UpdatePath, BulkOperation.Update, scheduled: false);
     }
@@ -67,8 +67,8 @@ public static partial class BulkDeleteRoutes
             "BILL" => BulkEntity.Bill,
             "SALESRECEIPT" => BulkEntity.SalesReceipt,
             "CREDITMEMO" => BulkEntity.CreditMemo,
-            "ESTIMATE" when !scheduled => BulkEntity.Estimate,
-            "PURCHASEORDER" when !scheduled => BulkEntity.PurchaseOrder,
+            "ESTIMATE" => BulkEntity.Estimate,
+            "PURCHASEORDER" => BulkEntity.PurchaseOrder,
             _ => ParseListEntity(entityName)
         };
         var file = form.Files.GetFile("file");
