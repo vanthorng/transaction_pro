@@ -16,13 +16,15 @@ public static class ImportScheduleMapping
         "INVOICE" => "Invoice", "BILL" => "Bill", "CUSTOMER" => "Customer", "VENDOR" => "Vendor",
         "ITEM" => "Item", "ACCOUNT" => "Account", "SALESRECEIPT" => "SalesReceipt", "CREDITMEMO" => "CreditMemo",
         "ESTIMATE" => "Estimate", "PURCHASEORDER" => "PurchaseOrder",
+        "PAYMENT" => "Payment", "BILLPAYMENT" => "BillPayment",
         _ => null
     };
 
     public static bool RequiresRegion(string entity) =>
         entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder";
 
-    public static int RowLimit(string entity) => RequiresRegion(entity) ? MaxRows : MaxListRows;
+    public static int RowLimit(string entity) => entity is "Payment" or "BillPayment" ? PreviewPaymentImports.MaxRows
+        : RequiresRegion(entity) ? MaxRows : MaxListRows;
 
     public static Dictionary<string, string> Parse(string entity, string json)
     {
@@ -32,6 +34,7 @@ public static class ImportScheduleMapping
             "Invoice" => (InvoiceMap.SupportedFields, ["RefNumber", "Customer", "TxnDate", "LineItem"]),
             "Bill" => (PreviewBills.SupportedFields, PreviewBills.RequiredBillFields),
             "PurchaseOrder" => (PreviewBills.PurchaseOrderFields, PreviewBills.RequiredPurchaseOrderFields),
+            "Payment" or "BillPayment" => PreviewPaymentImports.MappingSchema(Enum.Parse<PaymentImportEntity>(entity)),
             "SalesReceipt" or "CreditMemo" or "Estimate" => (PreviewSalesDocuments.SupportedFields(Enum.Parse<SalesDocumentEntity>(entity)),
                 PreviewSalesDocuments.RequiredFields),
             "Customer" => (PreviewContacts.SupportedFields(ContactEntity.Customer), []),

@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Testcontainers.PostgreSql;
@@ -141,6 +142,140 @@ public sealed class PaymentImportApiTests
         }
     }
 
+    [Theory]
+    [InlineData(PaymentImportEntity.Payment, false)]
+    [InlineData(PaymentImportEntity.BillPayment, true)]
+    public async Task ScheduledPaymentsUseSavedMappingsAndReportValidationAndWriteOutcomes(PaymentImportEntity entity, bool workbook)
+    {
+        const string realm = "scheduled-payment-realm";
+        var receipt = entity == PaymentImportEntity.Payment;
+        var gateway = new FakePayments { DuplicateOnRecheck = true };
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host.ConfigureServices(services =>
+            services.RemoveAll<IPaymentImportGateway>().AddSingleton<IPaymentImportGateway>(gateway))
+            .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        using var client = factory.CreateClient();
+        await IntuitTestSession.AuthorizeAsync(factory, client, "payment-scheduler@example.test");
+        using var org = await client.PostAsJsonAsync("/api/organizations", new { name = "Scheduled payments" });
+        org.EnsureSuccessStatusCode();
+        var orgId = (await org.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+        db.RealmConnections.Add(new RealmConnection { RealmId = realm, OrganizationId = orgId, OperatorId = orgId.ToString() });
+        await db.SaveChangesAsync();
+        using var trial = await client.PostAsync("/api/subscriptions/trial", null);
+        trial.EnsureSuccessStatusCode();
+
+        var fields = new Dictionary<string, string>
+        {
+            ["RefNumber"] = "Reference", [receipt ? "InvoiceId" : "BillId"] = "Document",
+            ["TxnDate"] = "Paid on", [receipt ? "CustomerId" : "VendorId"] = "Party",
+            ["AccountId"] = "Ledger account", ["Amount"] = "Amount paid"
+        };
+        var mapping = new MappingRequest(realm, "Payment spreadsheet", fields, null, entity.ToString());
+        var missing = new Dictionary<string, string>(fields);
+        missing.Remove("Amount");
+        using var incomplete = await client.PostAsJsonAsync("/api/mappings", mapping with { Fields = missing });
+        Assert.Equal(HttpStatusCode.BadRequest, incomplete.StatusCode);
+        using var unsupported = await client.PostAsJsonAsync("/api/mappings", mapping with
+        {
+            Fields = new(fields) { ["ProcessPayment"] = "Charge" }
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, unsupported.StatusCode);
+        using var save = await client.PostAsJsonAsync("/api/mappings", mapping);
+        save.EnsureSuccessStatusCode();
+        var preset = (await save.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        var now = DateTimeOffset.UtcNow;
+        var create = new CreateImportScheduleRequest("Daily payments", realm, entity.ToString(), preset, "Daily", "Asia/Phnom_Penh", now.AddHours(1));
+        using var wrongType = await client.PostAsJsonAsync("/api/import-schedules", create with { Entity = receipt ? "BillPayment" : "Payment" });
+        Assert.Equal(HttpStatusCode.NotFound, wrongType.StatusCode);
+        using var scheduled = await client.PostAsJsonAsync("/api/import-schedules", create);
+        Assert.Equal(HttpStatusCode.Created, scheduled.StatusCode);
+        var scheduleId = (await scheduled.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        var root = $"/api/import-schedules/{scheduleId}";
+        await db.MappingPresets.Where(x => x.Id == preset).ExecuteUpdateAsync(x => x.SetProperty(p => p.FieldsJson, "{}"));
+
+        var headers = fields.Values.ToArray();
+        static string[] Row(string reference, string id, string amount = "25.50") =>
+            [reference, id, "2026-12-12", "5", "8", amount];
+        using var unmapped = await UploadAsync([[..headers, "Unmapped"], [..Row("A", "12"), "value"]]);
+        Assert.Equal(HttpStatusCode.BadRequest, unmapped.StatusCode);
+        using var oversized = await UploadAsync([headers, ..Enumerable.Range(1, PreviewPaymentImports.MaxRows + 1)
+            .Select(i => Row($"ROW-{i}", i.ToString()))]);
+        Assert.Equal(HttpStatusCode.BadRequest, oversized.StatusCode);
+
+        using var mixed = await UploadAsync([headers, Row("READY", "12"), Row("DUP", "13"), Row("OVER", "14", "110")]);
+        mixed.EnsureSuccessStatusCode();
+        Assert.Empty(gateway.Created);
+        await MakeDueAsync(now.AddMinutes(-3));
+        var failed = await AwaitRunAsync("ValidationFailed");
+        var failureId = failed.GetProperty("id").GetGuid();
+        var detail = await client.GetFromJsonAsync<JsonElement>($"{root}/runs/{failureId}");
+        var errors = detail.GetProperty("validation").EnumerateArray().ToDictionary(x => Text(x, "refNumber")!);
+        Assert.Equal(2, errors.Count);
+        AssertValidation("DUP", "DUPLICATE_PAYMENT", 3);
+        AssertValidation("OVER", "AMOUNT_EXCEEDS_BALANCE", 4);
+        Assert.Empty(gateway.Created);
+
+        var failedJob = failed.GetProperty("importJobId").GetGuid();
+        var importPath = receipt ? "payments" : "bill-payments";
+        using var manualSubmit = await client.PostAsJsonAsync($"/api/imports/{importPath}/{failedJob}/submit",
+            new SubmitRequest(realm, 1, ["READY"]));
+        Assert.Equal(HttpStatusCode.BadRequest, manualSubmit.StatusCode);
+
+        using var ready = await UploadAsync([headers, Row("READY", "12"), Row("LATE-DUP", "15")]);
+        ready.EnsureSuccessStatusCode();
+        await MakeDueAsync(now.AddMinutes(-2));
+        var completed = await AwaitRunAsync("CompletedWithIssues");
+        Assert.Equal(1, completed.GetProperty("succeeded").GetInt32());
+        Assert.Equal(1, completed.GetProperty("needsReview").GetInt32());
+        var job = await client.GetFromJsonAsync<JsonElement>(Text(completed, "jobUrl"));
+        Assert.Equal(entity.ToString(), Text(job, "entity"));
+        var result = await client.GetStringAsync(Text(completed, "resultsUrl"));
+        Assert.Contains("\"READY\",\"2\",\"Succeeded\"", result);
+        Assert.Contains("\"LATE-DUP\",\"3\",\"NeedsReview\"", result);
+        var written = Assert.Single(gateway.Created);
+        Assert.Equal(entity, written.Entity);
+        Assert.Equal("READY", written.Payment.RefNumber);
+        Assert.Equal(25.50m, written.Payment.Amount);
+
+        await MakeDueAsync(now.AddMinutes(-1));
+        await AwaitRunAsync("NoSource");
+        Assert.Single(gateway.Created);
+        Assert.False(await db.ImportScheduleRuns.AnyAsync(x => x.ScheduleId == scheduleId && x.SourceBytes != null));
+
+        void AssertValidation(string reference, string code, int row)
+        {
+            var issue = Assert.Single(errors[reference].GetProperty("issues").EnumerateArray());
+            Assert.Equal(code, Text(issue, "code"));
+            Assert.Equal(row, Assert.Single(issue.GetProperty("rows").EnumerateArray()).GetInt32());
+        }
+
+        async Task<HttpResponseMessage> UploadAsync(string[][] rows)
+        {
+            using var file = SalesDocumentImportApiTests.MakeUpload(realm, "US", workbook, rows);
+            return await client.PutAsync(root + "/source", file);
+        }
+
+        async Task MakeDueAsync(DateTimeOffset at) =>
+            await db.ImportSchedules.Where(x => x.Id == scheduleId).ExecuteUpdateAsync(x => x.SetProperty(s => s.NextRunAt, at));
+
+        async Task<JsonElement> AwaitRunAsync(string status)
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            while (true)
+            {
+                var history = await client.GetFromJsonAsync<JsonElement>(root + "/runs", deadline.Token);
+                foreach (var run in history.GetProperty("runs").EnumerateArray())
+                    if (Text(run, "status") == status) return run;
+                await Task.Delay(250, deadline.Token);
+            }
+        }
+    }
+
     private static string? Text(JsonElement row, string field) => row.GetProperty(field).GetString();
     private static JsonElement Document(JsonElement preview, string reference) =>
         preview.GetProperty("documents").EnumerateArray().Single(row => Text(row, "refNumber") == reference);
@@ -150,6 +285,8 @@ public sealed class PaymentImportApiTests
     private sealed class FakePayments : IPaymentImportGateway
     {
         public volatile bool Changed;
+        public bool DuplicateOnRecheck { get; init; }
+        private int lateDuplicateChecks;
         public TaskCompletionSource FirstWriteStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseFirstWrite { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ConcurrentQueue<(PaymentImportEntity Entity, PreparedPayment Payment)> Created { get; } = new();
@@ -165,7 +302,8 @@ public sealed class PaymentImportApiTests
                 100m - applied.Sum(row => row.Payment.Amount), entity == PaymentImportEntity.BillPayment ? "10" : null));
         }
         public Task<bool> PaymentReferenceExistsAsync(string realmId, PaymentImportEntity entity, string payeeId, string reference, CancellationToken ct) =>
-            Task.FromResult(reference == "DUP" || (Changed && reference == "LATE-DUP"));
+            Task.FromResult(reference == "DUP" ||
+                (reference == "LATE-DUP" && (Changed || (DuplicateOnRecheck && Interlocked.Increment(ref lateDuplicateChecks) > 1))));
         public async Task<string> CreateRecordedPaymentAsync(string realmId, PaymentImportEntity entity, PreparedPayment payment, CancellationToken ct)
         {
             if (payment.RefNumber == "GOOD")

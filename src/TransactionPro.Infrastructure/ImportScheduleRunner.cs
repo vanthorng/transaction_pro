@@ -6,7 +6,7 @@ using TransactionPro.Domain;
 namespace TransactionPro.Infrastructure;
 
 public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices invoices, PreviewBills bills,
-    PreviewContacts contacts, PreviewCatalog catalog, PreviewSalesDocuments sales, ImportWorkflow imports)
+    PreviewContacts contacts, PreviewCatalog catalog, PreviewSalesDocuments sales, PreviewPaymentImports payments, ImportWorkflow imports)
 {
     public async Task<bool> TickAsync(CancellationToken ct)
     {
@@ -140,6 +140,11 @@ public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices inv
                     Enum.Parse<SalesDocumentEntity>(schedule.Entity), fileName, file, run.SourceSheet, ct, schedule.MappingJson);
                 return new(salesDocument.JobId, salesDocument.PreviewVersion,
                     salesDocument.Documents.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
+            case "Payment" or "BillPayment":
+                var payment = await payments.ExecuteAsync(operatorId, realmId, Enum.Parse<PaymentImportEntity>(schedule.Entity),
+                    fileName, file, run.SourceSheet, ct, schedule.MappingJson);
+                return new(payment.JobId, payment.PreviewVersion,
+                    payment.Documents.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
             case "Customer" or "Vendor":
                 var contact = await contacts.ExecuteAsync(operatorId, realmId, Enum.Parse<ContactEntity>(schedule.Entity), fileName,
                     file, run.SourceSheet, ignoreUnsupportedFields: false, ct, schedule.MappingJson);

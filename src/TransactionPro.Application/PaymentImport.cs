@@ -37,22 +37,33 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
     public const int MaxBytes = 10 * 1024 * 1024;
     public const int MaxRows = 100;
 
+    internal static (IReadOnlySet<string> Supported, string[] Required) MappingSchema(PaymentImportEntity entity)
+    {
+        var (documentField, payeeField) = TargetFields(entity);
+        string[] required = ["RefNumber", documentField, payeeField, "AccountId", "TxnDate", "Amount"];
+        return (required.Append("PrivateNote").ToHashSet(StringComparer.OrdinalIgnoreCase), required);
+    }
+
+    private static (string Document, string Payee) TargetFields(PaymentImportEntity entity) =>
+        entity == PaymentImportEntity.Payment ? ("InvoiceId", "CustomerId") : ("BillId", "VendorId");
+
     public async Task<PaymentImportPreview> ExecuteAsync(string operatorId, string realmId, PaymentImportEntity entity,
-        string fileName, Stream file, string? sheetName, CancellationToken ct)
+        string fileName, Stream file, string? sheetName, CancellationToken ct, string? mappingJson = null)
     {
         using var buffer = new MemoryStream();
         await file.CopyToAsync(buffer, ct);
         var hash = Convert.ToHexString(SHA256.HashData(buffer.GetBuffer().AsSpan(0, (int)buffer.Length)));
         buffer.Position = 0;
         var tabular = reader.Read(buffer, fileName, sheetName, MaxRows);
+        if (mappingJson is not null)
+            tabular = ImportScheduleMapping.Apply(entity.ToString(), tabular, mappingJson);
         if (tabular.Rows.Count == 0) throw new InvalidDataException("The file contains no payment rows.");
 
         var receipt = entity == PaymentImportEntity.Payment;
-        var documentField = receipt ? "InvoiceId" : "BillId";
-        var payeeField = receipt ? "CustomerId" : "VendorId";
-        string[] required = ["RefNumber", documentField, payeeField, "AccountId", "TxnDate", "Amount"];
+        var (documentField, payeeField) = TargetFields(entity);
+        var (supported, required) = MappingSchema(entity);
         var headers = tabular.Headers.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (!headers.IsSupersetOf(required) || !headers.IsSubsetOf(required.Append("PrivateNote")))
+        if (!headers.IsSupersetOf(required) || !headers.IsSubsetOf(supported))
             throw new InvalidDataException($"Use {string.Join(", ", required)} and optional PrivateNote. Remove other columns.");
 
         var references = tabular.Rows.ToLookup(row => row.Get("RefNumber"), StringComparer.OrdinalIgnoreCase);
