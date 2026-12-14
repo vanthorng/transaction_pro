@@ -5,7 +5,7 @@ namespace TransactionPro.Application;
 
 public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGateway? bills = null,
     IContactGateway? contacts = null, ICatalogGateway? catalog = null, ISalesDocumentGateway? sales = null,
-    IPurchaseOrderGateway? purchaseOrders = null, IPaymentImportGateway? payments = null)
+    IPurchaseOrderGateway? purchaseOrders = null, IPaymentImportGateway? payments = null, ILedgerImportGateway? ledger = null)
 {
     public async Task<ImportJobSnapshot> SubmitAsync(string operatorId, string realmId, Guid jobId,
         int expectedVersion, string[] selectedRefs, CancellationToken ct, string entity = "Invoice", Guid? scheduleRunId = null)
@@ -18,6 +18,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         var candidates = entity switch
         {
             "Payment" or "BillPayment" => (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
+            "JournalEntry" or "Deposit" => (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Bill" or "PurchaseOrder" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "SalesReceipt" or "CreditMemo" or "Estimate" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.Issues)),
@@ -99,6 +100,11 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             await RunPaymentAsync(claim, paymentType, payment, ct);
             return true;
         }
+        if (claim.LedgerDocument is { } ledgerDocument && claim.LedgerType is { } ledgerType)
+        {
+            await RunLedgerImportAsync(claim, ledgerType, ledgerDocument, ct);
+            return true;
+        }
         if (claim.PurchaseOrder is { } order)
         {
             await RunPurchaseOrderAsync(claim, order, ct);
@@ -167,6 +173,32 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             () => gateway.PaymentReferenceExistsAsync(realm, entity, payment.PayeeId, payment.RefNumber, ct),
             () => gateway.CreateRecordedPaymentAsync(realm, entity, payment, ct),
             "DUPLICATE_PAYMENT", "The reference already exists in QuickBooks. No create was attempted.", ct);
+    }
+
+    private async Task RunLedgerImportAsync(ClaimedInvoice claim, LedgerImportEntity entity,
+        PreparedLedgerDocument document, CancellationToken ct)
+    {
+        var gateway = ledger ?? throw new InvalidOperationException("Ledger gateway is unavailable");
+        Dictionary<string, IReadOnlyList<InvoiceIssue>> issues;
+        try
+        {
+            issues = await PreviewLedgerImports.ValidateReferencesAsync(gateway, claim.RealmId, entity, [document], ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
+                "Could not revalidate the ledger accounts and contacts. No create was attempted.", ct);
+            return;
+        }
+        if (issues.TryGetValue(document.RefNumber, out var errors))
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, errors[0].Code, errors[0].Message, ct);
+            return;
+        }
+        await RunNamedAsync(claim,
+            async () => (await gateway.FindLedgerReferencesAsync(claim.RealmId, entity, [document], ct)).Contains(document.RefNumber),
+            () => gateway.CreateLedgerDocumentAsync(claim.RealmId, entity, document, ct),
+            "DUPLICATE_REFERENCE_IN_QBO", "This transaction reference already exists in QuickBooks. No create was attempted.", ct);
     }
 
     private async Task RunPurchaseOrderAsync(ClaimedInvoice claim, PreparedBill order, CancellationToken ct)

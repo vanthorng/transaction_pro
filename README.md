@@ -54,7 +54,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 
 | Operation | Supported now |
 | --- | --- |
-| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
+| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
 | Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Customer, Vendor, Item, and Account CSV with selected fields. All eight transaction types support transaction date filters. |
 | Delete | Bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, and Bill Payment by QuickBooks ID, with preview, confirmation, and run history. All eight types support one-time schedules. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
@@ -276,6 +276,28 @@ CHK-204,3051,48,42,2026-12-14,80.00,Check already issued
 - The worker rechecks the open document and account before writing. Create a new preview if the balance or version changes. For `NeedsReview`, compare the reference and application in QuickBooks before submitting another payment for that document.
 
 These endpoints enter accounting records for payments already made. Customer Payment requests explicitly disable processing. Bill Payments record a check without queuing it for printing.
+
+### Import QBO journal entries and deposits
+
+Use `POST /api/imports/journal-entries/preview` or `POST /api/imports/deposits/preview` with multipart `realmId`, a CSV or XLSX `file`, and optional `sheetName`. Each file accepts up to 100 lines and 10 MB for a single-currency QuickBooks company. Use the QuickBooks account IDs and amounts with up to two decimal places. Rows with the same `RefNumber` form one transaction. Enter header values once per reference or repeat the same values on each line. Use `YYYY-MM-DD` or an XLSX date cell for `TxnDate`.
+
+**Journal Entries** require positive debit and credit lines with equal totals. Use `EntityType` and `EntityId` for the customer on A/R lines and the vendor on A/P lines. `PrivateNote` and line `Description` are optional. [Intuit Journal Entry API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/journalentry)
+
+```csv
+RefNumber,TxnDate,AccountId,PostingType,Amount,Description
+JE-1042,2026-12-14,51,Debit,120.00,December expense
+JE-1042,,62,Credit,120.00,December offset
+```
+
+**Deposits** record direct deposits with positive lines, an active bank destination, and active source accounts that differ from the destination. Use direct account lines for funds already received. Deposits that link existing payments or draw from Undeposited Funds, A/R, or A/P are outside this import format. The worker uses the import reference at the start of the QuickBooks memo to detect an earlier deposit with the same reference and date. `PrivateNote` and line `Description` are optional. [Intuit Deposit API](https://developer.intuit.com/docs/api/accounting/deposit)
+
+```csv
+RefNumber,TxnDate,DepositToAccountId,AccountId,Amount,PrivateNote
+DP-1042,2026-12-14,35,74,120.00,December cash receipt
+DP-1042,,,75,45.00,
+```
+
+Preview returns transaction totals, source rows, and validation issues. Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/journal-entries/{jobId}/submit` or `POST /api/imports/deposits/{jobId}/submit`. The worker checks active references and duplicates again before writing. Follow the returned job URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>` for outcomes.
 
 ### Bulk delete QBO transactions
 
