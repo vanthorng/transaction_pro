@@ -54,7 +54,7 @@ The interactive page is an API testing tool. It does not automatically choose in
 
 | Operation | Supported now |
 | --- | --- |
-| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. All six transaction types support US and Non-US companies. |
+| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
 | Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Customer, Vendor, Item, and Account CSV with selected fields. All six transaction types support transaction date filters. |
 | Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, and Purchase Order by QuickBooks ID, with preview, confirmation, and run history. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
@@ -236,6 +236,28 @@ PO-104,,,,Supplies,2,8.25
 ```
 
 Repeat `RefNumber` on each line. Preview lists the source rows and validation issues without creating documents. Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/estimates/{jobId}/submit` or `POST /api/imports/purchase-orders/{jobId}/submit`. Follow the returned status URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>`. The worker checks company settings and duplicate numbers again before creation. For `NeedsReview` outcomes, reconcile the reference in QuickBooks.
+
+### Import recorded QBO payments and bill payments
+
+Use `POST /api/imports/payments/preview` for payments received against invoices or `POST /api/imports/bill-payments/preview` for bill payments already made by check. Send multipart `realmId`, `file`, and optional `sheetName`. Use a single-currency QuickBooks company. Each file accepts up to 100 rows and 10 MB. [Intuit Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Payment) · [Intuit Bill Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment)
+
+```csv
+RefNumber,InvoiceId,CustomerId,AccountId,TxnDate,Amount,PrivateNote
+REC-104,1042,27,35,2026-12-14,25.50,Payment received
+```
+
+```csv
+RefNumber,BillId,VendorId,AccountId,TxnDate,Amount,PrivateNote
+CHK-204,3051,48,42,2026-12-14,80.00,Check already issued
+```
+
+- Use QuickBooks IDs from the matching exports. For Payments, `AccountId` selects an active bank or Undeposited Funds account. For Bill Payments it selects an active bank account, and the importer uses the bill's A/P account.
+- Use one row per reference and per invoice or bill. An amount can cover all or part of the open balance. Enter a positive amount with up to two decimal places. Use `YYYY-MM-DD` or an XLSX date cell for `TxnDate`.
+- QuickBooks duplicate checks use the customer's Payment references or the Bill Payment document number. This API also reserves each submitted reference for its company and payment type.
+- Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/payments/{jobId}/submit` or `POST /api/imports/bill-payments/{jobId}/submit`. Follow the returned job URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>`.
+- The worker rechecks the open document and account before writing. Create a new preview if the balance or version changes. For `NeedsReview`, compare the reference and application in QuickBooks before submitting another payment for that document.
+
+These endpoints enter accounting records for payments already made. Customer Payment requests explicitly disable processing. Bill Payments record a check without queuing it for printing.
 
 ### Bulk delete QBO transactions
 

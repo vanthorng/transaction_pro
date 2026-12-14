@@ -1,0 +1,48 @@
+using Microsoft.AspNetCore.Mvc;
+using TransactionPro.Application;
+using TransactionPro.Infrastructure;
+
+public static partial class ApiRoutes
+{
+    private static void MapPaymentImport(WebApplication app, PaymentImportEntity entity, string path, string label)
+    {
+        var group = app.MapGroup($"/api/imports/{path}").WithTags($"{label} imports");
+        group.MapPost("/preview", (HttpRequest request, PreviewPaymentImports preview, ImportDbContext db,
+            RequestTenant tenant, CancellationToken ct) => PreviewPaymentAsync(request, entity, preview, db, tenant, ct))
+            .Accepts<PaymentUploadForm>("multipart/form-data")
+            .WithMetadata(new RequestSizeLimitAttribute(PreviewPaymentImports.MaxBytes + 64 * 1024))
+            .Produces<PaymentImportPreview>()
+            .WithSummary($"Preview a CSV or XLSX of already-made {label} records")
+            .WithDescription("Send realmId, file, and optionally sheetName. Each row applies one payment to one open document.");
+        group.MapPost("/{jobId:guid}/submit", (Guid jobId, SubmitRequest body, ImportWorkflow service,
+            ImportDbContext db, RequestTenant tenant, CancellationToken ct) => Queue(jobId, body, service, db, tenant, entity.ToString(), ct))
+            .WithSummary($"Submit selected validated {label} records");
+    }
+
+    private static async Task<IResult> PreviewPaymentAsync(HttpRequest request, PaymentImportEntity entity,
+        PreviewPaymentImports preview, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
+    {
+        if (!request.HasFormContentType) return Results.BadRequest(new { error = "Use multipart form data." });
+        try
+        {
+            var form = await request.ReadFormAsync(ct);
+            var realmId = form["realmId"].ToString().Trim();
+            if (!await tenant.CanUseCompanyAsync(db, realmId, ct)) return Results.NotFound();
+            var file = form.Files.GetFile("file");
+            if (form.Files.Count != 1 || file is null || file.Length is <= 0 or > PreviewPaymentImports.MaxBytes)
+                return Results.BadRequest(new { error = "Supply one CSV or XLSX file up to 10 MB." });
+            var sheet = form["sheetName"].ToString().Trim();
+            await using var stream = file.OpenReadStream();
+            return Results.Ok(await preview.ExecuteAsync(tenant.OperatorId, realmId, entity, file.FileName,
+                stream, sheet.Length == 0 ? null : sheet, ct));
+        }
+        catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
+        catch (Exception ex) when (ex is Microsoft.VisualBasic.FileIO.MalformedLineException or
+            DocumentFormat.OpenXml.Packaging.OpenXmlPackageException or System.Xml.XmlException or FormatException)
+        { return Results.BadRequest(new { error = "Malformed CSV or XLSX file." }); }
+        catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
+        { return Results.Problem("Could not validate the payment against QuickBooks Online.", statusCode: 502); }
+    }
+}
+
+public sealed record PaymentUploadForm(string RealmId, IFormFile File, string? SheetName);

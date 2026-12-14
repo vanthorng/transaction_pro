@@ -5,7 +5,7 @@ namespace TransactionPro.Application;
 
 public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGateway? bills = null,
     IContactGateway? contacts = null, ICatalogGateway? catalog = null, ISalesDocumentGateway? sales = null,
-    IPurchaseOrderGateway? purchaseOrders = null)
+    IPurchaseOrderGateway? purchaseOrders = null, IPaymentImportGateway? payments = null)
 {
     public async Task<ImportJobSnapshot> SubmitAsync(string operatorId, string realmId, Guid jobId,
         int expectedVersion, string[] selectedRefs, CancellationToken ct, string entity = "Invoice", Guid? scheduleRunId = null)
@@ -17,6 +17,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         if (job.Status != "Preview") return job;
         var candidates = entity switch
         {
+            "Payment" or "BillPayment" => (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Bill" or "PurchaseOrder" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "SalesReceipt" or "CreditMemo" or "Estimate" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.Issues)),
@@ -93,6 +94,11 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             await RunSalesDocumentAsync(claim, document, salesType, ct);
             return true;
         }
+        if (claim.Payment is { } payment && claim.PaymentType is { } paymentType)
+        {
+            await RunPaymentAsync(claim, paymentType, payment, ct);
+            return true;
+        }
         if (claim.PurchaseOrder is { } order)
         {
             await RunPurchaseOrderAsync(claim, order, ct);
@@ -130,6 +136,37 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         }
         await store.CompleteAttemptAsync(claim, state, qboId, errorCode, errorMessage, ct);
         return true;
+    }
+
+    private async Task RunPaymentAsync(ClaimedInvoice claim, PaymentImportEntity entity, PreparedPayment payment, CancellationToken ct)
+    {
+        var gateway = payments ?? throw new InvalidOperationException("Payment import gateway is unavailable");
+        var realm = claim.RealmId;
+        bool valid;
+        try
+        {
+            valid = await gateway.IsSingleCurrencyAsync(realm, ct) &&
+                await gateway.ReadPaymentTargetAsync(realm, entity, payment.DocumentId, ct) is { } current &&
+                current == payment.Target &&
+                await gateway.IsPaymentAccountEligibleAsync(realm, entity, payment.AccountId, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
+                "Could not recheck the target document or payment account. No create was attempted.", ct);
+            return;
+        }
+        if (!valid)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, "PAYMENT_PREVIEW_STALE",
+                "The document, company currency settings, or payment account changed. Create a new preview.", ct);
+            return;
+        }
+
+        await RunNamedAsync(claim,
+            () => gateway.PaymentReferenceExistsAsync(realm, entity, payment.PayeeId, payment.RefNumber, ct),
+            () => gateway.CreateRecordedPaymentAsync(realm, entity, payment, ct),
+            "DUPLICATE_PAYMENT", "The reference already exists in QuickBooks. No create was attempted.", ct);
     }
 
     private async Task RunPurchaseOrderAsync(ClaimedInvoice claim, PreparedBill order, CancellationToken ct)

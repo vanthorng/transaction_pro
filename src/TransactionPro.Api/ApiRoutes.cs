@@ -56,6 +56,8 @@ public static partial class ApiRoutes
         MapSalesDocumentImport(app, SalesDocumentEntity.CreditMemo, "credit-memos", "Credit Memo");
         MapSalesDocumentImport(app, SalesDocumentEntity.Estimate, "estimates", "Estimate");
         MapPurchaseOrderImport(app);
+        MapPaymentImport(app, PaymentImportEntity.Payment, "payments", "Payment");
+        MapPaymentImport(app, PaymentImportEntity.BillPayment, "bill-payments", "Bill Payment");
         app.MapPost("/api/imports/bills/preview",
             (HttpRequest request, PreviewBills preview, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
                 BillPreview(request, preview, db, tenant, ct))
@@ -324,6 +326,7 @@ public static partial class ApiRoutes
         }
         var references = job.Entity switch
         {
+            "Payment" or "BillPayment" => (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
             "Bill" or "PurchaseOrder" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
             "SalesReceipt" or "CreditMemo" or "Estimate" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.SourceRows)),
