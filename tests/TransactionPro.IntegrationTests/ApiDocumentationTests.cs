@@ -38,7 +38,9 @@ public sealed class ApiDocumentationTests
         Assert.Equal("bearer", bearer.GetProperty("scheme").GetString());
         Assert.True(preview.GetProperty("security").GetArrayLength() > 0);
         Assert.False(paths.TryGetProperty("/api/auth/register", out _));
-        Assert.True(paths.TryGetProperty("/api/auth/intuit/start", out _));
+        foreach (var path in new[] { "/api/auth/intuit/start", "/api/auth/intuit/callback", "/api/auth/intuit/exchange", "/api/auth/intuit/refresh",
+            "/api/plans", "/api/subscriptions", "/api/subscriptions/trial", "/api/subscriptions/selection", "/api/entitlements" })
+            Assert.True(paths.TryGetProperty(path, out _), $"Missing OpenAPI operation at {path}");
         Assert.False(paths.GetProperty("/oauth/callback").GetProperty("get").TryGetProperty("security", out _));
     }
 }

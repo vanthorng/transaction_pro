@@ -336,8 +336,10 @@ public sealed class ExportApiTests
         Assert.True(failed);
     }
 
-    [Fact]
-    public async Task QueuedScheduleDoesNotExportAfterCreatorLosesAccess()
+    [Theory]
+    [InlineData(false, "company_access_removed")]
+    [InlineData(true, "trial_expired")]
+    public async Task QueuedLegacyScheduleRequiresAnActiveTrialAndCreatorAccess(bool trialExpired, string expectedError)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
@@ -349,10 +351,14 @@ public sealed class ExportApiTests
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            await db.OrganizationSubscriptions.Where(x => x.OrganizationId == TenantIds.Legacy && x.PlanKey == "trial")
+                .ExecuteUpdateAsync(x => x.SetProperty(y => y.StartedAt, now.AddDays(trialExpired ? -31 : -1))
+                    .SetProperty(y => y.EndsAt, now.AddDays(trialExpired ? -1 : 29)));
             db.RealmConnections.Add(new RealmConnection { RealmId = "revoked", OperatorId = "admin" });
             var schedule = new ExportSchedule
             {
-                OrganizationId = TenantIds.Legacy, CreatedByUserId = Guid.NewGuid(),
+                OrganizationId = TenantIds.Legacy, CreatedByUserId = trialExpired ? null : Guid.NewGuid(),
                 RealmId = "revoked", Entity = "Customer", FieldsJson = "[\"Id\"]",
                 Active = false, NextRunAt = DateTimeOffset.UtcNow.AddHours(1)
             };
@@ -374,9 +380,9 @@ public sealed class ExportApiTests
             using var scope = factory.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
             var job = await db.ExportJobs.FindAsync(jobId);
-            if (job?.Status == "Failed") { error = job.Error; break; }
+            if (job?.Status is "Failed" or "Completed") { error = job.Error; break; }
         }
-        Assert.Equal("company_access_removed", error);
+        Assert.Equal(expectedError, error);
     }
 
     private sealed class FakeExportGateway : IExportGateway

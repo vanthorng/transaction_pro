@@ -147,6 +147,75 @@ public sealed class SubscriptionApiTests
     }
 
     [Fact]
+    public async Task ExpiredTrialBlocksNewAndQueuedWorkButKeepsHistoryAndDownloads()
+    {
+        await using var h = await ApiHarness.StartAsync();
+        using var owner = await h.CreateUserAsync("expired-owner@example.test");
+        var orgId = await h.CreateOrganizationAsync(owner, "Expired trial");
+        owner.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
+        using var trial = await owner.PostAsync("/api/subscriptions/trial", null);
+        trial.EnsureSuccessStatusCode();
+
+        const string realmId = "expired-trial-realm";
+        const string csv = "Id\r\n7\r\n";
+        var now = DateTimeOffset.UtcNow;
+        var finished = new ExportJob
+        {
+            OrganizationId = orgId, RealmId = realmId, Entity = "Customer",
+            Status = "Completed", CsvData = csv, CompletedAt = now, ExpiresAt = now.AddDays(1)
+        };
+        var schedule = new ExportSchedule
+        {
+            OrganizationId = orgId, RealmId = realmId, Entity = "Customer",
+            Active = false, NextRunAt = now.AddMinutes(-1), FieldsJson = "[\"Id\"]"
+        };
+        var queued = new ExportJob
+        {
+            OrganizationId = orgId, RealmId = realmId, Entity = "Customer", Status = "Queued",
+            FieldsJson = schedule.FieldsJson, ScheduleId = schedule.Id, ScheduledAt = schedule.NextRunAt
+        };
+        using (var scope = h.Factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            await db.OrganizationSubscriptions.Where(x => x.OrganizationId == orgId && x.PlanKey == "trial")
+                .ExecuteUpdateAsync(x => x.SetProperty(t => t.StartedAt, now.AddDays(-31))
+                    .SetProperty(t => t.EndsAt, now.AddDays(-1)));
+            db.RealmConnections.Add(new RealmConnection { RealmId = realmId, OrganizationId = orgId, OperatorId = orgId.ToString() });
+            db.ExportSchedules.Add(schedule);
+            db.ExportJobs.AddRange(finished, queued);
+            await db.SaveChangesAsync();
+        }
+
+        using var connection = await owner.GetAsync("/api/connections/start");
+        Assert.Equal(HttpStatusCode.Forbidden, connection.StatusCode);
+        foreach (var endpoint in new[] { "/api/exports/preview", "/api/imports/preview", "/api/schedules" })
+        {
+            using var blocked = await owner.PostAsJsonAsync(endpoint, new { });
+            Assert.Equal(HttpStatusCode.Forbidden, blocked.StatusCode);
+            Assert.Contains("trial_expired", await blocked.Content.ReadAsStringAsync());
+        }
+        Assert.Contains("TrialExpired", await owner.GetStringAsync("/api/subscriptions"));
+        Assert.Equal(csv, await owner.GetStringAsync($"/api/exports/{finished.Id}/download"));
+
+        string? workerError = null;
+        using var workerTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (workerError is null)
+        {
+            using var scope = h.Factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            var run = await db.ExportJobs.AsNoTracking().SingleAsync(x => x.Id == queued.Id, workerTimeout.Token);
+            if (run.Status is "Failed" or "Completed")
+            {
+                Assert.Equal("Failed", run.Status);
+                workerError = run.Error;
+                break;
+            }
+            await Task.Delay(250, workerTimeout.Token);
+        }
+        Assert.Equal("trial_expired", workerError);
+    }
+
+    [Fact]
     public async Task MemberCannotChangeSubscription()
     {
         await using var h = await ApiHarness.StartAsync();
