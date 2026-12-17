@@ -106,6 +106,7 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapIntuitSignInRoutes();
 app.MapSubscriptionRoutes();
+app.MapSampleRoutes();
 app.MapOrganizationRoutes();
 app.MapCompanyRoutes();
 app.MapExportRoutes();
