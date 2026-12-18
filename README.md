@@ -50,6 +50,16 @@ An owner or admin creates an invitation at POST /api/organizations/{id}/invitati
 
 The interactive page is an API testing tool. It does not automatically choose invoices or submit them after preview.
 
+### Download sample files from Scalar
+
+In Scalar, open **Sample downloads**, select **Bearer**, and enter your API access token. Run **List original workbooks, import templates, and export samples** (`GET /api/samples`), then use the download operation for the record and region you want. You can do this before creating an organization or connecting QuickBooks.
+
+- **Original workbooks** (`/api/samples/originals/{region}`) use `us` or `non-us`. These are the complete supplied workbooks. Some worksheets cover records with no current import route.
+- **XLSX import templates** (`/api/samples/imports/{entity}/{region}`) use the record and region shown in the catalog. Use `any` for records with a shared template. Replace example names, references, account IDs, and other company-specific values before uploading. Each template has one worksheet, so leave `sheetName` blank when you preview it.
+- **CSV export samples** (`/api/samples/exports/{entity}`) show the default columns and example values for each supported export.
+
+To enable the original downloads in Docker, place `Transaction_Pro_Importer_Online_Sample_Import_Files_-_US_Version.xlsx` and `Transaction_Pro_Importer_Online_Sample_Import_Files_-_Non-US_Version.xlsx` in `.samples/originals/` at the repository root. Compose mounts this directory read-only. To use a different directory under `.samples/` or outside the repository, set `SAMPLE_ORIGINALS_DIR` in `.env`. For host runs, set `Samples__OriginalsDirectory` to the full directory path. The catalog marks missing originals as unavailable.
+
 ### Current capability matrix
 
 | Operation | Supported now |
