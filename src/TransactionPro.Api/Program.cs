@@ -56,6 +56,7 @@ builder.Services.AddScoped<IConnectionService>(sp => sp.GetRequiredService<OAuth
 builder.Services.AddScoped<IQboGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IBillGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IPurchaseOrderGateway, IntuitQboGateway>();
+builder.Services.AddScoped<IVendorCreditGateway, IntuitQboGateway>();
 builder.Services.AddScoped<IPaymentImportGateway, IntuitQboGateway>();
 builder.Services.AddScoped<ILedgerImportGateway, IntuitQboGateway>();
 builder.Services.AddScoped<ISalesDocumentGateway, IntuitQboGateway>();
@@ -73,6 +74,7 @@ builder.Services.AddScoped<ITabularReader, TabularReader>();
 builder.Services.AddScoped<IImportStore, EfImportStore>();
 builder.Services.AddScoped<IBillPreviewStore, EfImportStore>();
 builder.Services.AddScoped<IPurchaseOrderPreviewStore, EfImportStore>();
+builder.Services.AddScoped<IVendorCreditPreviewStore, EfImportStore>();
 builder.Services.AddScoped<IPaymentPreviewStore, EfImportStore>();
 builder.Services.AddScoped<ILedgerPreviewStore, EfImportStore>();
 builder.Services.AddScoped<ISalesDocumentPreviewStore, EfImportStore>();

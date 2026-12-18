@@ -6,7 +6,7 @@ using TransactionPro.Domain;
 
 namespace TransactionPro.Infrastructure;
 
-public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPreviewStore, IContactPreviewStore, ICatalogPreviewStore, ISalesDocumentPreviewStore, IPurchaseOrderPreviewStore, IPaymentPreviewStore, ILedgerPreviewStore
+public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPreviewStore, IContactPreviewStore, ICatalogPreviewStore, ISalesDocumentPreviewStore, IPurchaseOrderPreviewStore, IPaymentPreviewStore, ILedgerPreviewStore, IVendorCreditPreviewStore
 {
     // Separate states keep older workers from interpreting sales documents as invoices.
     private const string PendingSales = "PendingSalesDocument";
@@ -38,6 +38,10 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
     public Task<(Guid JobId, int PreviewVersion)> SavePurchaseOrderPreviewAsync(string operatorId, string realmId, Region region,
         string fileName, string fileSha256, IReadOnlyList<PreparedBill> purchaseOrders, CancellationToken ct) =>
         SaveAsync(operatorId, realmId, region, fileName, fileSha256, "PurchaseOrder", JsonSerializer.Serialize(purchaseOrders), ct);
+
+    public Task<(Guid JobId, int PreviewVersion)> SaveVendorCreditPreviewAsync(string operatorId, string realmId, Region region,
+        string fileName, string fileSha256, IReadOnlyList<PreparedBill> credits, CancellationToken ct) =>
+        SaveAsync(operatorId, realmId, region, fileName, fileSha256, "VendorCredit", JsonSerializer.Serialize(credits), ct);
 
     public Task<(Guid JobId, int PreviewVersion)> SaveContactPreviewAsync(string operatorId, string realmId, ContactEntity entity,
         string fileName, string fileSha256, IReadOnlyList<PreparedContact> contacts, CancellationToken ct) =>
@@ -102,7 +106,8 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             var defaultScope = job.Entity switch
             {
                 "Customer" or "Vendor" => "ContactDisplayName",
-                "Item" or "Account" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder" or "Payment" or "BillPayment" or "JournalEntry" or "Deposit" => job.Entity,
+                "Item" or "Account" or "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" or "PurchaseOrder" or "VendorCredit"
+                    or "Payment" or "BillPayment" or "JournalEntry" or "Deposit" or "Transfer" => job.Entity,
                 _ => ""
             };
             var accountNumbers = job.Entity == "Account"
@@ -120,10 +125,10 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 SecondaryKey = paymentTargets?.GetValueOrDefault(r) ?? accountNumbers?.GetValueOrDefault(r),
                 State = job.Entity switch
                 {
-                    "SalesReceipt" or "CreditMemo" => PendingSales,
-                    "Estimate" or "PurchaseOrder" => PendingOrder,
+                    "SalesReceipt" or "CreditMemo" or "RefundReceipt" => PendingSales,
+                    "Estimate" or "PurchaseOrder" or "VendorCredit" => PendingOrder,
                     "Payment" or "BillPayment" => PendingPayment,
-                    "JournalEntry" or "Deposit" => PendingLedger,
+                    "JournalEntry" or "Deposit" or "Transfer" => PendingLedger,
                     _ => "Pending"
                 }
             }));
@@ -139,7 +144,8 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                     "Customer" or "Vendor" => "This display name is already reserved by a Customer or Vendor import in this QBO company",
                     "Account" => "This account name or number is already reserved by an Account import in this QBO company",
                     "Item" => "This item name is already reserved by an Item import in this QBO company",
-                    "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder" or "JournalEntry" or "Deposit" => "This document number is already reserved for this document type in this QBO company",
+                    "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" or "PurchaseOrder" or "VendorCredit"
+                        or "JournalEntry" or "Deposit" or "Transfer" => "This document number is already reserved for this document type in this QBO company",
                     _ => "Invoice document number is already queued in this QBO company"
                 };
                 throw new InvalidOperationException(message, ex);
@@ -223,7 +229,8 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 blocked, "Scheduled import access changed before the QuickBooks write", ct);
             return null;
         }
-        if (job.Entity is "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder" or "Payment" or "BillPayment" or "JournalEntry" or "Deposit")
+        if (job.Entity is "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" or "PurchaseOrder" or "VendorCredit"
+            or "Payment" or "BillPayment" or "JournalEntry" or "Deposit" or "Transfer")
         {
             if (!await RealmAllowedAsync(job.OperatorId, job.RealmId, ct) ||
                 !await SubscriptionStore.ActiveTrials(db, DateTimeOffset.UtcNow).AnyAsync(x => x.OrganizationId == job.OrganizationId, ct))
@@ -238,16 +245,18 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 return new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null,
                     Payment: payment, PaymentType: Enum.Parse<PaymentImportEntity>(job.Entity));
             }
-            if (job.Entity is "JournalEntry" or "Deposit")
+            if (job.Entity is "JournalEntry" or "Deposit" or "Transfer")
             {
                 var ledgerDocument = (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Single(x => x.RefNumber == next.RefNumber);
                 return new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null,
                     LedgerDocument: ledgerDocument, LedgerType: Enum.Parse<LedgerImportEntity>(job.Entity));
             }
-            if (job.Entity == "PurchaseOrder")
+            if (job.Entity is "PurchaseOrder" or "VendorCredit")
             {
                 var order = (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Single(x => x.RefNumber == next.RefNumber);
-                return new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null, PurchaseOrder: order);
+                return job.Entity == "PurchaseOrder"
+                    ? new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null, PurchaseOrder: order)
+                    : new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null, VendorCredit: order);
             }
             var document = (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Single(x => x.RefNumber == next.RefNumber);
             return new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null,

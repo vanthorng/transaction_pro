@@ -5,7 +5,8 @@ namespace TransactionPro.Application;
 
 public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGateway? bills = null,
     IContactGateway? contacts = null, ICatalogGateway? catalog = null, ISalesDocumentGateway? sales = null,
-    IPurchaseOrderGateway? purchaseOrders = null, IPaymentImportGateway? payments = null, ILedgerImportGateway? ledger = null)
+    IPurchaseOrderGateway? purchaseOrders = null, IPaymentImportGateway? payments = null, ILedgerImportGateway? ledger = null,
+    IVendorCreditGateway? vendorCredits = null)
 {
     public async Task<ImportJobSnapshot> SubmitAsync(string operatorId, string realmId, Guid jobId,
         int expectedVersion, string[] selectedRefs, CancellationToken ct, string entity = "Invoice", Guid? scheduleRunId = null)
@@ -18,9 +19,9 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         var candidates = entity switch
         {
             "Payment" or "BillPayment" => (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
-            "JournalEntry" or "Deposit" => (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
-            "Bill" or "PurchaseOrder" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
-            "SalesReceipt" or "CreditMemo" or "Estimate" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
+            "JournalEntry" or "Deposit" or "Transfer" => (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
+            "Bill" or "PurchaseOrder" or "VendorCredit" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
+            "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.Issues)),
             "Item" or "Account" => (JsonSerializer.Deserialize<PreparedCatalogEntry[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.Name, x.Issues)),
             _ => (JsonSerializer.Deserialize<PreparedInvoice[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues))
@@ -108,6 +109,11 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         if (claim.PurchaseOrder is { } order)
         {
             await RunPurchaseOrderAsync(claim, order, ct);
+            return true;
+        }
+        if (claim.VendorCredit is { } credit)
+        {
+            await RunVendorCreditAsync(claim, credit, ct);
             return true;
         }
         var bill = claim.Bill;
@@ -228,7 +234,14 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
     {
         var gateway = sales ?? throw new InvalidOperationException("Sales document gateway is unavailable");
         SalesImportPreferences preferences;
-        try { preferences = await gateway.ReadSalesImportPreferencesAsync(claim.RealmId, ct); }
+        bool accountCurrent;
+        try
+        {
+            preferences = await gateway.ReadSalesImportPreferencesAsync(claim.RealmId, ct);
+            accountCurrent = entity != SalesDocumentEntity.RefundReceipt ||
+                (document.RefundAccountName is { Length: > 0 } name && document.DepositAccountId is { Length: > 0 } accountId &&
+                 await gateway.FindDepositAccountIdAsync(claim.RealmId, name, ct) == accountId);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
@@ -240,11 +253,40 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             await store.CompleteAttemptAsync(claim, "Failed", null, blocked.Code, blocked.Message, ct);
             return;
         }
+        if (!accountCurrent)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, "REFUND_ACCOUNT_CHANGED",
+                "The refund funding account changed. Create a new preview.", ct);
+            return;
+        }
 
         await RunNamedAsync(claim,
             async () => await gateway.FindSalesDocumentIdAsync(claim.RealmId, entity, document.RefNumber, ct) is not null,
             () => gateway.CreateSalesDocumentAsync(claim.RealmId, entity, document, ct),
             "DUPLICATE_DOC_NUMBER", "The document number already exists in QuickBooks. No create was attempted.", ct);
+    }
+
+    private async Task RunVendorCreditAsync(ClaimedInvoice claim, PreparedBill credit, CancellationToken ct)
+    {
+        var gateway = vendorCredits ?? throw new InvalidOperationException("Vendor Credit gateway is unavailable");
+        bool allowed;
+        try { allowed = await gateway.CanImportVendorCreditsAsync(claim.RealmId, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
+                "Could not check QuickBooks purchasing settings. No create was attempted.", ct);
+            return;
+        }
+        if (!allowed)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, "VENDOR_CREDIT_SETTINGS_UNSUPPORTED",
+                PreviewBills.VendorCreditSettingsMessage, ct);
+            return;
+        }
+        await RunNamedAsync(claim,
+            async () => await gateway.FindVendorCreditIdAsync(claim.RealmId, credit.RefNumber, ct) is not null,
+            () => gateway.CreateVendorCreditAsync(claim.RealmId, credit, ct),
+            "DUPLICATE_VENDOR_CREDIT", "The vendor credit reference already exists in QuickBooks. No create was attempted.", ct);
     }
 
     private async Task RunContactAsync(ClaimedInvoice claim, PreparedContact contact, CancellationToken ct)

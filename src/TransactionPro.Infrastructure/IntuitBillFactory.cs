@@ -35,6 +35,19 @@ public static class IntuitBillFactory
         Line = order.Lines.Select(BuildLine).ToArray()
     };
 
+    public static VendorCredit BuildVendorCredit(PreparedBill credit) => new()
+    {
+        DocNumber = credit.RefNumber,
+        VendorRef = Ref(credit.VendorId),
+        APAccountRef = Ref(credit.PayableAccountId),
+        TxnDate = credit.Date.ToDateTime(TimeOnly.MinValue),
+        TxnDateSpecified = true,
+        PrivateNote = credit.Memo.Length > 0 ? credit.Memo : null,
+        GlobalTaxCalculation = TaxCalculation(credit.TaxMode),
+        GlobalTaxCalculationSpecified = credit.Region == Region.NonUS,
+        Line = credit.Lines.Select(BuildLine).ToArray()
+    };
+
     private static GlobalTaxCalculationEnum TaxCalculation(string mode) => mode switch
     {
         "TaxInclusive" => GlobalTaxCalculationEnum.TaxInclusive,

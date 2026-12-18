@@ -131,12 +131,12 @@ public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices inv
                     file, run.SourceSheet, schedule.MappingJson, null, Scheduled: true), ct);
                 return invoice is null ? null : new(invoice.JobId, invoice.PreviewVersion,
                     invoice.Invoices.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
-            case "Bill" or "PurchaseOrder":
+            case "Bill" or "PurchaseOrder" or "VendorCredit":
                 var purchase = await bills.ExecuteAsync(operatorId, realmId, Enum.Parse<Region>(schedule.Region), fileName, file,
-                    run.SourceSheet, ct, schedule.MappingJson, purchaseOrder: schedule.Entity == "PurchaseOrder");
+                    run.SourceSheet, ct, schedule.MappingJson, Enum.Parse<PurchaseDocumentEntity>(schedule.Entity));
                 return new(purchase.JobId, purchase.PreviewVersion,
                     purchase.Bills.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
-            case "SalesReceipt" or "CreditMemo" or "Estimate":
+            case "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt":
                 var salesDocument = await sales.ExecuteAsync(operatorId, realmId, Enum.Parse<Region>(schedule.Region),
                     Enum.Parse<SalesDocumentEntity>(schedule.Entity), fileName, file, run.SourceSheet, ct, schedule.MappingJson);
                 return new(salesDocument.JobId, salesDocument.PreviewVersion,
@@ -146,7 +146,7 @@ public sealed class ImportScheduleRunner(ImportDbContext db, PreviewInvoices inv
                     fileName, file, run.SourceSheet, ct, schedule.MappingJson);
                 return new(payment.JobId, payment.PreviewVersion,
                     payment.Documents.Select(x => new ScheduledValidationIssue(x.RefNumber, x.Issues)).ToArray());
-            case "JournalEntry" or "Deposit":
+            case "JournalEntry" or "Deposit" or "Transfer":
                 var entryBatch = await ledger.ExecuteAsync(operatorId, realmId, Enum.Parse<LedgerImportEntity>(schedule.Entity),
                     fileName, file, run.SourceSheet, ct, schedule.MappingJson);
                 return new(entryBatch.JobId, entryBatch.PreviewVersion,

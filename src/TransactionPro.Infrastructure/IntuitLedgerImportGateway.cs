@@ -54,23 +54,26 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
             return found;
         }
 
-        // Deposits use a stable reference in the memo because DocNumber isn't exposed by the Deposit API.
+        // Deposits and transfers use a stable reference in the memo.
         foreach (var day in documents.GroupBy(x => x.Date))
         {
             var date = day.Key.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            var rows = await ReadCatalogAsync<Deposit>(context, "Deposit", $"where TxnDate = '{date}'", ct);
+            var filter = $"where TxnDate = '{date}'";
+            var notes = entity == LedgerImportEntity.Transfer
+                ? (await ReadCatalogAsync<Transfer>(context, "Transfer", filter, ct)).Select(row => row.PrivateNote).ToArray()
+                : (await ReadCatalogAsync<Deposit>(context, "Deposit", filter, ct)).Select(row => row.PrivateNote).ToArray();
             foreach (var document in day)
             {
-                if (rows.Any(row => MatchesDepositReference(row.PrivateNote, document.RefNumber)))
+                if (notes.Any(note => MatchesReferenceNote(note, document.RefNumber)))
                     found.Add(document.RefNumber);
             }
         }
         return found;
     }
 
-    private static bool MatchesDepositReference(string? note, string reference)
+    private static bool MatchesReferenceNote(string? note, string reference)
     {
-        var prefix = PreviewLedgerImports.DepositNotePrefix(reference);
+        var prefix = PreviewLedgerImports.ReferenceNotePrefix(reference);
         return note is not null && (note.Equals(prefix, StringComparison.OrdinalIgnoreCase) ||
             note.StartsWith(prefix + " ", StringComparison.OrdinalIgnoreCase));
     }
@@ -95,6 +98,7 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
             {
                 JournalEntry journal => service.Add(journal),
                 Deposit deposit => service.Add(deposit),
+                Transfer transfer => service.Add(transfer),
                 _ => throw new ArgumentOutOfRangeException(nameof(entity))
             }, ct);
             if (created?.Id is not { Length: > 0 } id || !MatchesLedgerDocument(created, document))
@@ -122,8 +126,7 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
             LedgerImportEntity.Deposit => new Deposit
             {
                 DepositToAccountRef = new ReferenceType { Value = document.DepositToAccountId },
-                PrivateNote = PreviewLedgerImports.DepositNotePrefix(document.RefNumber) +
-                    (document.PrivateNote.Length == 0 ? "" : " " + document.PrivateNote),
+                PrivateNote = ReferenceNote(document),
                 Line = document.Lines.Select(line => new Line
                 {
                     Amount = line.Amount, AmountSpecified = true,
@@ -132,12 +135,25 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
                     AnyIntuitObject = new DepositLineDetail { AccountRef = new ReferenceType { Value = line.AccountId } }
                 }).ToArray()
             },
+            LedgerImportEntity.Transfer => new Transfer
+            {
+                FromAccountRef = new ReferenceType { Value = document.Lines.Single().AccountId },
+                ToAccountRef = new ReferenceType { Value = document.TransferToAccountId ??
+                    throw new ArgumentException("Transfer destination is required.", nameof(document)) },
+                Amount = document.Total,
+                AmountSpecified = true,
+                PrivateNote = ReferenceNote(document)
+            },
             _ => throw new ArgumentOutOfRangeException(nameof(entity))
         };
         request.TxnDate = document.Date.ToDateTime(TimeOnly.MinValue);
         request.TxnDateSpecified = true;
         return request;
     }
+
+    private static string ReferenceNote(PreparedLedgerDocument document) =>
+        PreviewLedgerImports.ReferenceNotePrefix(document.RefNumber) +
+        (document.PrivateNote.Length == 0 ? "" : " " + document.PrivateNote);
 
     private static Line BuildJournalLine(LedgerLine line) => new()
     {
@@ -160,15 +176,21 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
 
     private static bool MatchesLedgerDocument(Transaction result, PreparedLedgerDocument document)
     {
-        if (!result.TxnDateSpecified || DateOnly.FromDateTime(result.TxnDate) != document.Date ||
-            result.Line is not { } lines || lines.Length != document.Lines.Length)
+        if (!result.TxnDateSpecified || DateOnly.FromDateTime(result.TxnDate) != document.Date)
+            return false;
+        if (result is Transfer transfer)
+            return transfer.AmountSpecified && transfer.Amount == document.Total &&
+                transfer.FromAccountRef?.Value == document.Lines.Single().AccountId &&
+                transfer.ToAccountRef?.Value == document.TransferToAccountId &&
+                MatchesReferenceNote(transfer.PrivateNote, document.RefNumber);
+        if (result.Line is not { } lines || lines.Length != document.Lines.Length)
             return false;
         return result switch
         {
             JournalEntry journal => string.Equals(journal.DocNumber, document.RefNumber, StringComparison.OrdinalIgnoreCase) &&
                 lines.Zip(document.Lines).All(pair => MatchesJournalLine(pair.First, pair.Second)),
             Deposit deposit => deposit.DepositToAccountRef?.Value == document.DepositToAccountId &&
-                MatchesDepositReference(deposit.PrivateNote, document.RefNumber) &&
+                MatchesReferenceNote(deposit.PrivateNote, document.RefNumber) &&
                 lines.Zip(document.Lines).All(pair => pair.First.AmountSpecified && pair.First.Amount == pair.Second.Amount &&
                     pair.First.AnyIntuitObject is DepositLineDetail detail && detail.AccountRef?.Value == pair.Second.AccountId),
             _ => false

@@ -10,7 +10,7 @@ public static class ImportScheduleRoutes
     {
         var group = app.MapGroup("/api/import-schedules").RequireAuthorization().WithTags("Import schedules");
         group.MapPost("/", CreateAsync).WithSummary("Schedule recurring or one-time imports with a saved mapping")
-            .WithDescription("Supports Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, JournalEntry, Deposit, Customer, Vendor, Item, and Account. Create a matching preset via POST /api/mappings, then upload a source file.");
+            .WithDescription("Supports Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, JournalEntry, Deposit, RefundReceipt, VendorCredit, Transfer, Customer, Vendor, Item, and Account. Create a matching preset via POST /api/mappings, then upload a source file.");
         group.MapPut("/{scheduleId:guid}/source", UploadAsync).Accepts<ScheduledImportSource>("multipart/form-data")
             .WithMetadata(new RequestSizeLimitAttribute(ImportScheduleMapping.MaxBytes + 64 * 1024))
             .WithSummary("Upload or replace the file for the next occurrence");

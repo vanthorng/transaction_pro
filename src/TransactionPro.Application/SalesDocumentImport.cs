@@ -1,14 +1,17 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text.Json.Serialization;
 using TransactionPro.Domain;
 
 namespace TransactionPro.Application;
 
-public enum SalesDocumentEntity { SalesReceipt, CreditMemo, Estimate }
+public enum SalesDocumentEntity { SalesReceipt, CreditMemo, Estimate, RefundReceipt }
 
 public sealed record PreparedSalesDocument(string RefNumber, string CustomerId, DateOnly Date, Region Region,
     IReadOnlyList<PreparedLine> Lines, int[] SourceRows, IReadOnlyList<InvoiceIssue> Issues, string AmountsInclTax,
-    string? DepositAccountId, string PrivateNote, DateOnly? ExpirationDate = null)
+    string? DepositAccountId, string PrivateNote, DateOnly? ExpirationDate = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PaymentRefNumber = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RefundAccountName = null)
 {
     public PreparedInvoice SalesLines() => new(RefNumber, CustomerId, Date, Region, Lines, SourceRows, Issues, AmountsInclTax);
 }
@@ -55,6 +58,9 @@ public sealed class PreviewSalesDocuments(ITabularReader reader, IQboGateway qbo
         new HashSet<string>(InvoiceMap.SupportedFields.Append("PrivateNote"), StringComparer.OrdinalIgnoreCase);
     private static readonly IReadOnlySet<string> SalesReceiptFields =
         new HashSet<string>(CreditMemoFields.Append("DepositToAccount"), StringComparer.OrdinalIgnoreCase);
+    private static readonly IReadOnlySet<string> RefundReceiptFields =
+        new HashSet<string>(SalesReceiptFields.Append("PaymentRefNumber"), StringComparer.OrdinalIgnoreCase);
+    internal static readonly string[] RequiredRefundFields = [.. RequiredFields, "DepositToAccount", "PaymentRefNumber"];
 
     private static readonly IReadOnlySet<string> EstimateFields =
         new HashSet<string>(CreditMemoFields.Append("ExpirationDate"), StringComparer.OrdinalIgnoreCase);
@@ -64,6 +70,7 @@ public sealed class PreviewSalesDocuments(ITabularReader reader, IQboGateway qbo
         SalesDocumentEntity.SalesReceipt => SalesReceiptFields,
         SalesDocumentEntity.CreditMemo => CreditMemoFields,
         SalesDocumentEntity.Estimate => EstimateFields,
+        SalesDocumentEntity.RefundReceipt => RefundReceiptFields,
         _ => throw new ArgumentOutOfRangeException(nameof(entity))
     };
 
@@ -97,6 +104,12 @@ public sealed class PreviewSalesDocuments(ITabularReader reader, IQboGateway qbo
             var issues = candidate.Issues.ToList();
             var note = Header(rows, "PrivateNote", candidate, issues);
             var depositAccount = Header(rows, "DepositToAccount", candidate, issues);
+            var refund = entity == SalesDocumentEntity.RefundReceipt;
+            var paymentReference = refund ? Header(rows, "PaymentRefNumber", candidate, issues) : null;
+            if (refund && depositAccount.Length == 0)
+                issues.Add(new("DEPOSIT_ACCOUNT_REQUIRED", "Name the account used to fund the recorded refund.", candidate.SourceRows));
+            if (paymentReference is not null && (paymentReference.Length is 0 or > 100 || paymentReference.Any(char.IsControl)))
+                issues.Add(new("PAYMENT_REFERENCE_INVALID", "Supply a payment reference of 1 to 100 characters.", candidate.SourceRows));
             DateOnly? expirationDate = null;
             if (entity == SalesDocumentEntity.Estimate)
             {
@@ -159,7 +172,8 @@ public sealed class PreviewSalesDocuments(ITabularReader reader, IQboGateway qbo
                     entity.ToString(), (realm, reference, token) => gateway.FindSalesDocumentIdAsync(realm, entity, reference, token), ct);
             }
             documents.Add(new(prepared.RefNumber, prepared.CustomerId, prepared.Date, prepared.Region, prepared.Lines,
-                prepared.SourceRows, prepared.Issues, prepared.AmountsInclTax, accountId, note, expirationDate));
+                prepared.SourceRows, prepared.Issues, prepared.AmountsInclTax, accountId, note, expirationDate,
+                paymentReference, refund ? depositAccount : null));
         }
 
         var saved = await store.SaveSalesPreviewAsync(operatorId, realmId, region, entity, Path.GetFileName(fileName), hash, documents, ct);
@@ -192,7 +206,7 @@ public sealed class PreviewSalesDocuments(ITabularReader reader, IQboGateway qbo
     {
         if (document.Rows.Count == 0) throw new InvalidDataException("The file contains no data rows.");
         var headers = document.Headers.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var required in RequiredFields)
+        foreach (var required in entity == SalesDocumentEntity.RefundReceipt ? RequiredRefundFields : RequiredFields)
             if (!headers.Contains(required)) throw new InvalidDataException($"Missing required column {required}.");
         var supported = SupportedFields(entity);
         var unsupported = headers.Where(name => !supported.Contains(name))

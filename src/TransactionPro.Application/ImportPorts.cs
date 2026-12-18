@@ -34,7 +34,7 @@ public sealed record ClaimedInvoice(Guid AttemptId, Guid JobId, string RealmId, 
     PreparedInvoice? Invoice, PreparedBill? Bill = null, PreparedContact? Contact = null, ContactEntity? ContactType = null,
     PreparedCatalogEntry? CatalogEntry = null, CatalogEntity? CatalogType = null,
     PreparedSalesDocument? SalesDocument = null, SalesDocumentEntity? SalesDocumentType = null, PreparedBill? PurchaseOrder = null, PreparedPayment? Payment = null, PaymentImportEntity? PaymentType = null,
-    PreparedLedgerDocument? LedgerDocument = null, LedgerImportEntity? LedgerType = null);
+    PreparedLedgerDocument? LedgerDocument = null, LedgerImportEntity? LedgerType = null, PreparedBill? VendorCredit = null);
 public sealed record AttemptStatus(string RefNumber, string State, string? QboId, string? ErrorCode, string? ErrorMessage);
 public sealed record ImportStatus(Guid Id, string Status, int PreviewVersion, string PayloadJson, IReadOnlyList<AttemptStatus> Attempts, string Entity = "Invoice");
 public sealed record MappingPresetSnapshot(Guid Id, string Name, string Region, string FieldsJson, string Entity = "Invoice");

@@ -24,6 +24,9 @@ public static class ImportSamples
         new("Deposit", "any", ["RefNumber", "TxnDate", "DepositToAccountId", "AccountId", "Amount"],
             [["SAMPLE-DEP-01", TransactionDate, "40", "55", "100.00"]],
             LedgerGuidance + " Use a different source account from the destination bank account."),
+        new("Transfer", "any", ["RefNumber", "TxnDate", "FromAccountId", "ToAccountId", "Amount"],
+            [["SAMPLE-XFER-01", TransactionDate, "40", "41", "100.00"]],
+            LedgerGuidance + " Use one row per completed transfer between two active bank accounts."),
         new("Customer", "any", ["DisplayName", "PrimaryEmail", "Active"],
             [["Example Customer", "customer@example.test", "true"]], "Replace the example name and contact details."),
         new("Vendor", "any", ["DisplayName", "PrimaryEmail", "Active"],
@@ -50,12 +53,17 @@ public static class ImportSamples
              SaleLine("SAMPLE-INV-01", "Training", "50.00", salesTaxValues)], ReferenceGuidance);
         yield return new("SalesReceipt", region, salesHeaders,
             [SaleLine("SAMPLE-SR-01", "Consulting", "100.00", salesTaxValues)], ReferenceGuidance);
+        yield return new("RefundReceipt", region, [.. salesHeaders, "DepositToAccount", "PaymentRefNumber"],
+            [[.. SaleLine("SAMPLE-RR-01", "Consulting", "100.00", salesTaxValues), "Checking", "REFUND-01"]],
+            ReferenceGuidance + " Use the funding account and reference for a refund already issued.");
         yield return new("CreditMemo", region, salesHeaders,
             [SaleLine("SAMPLE-CM-01", "Consulting", "100.00", salesTaxValues)], ReferenceGuidance);
         yield return new("Estimate", region, [.. salesHeaders, "ExpirationDate"],
             [[.. SaleLine("SAMPLE-EST-01", "Consulting", "100.00", salesTaxValues), "2026-02-15"]], ReferenceGuidance);
         yield return new("Bill", region, [.. PreviewBills.RequiredBillFields, "ExpenseAccount", "ExpenseAmount", .. expenseTaxHeaders],
             [["SAMPLE-BILL-01", "Example Vendor", TransactionDate, "Office Supplies", "100.00", .. purchaseTaxValues]], ReferenceGuidance);
+        yield return new("VendorCredit", region, [.. PreviewBills.RequiredBillFields, "ExpenseAccount", "ExpenseAmount", .. expenseTaxHeaders],
+            [["SAMPLE-VC-01", "Example Vendor", TransactionDate, "Office Supplies", "100.00", .. purchaseTaxValues]], ReferenceGuidance);
         yield return new("PurchaseOrder", region, [.. PreviewBills.RequiredPurchaseOrderFields, "LineQty", "LineUnitPrice", .. purchaseTaxHeaders],
             [["SAMPLE-PO-01", "Example Vendor", TransactionDate, "Accounts Payable", "Office Supplies", "1", "100.00", .. purchaseTaxValues]],
             ReferenceGuidance);

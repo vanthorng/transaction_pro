@@ -1,17 +1,19 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text.Json.Serialization;
 using TransactionPro.Domain;
 
 namespace TransactionPro.Application;
 
-public enum LedgerImportEntity { JournalEntry, Deposit }
+public enum LedgerImportEntity { JournalEntry, Deposit, Transfer }
 public enum JournalPosting { Debit, Credit }
 
 public sealed record LedgerLine(int SourceRow, string AccountId, decimal Amount, JournalPosting? PostingType,
     string Description, ContactEntity? EntityType, string EntityId);
 
 public sealed record PreparedLedgerDocument(string RefNumber, DateOnly Date, string DepositToAccountId,
-    string PrivateNote, LedgerLine[] Lines, decimal Total, int[] SourceRows, IReadOnlyList<InvoiceIssue> Issues);
+    string PrivateNote, LedgerLine[] Lines, decimal Total, int[] SourceRows, IReadOnlyList<InvoiceIssue> Issues,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? TransferToAccountId = null);
 
 public sealed record LedgerImportPreview(Guid JobId, int PreviewVersion, string Entity, string[] SheetNames,
     string[] Headers, IReadOnlyList<PreparedLedgerDocument> Documents);
@@ -77,6 +79,11 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
 
     public static (IReadOnlySet<string> Supported, string[] Required) MappingSchema(LedgerImportEntity entity)
     {
+        if (entity == LedgerImportEntity.Transfer)
+        {
+            string[] transferFields = ["RefNumber", "TxnDate", "FromAccountId", "ToAccountId", "Amount"];
+            return (new HashSet<string>(transferFields.Append("PrivateNote"), StringComparer.OrdinalIgnoreCase), transferFields);
+        }
         var journal = entity == LedgerImportEntity.JournalEntry;
         string[] required = ["RefNumber", "TxnDate", "AccountId", "Amount", journal ? "PostingType" : "DepositToAccountId"];
         string[] optional = journal ? ["PrivateNote", "Description", "EntityType", "EntityId"] : ["PrivateNote", "Description"];
@@ -86,6 +93,7 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
     private static PreparedLedgerDocument ParseDocument(LedgerImportEntity entity, string reference, SourceRow[] rows)
     {
         var journal = entity == LedgerImportEntity.JournalEntry;
+        var transfer = entity == LedgerImportEntity.Transfer;
         var sourceRows = rows.Select(x => x.Number).ToArray();
         var issues = new List<InvoiceIssue>();
         void Error(string code, string message) => issues.Add(new(code, message, sourceRows));
@@ -103,12 +111,14 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
         if (!DateOnly.TryParseExact(Header("TxnDate"), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
             Error("INVALID_DATE", "TxnDate must be YYYY-MM-DD or an XLSX date cell.");
         var note = Header("PrivateNote");
-        var noteLimit = journal ? NoteLimit : NoteLimit - DepositNotePrefix(reference).Length - 1;
+        var noteLimit = journal ? NoteLimit : NoteLimit - ReferenceNotePrefix(reference).Length - 1;
         if (note.Length > noteLimit) Error("NOTE_TOO_LONG", $"PrivateNote may contain up to {noteLimit} characters.");
-        var destination = journal ? "" : Header("DepositToAccountId");
-        if (!journal && !IsId(destination)) Error("INVALID_DESTINATION", "DepositToAccountId must be a numeric QuickBooks bank account ID.");
+        var destination = journal ? "" : Header(transfer ? "ToAccountId" : "DepositToAccountId");
+        if (!journal && !IsId(destination)) Error("INVALID_DESTINATION", "Use a numeric QuickBooks bank account ID for the destination.");
+        if (transfer && rows.Length != 1)
+            Error("TRANSFER_SINGLE_ROW_REQUIRED", "Each transfer must have one row and a unique RefNumber.");
 
-        var lines = rows.Select(row => ParseLine(journal, destination, row, issues)).ToArray();
+        var lines = rows.Select(row => ParseLine(entity, destination, row, issues)).ToArray();
         var total = lines.Sum(x => x.Amount);
         if (journal)
         {
@@ -116,16 +126,19 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
             var credits = lines.Where(x => x.PostingType == JournalPosting.Credit).Sum(x => x.Amount);
             if (total <= 0 || credits != total) Error("UNBALANCED_JOURNAL", "Journal Entries require at least one debit and credit and equal totals.");
         }
-        return new(reference, date, destination, note, lines, total, sourceRows, issues);
+        return new(reference, date, transfer ? "" : destination, note, lines, total, sourceRows, issues,
+            transfer ? destination : null);
     }
 
-    private static LedgerLine ParseLine(bool journal, string destination, SourceRow row, List<InvoiceIssue> issues)
+    private static LedgerLine ParseLine(LedgerImportEntity entity, string destination, SourceRow row, List<InvoiceIssue> issues)
     {
         void Error(string code, string message) => issues.Add(new(code, message, [row.Number]));
-        var accountId = row.Get("AccountId");
-        if (!IsId(accountId)) Error("INVALID_ACCOUNT_ID", "AccountId must be a numeric QuickBooks account ID.");
+        var journal = entity == LedgerImportEntity.JournalEntry;
+        var transfer = entity == LedgerImportEntity.Transfer;
+        var accountId = row.Get(transfer ? "FromAccountId" : "AccountId");
+        if (!IsId(accountId)) Error("INVALID_ACCOUNT_ID", "Use a numeric QuickBooks account ID for the source.");
         if (!journal && destination.Length != 0 && accountId == destination)
-            Error("SAME_DEPOSIT_ACCOUNT", "The source account must differ from the destination bank account.");
+            Error(transfer ? "SAME_TRANSFER_ACCOUNT" : "SAME_DEPOSIT_ACCOUNT", "The source account must differ from the destination bank account.");
 
         if (!decimal.TryParse(row.Get("Amount"), NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingSign,
                 CultureInfo.InvariantCulture, out var amount) || amount <= 0 || amount > decimal.MaxValue / (MaxRows + 1) ||
@@ -167,7 +180,8 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
                 [new("MULTICURRENCY_UNSUPPORTED", "This import requires a single-currency company.", x.SourceRows)]);
 
         var allLines = documents.SelectMany(x => x.Lines).ToArray();
-        var ids = allLines.Select(x => x.AccountId).Concat(documents.Select(x => x.DepositToAccountId).Where(x => x.Length > 0));
+        var ids = allLines.Select(x => x.AccountId)
+            .Concat(documents.Select(x => x.TransferToAccountId ?? x.DepositToAccountId).Where(x => x.Length > 0));
         var accounts = await qbo.ReadLedgerAccountsAsync(realmId, ids.Distinct().ToArray(), ct);
         var contacts = new Dictionary<ContactEntity, IReadOnlySet<string>>();
         foreach (var type in allLines.Where(x => x.EntityType is not null).GroupBy(x => x.EntityType!.Value))
@@ -180,6 +194,9 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
             if (entity == LedgerImportEntity.Deposit &&
                 (!accounts.TryGetValue(document.DepositToAccountId, out var destination) || destination.Type != "Bank"))
                 issues.Add(new("INVALID_DESTINATION", "The deposit destination must be an active bank account.", document.SourceRows));
+            if (entity == LedgerImportEntity.Transfer &&
+                (document.TransferToAccountId is not { } toAccount || accounts.GetValueOrDefault(toAccount)?.Type != "Bank"))
+                issues.Add(new("INVALID_DESTINATION", "The transfer destination must be an active bank account.", document.SourceRows));
             foreach (var line in document.Lines)
             {
                 var issue = ValidateLineReference(entity, line, accounts.GetValueOrDefault(line.AccountId), contacts);
@@ -194,6 +211,8 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
         Dictionary<ContactEntity, IReadOnlySet<string>> contacts)
     {
         if (account is null) return new("INVALID_ACCOUNT", "The account must exist and be active.", [line.SourceRow]);
+        if (entity == LedgerImportEntity.Transfer && account.Type != "Bank")
+            return new("INVALID_TRANSFER_SOURCE", "The transfer source must be an active bank account.", [line.SourceRow]);
         var required = account.Type switch
         {
             "AccountsReceivable" => (ContactEntity?)ContactEntity.Customer,
@@ -209,6 +228,6 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
         return null;
     }
 
-    public static string DepositNotePrefix(string reference) => $"[Ref {reference}]";
+    public static string ReferenceNotePrefix(string reference) => $"[Ref {reference}]";
     private static bool IsId(string value) => value.Length is > 0 and <= 32 && value.All(char.IsAsciiDigit);
 }

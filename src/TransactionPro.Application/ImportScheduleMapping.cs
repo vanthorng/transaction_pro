@@ -18,16 +18,18 @@ public static class ImportScheduleMapping
         "ESTIMATE" => "Estimate", "PURCHASEORDER" => "PurchaseOrder",
         "PAYMENT" => "Payment", "BILLPAYMENT" => "BillPayment",
         "JOURNALENTRY" => "JournalEntry", "DEPOSIT" => "Deposit",
+        "REFUNDRECEIPT" => "RefundReceipt", "VENDORCREDIT" => "VendorCredit", "TRANSFER" => "Transfer",
         _ => null
     };
 
     public static bool RequiresRegion(string entity) =>
-        entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder";
+        entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder"
+            or "RefundReceipt" or "VendorCredit";
 
     public static int RowLimit(string entity) => entity switch
     {
         "Payment" or "BillPayment" => PreviewPaymentImports.MaxRows,
-        "JournalEntry" or "Deposit" => PreviewLedgerImports.MaxRows,
+        "JournalEntry" or "Deposit" or "Transfer" => PreviewLedgerImports.MaxRows,
         _ => RequiresRegion(entity) ? MaxRows : MaxListRows
     };
 
@@ -39,8 +41,11 @@ public static class ImportScheduleMapping
             "Invoice" => (InvoiceMap.SupportedFields, ["RefNumber", "Customer", "TxnDate", "LineItem"]),
             "Bill" => (PreviewBills.SupportedFields, PreviewBills.RequiredBillFields),
             "PurchaseOrder" => (PreviewBills.PurchaseOrderFields, PreviewBills.RequiredPurchaseOrderFields),
+            "VendorCredit" => (PreviewBills.VendorCreditFields, PreviewBills.RequiredBillFields),
             "Payment" or "BillPayment" => PreviewPaymentImports.MappingSchema(Enum.Parse<PaymentImportEntity>(entity)),
-            "JournalEntry" or "Deposit" => PreviewLedgerImports.MappingSchema(Enum.Parse<LedgerImportEntity>(entity)),
+            "JournalEntry" or "Deposit" or "Transfer" => PreviewLedgerImports.MappingSchema(Enum.Parse<LedgerImportEntity>(entity)),
+            "RefundReceipt" => (PreviewSalesDocuments.SupportedFields(SalesDocumentEntity.RefundReceipt),
+                PreviewSalesDocuments.RequiredRefundFields),
             "SalesReceipt" or "CreditMemo" or "Estimate" => (PreviewSalesDocuments.SupportedFields(Enum.Parse<SalesDocumentEntity>(entity)),
                 PreviewSalesDocuments.RequiredFields),
             "Customer" => (PreviewContacts.SupportedFields(ContactEntity.Customer), []),
@@ -57,9 +62,13 @@ public static class ImportScheduleMapping
         }
         if (schema.Required.Any(x => !result.ContainsKey(x)))
             throw new InvalidDataException($"Mapping must include {string.Join(", ", schema.Required)}");
-        if (entity is ("SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder") && !result.ContainsKey("LineAmount") &&
-            !(result.ContainsKey("LineQty") && result.ContainsKey("LineUnitPrice")))
+        var hasLineAmount = result.ContainsKey("LineAmount") ||
+            (result.ContainsKey("LineQty") && result.ContainsKey("LineUnitPrice"));
+        if (entity is ("SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder" or "RefundReceipt") && !hasLineAmount)
             throw new InvalidDataException("Mapping must include LineAmount or both LineQty and LineUnitPrice");
+        if (entity == "VendorCredit" && !(result.ContainsKey("LineItem") && hasLineAmount) &&
+            !(result.ContainsKey("ExpenseAccount") && result.ContainsKey("ExpenseAmount")))
+            throw new InvalidDataException("Mapping must include an item and its amount fields, or ExpenseAccount and ExpenseAmount");
         if (entity is "Customer" or "Vendor" && !PreviewContacts.NameFields.Any(result.ContainsKey))
             throw new InvalidDataException("Mapping must include a display name, company name, or person name field");
         if (result.Values.Distinct(StringComparer.OrdinalIgnoreCase).Count() != result.Count)

@@ -14,7 +14,9 @@ public static partial class ApiRoutes
             .WithMetadata(new RequestSizeLimitAttribute(PreviewSalesDocuments.MaxBytes + 64 * 1024))
             .Produces<SalesDocumentPreview>()
             .WithSummary($"Preview and validate a CSV or XLSX {label} file")
-            .WithDescription("Provide realmId, region (US or NonUS), file, and optionally sheetName. Review each document's issues before submitting.");
+            .WithDescription(entity == SalesDocumentEntity.RefundReceipt
+                ? "Provide realmId, region (US or NonUS), file, and optionally sheetName. Include DepositToAccount and PaymentRefNumber for the recorded refund."
+                : "Provide realmId, region (US or NonUS), file, and optionally sheetName. Review each document's issues before submitting.");
         group.MapPost("/{jobId:guid}/submit", (Guid jobId, SubmitRequest body, ImportWorkflow service,
             ImportDbContext db, RequestTenant tenant, CancellationToken ct) => Queue(jobId, body, service, db, tenant, entity.ToString(), ct))
             .WithSummary($"Submit selected validated {label} documents");

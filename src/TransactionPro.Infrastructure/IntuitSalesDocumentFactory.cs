@@ -14,6 +14,13 @@ public static class IntuitSalesDocumentFactory
                 DepositToAccountRef = document.DepositAccountId is { } account ? new ReferenceType { Value = account } : null
             },
             SalesDocumentEntity.CreditMemo => new CreditMemo(),
+            SalesDocumentEntity.RefundReceipt => new RefundReceipt
+            {
+                DepositToAccountRef = new ReferenceType { Value = document.DepositAccountId ??
+                    throw new ArgumentException("Refund funding account is required.", nameof(document)) },
+                PaymentRefNum = document.PaymentRefNumber ??
+                    throw new ArgumentException("Refund payment reference is required.", nameof(document))
+            },
             SalesDocumentEntity.Estimate => new Estimate
             {
                 ExpirationDate = document.ExpirationDate?.ToDateTime(TimeOnly.MinValue) ?? default,

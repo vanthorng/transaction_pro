@@ -57,8 +57,8 @@ public sealed class SampleApiTests
             Assert.Equal(originalBytes, await original.Content.ReadAsByteArrayAsync());
 
             var templates = samples.Where(sample => sample.Kind == "import").ToArray();
-            var regionalRecords = new[] { "Invoice", "Bill", "SalesReceipt", "CreditMemo", "Estimate", "PurchaseOrder" };
-            var commonRecords = new[] { "Payment", "BillPayment", "JournalEntry", "Deposit", "Customer", "Vendor", "Item", "Account" };
+            var regionalRecords = new[] { "Invoice", "Bill", "SalesReceipt", "CreditMemo", "Estimate", "PurchaseOrder", "RefundReceipt", "VendorCredit" };
+            var commonRecords = new[] { "Payment", "BillPayment", "JournalEntry", "Deposit", "Transfer", "Customer", "Vendor", "Item", "Account" };
             var expectedTemplates = regionalRecords.SelectMany(entity => new[] { (entity, "us"), (entity, "non-us") })
                 .Concat(commonRecords.Select(entity => (entity, "any")));
             Assert.Equal(expectedTemplates.Order(), templates.Select(sample => (sample.Entity!, sample.Region!)).Order());
