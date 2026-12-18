@@ -4,6 +4,9 @@ using TransactionPro.Infrastructure;
 
 public static partial class BulkDeleteRoutes
 {
+    private const string DeleteEntities =
+        "Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, RefundReceipt, VendorCredit, or Transfer";
+
     public static void MapBulkDeleteRoutes(this WebApplication app)
     {
         const string path = "/api/deletes";
@@ -11,7 +14,7 @@ public static partial class BulkDeleteRoutes
         group.MapPost("/preview", (DeletePreviewRequest request, RequestTenant tenant, ImportDbContext db,
             IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct) => PreviewDeleteAsync(request, null, tenant, db, gateway, store, ct))
             .WithSummary("Preview permanent deletion of QuickBooks transactions")
-            .WithDescription("Supports Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, RefundReceipt, VendorCredit, and Transfer.");
+            .WithDescription($"Choose {DeleteEntities}.");
         MapJobEndpoints(group, path, BulkOperation.Delete);
         MapRunHistory(group, path, BulkOperation.Delete, scheduled: false);
     }
@@ -22,7 +25,8 @@ public static partial class BulkDeleteRoutes
         group.MapPost("/preview", (ScheduledDeletePreviewRequest request, RequestTenant tenant, ImportDbContext db,
             IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct) =>
             PreviewDeleteAsync(new(request.RealmId, request.Entity, request.Ids), request.ScheduledAt.ToUniversalTime(), tenant, db, gateway, store, ct))
-            .WithSummary("Preview one-time permanent deletion of QuickBooks invoices, bills, sales receipts, credit memos, estimates, purchase orders, payments, or bill payments");
+            .WithSummary("Preview a one-time permanent deletion of QuickBooks transactions")
+            .WithDescription($"Choose {DeleteEntities}, and provide a future scheduled time.");
         MapScheduleEndpoints(group, "/api/delete-schedules", BulkOperation.Delete);
     }
 
@@ -113,15 +117,13 @@ public static partial class BulkDeleteRoutes
             "PURCHASEORDER" => BulkEntity.PurchaseOrder,
             "PAYMENT" => BulkEntity.Payment,
             "BILLPAYMENT" => BulkEntity.BillPayment,
-            "REFUNDRECEIPT" when scheduledAt is null => BulkEntity.RefundReceipt,
-            "VENDORCREDIT" when scheduledAt is null => BulkEntity.VendorCredit,
-            "TRANSFER" when scheduledAt is null => BulkEntity.Transfer,
+            "REFUNDRECEIPT" => BulkEntity.RefundReceipt,
+            "VENDORCREDIT" => BulkEntity.VendorCredit,
+            "TRANSFER" => BulkEntity.Transfer,
             _ => (BulkEntity?)null
         };
         if (entity is null || !BulkAction.TryValidateIds(request.Ids))
-            return InvalidSelection(scheduledAt is null
-                ? "Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, RefundReceipt, VendorCredit, or Transfer"
-                : "Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, or BillPayment");
+            return InvalidSelection(DeleteEntities);
         if (!ValidScheduleTime(scheduledAt))
             return Results.BadRequest(new { error = "ScheduledAt must be a valid future time" });
         if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();

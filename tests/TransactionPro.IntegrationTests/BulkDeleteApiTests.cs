@@ -76,12 +76,6 @@ public sealed class BulkDeleteApiTests
         if (refundCreditOrTransfer) ids = [..ids, "12"];
         if (entity is BulkEntity.RefundReceipt or BulkEntity.Transfer) ids = [..ids, "11"];
         var request = new DeletePreviewRequest(realm, entity.ToString().ToLowerInvariant(), ids);
-        if (refundCreditOrTransfer)
-        {
-            using var unsupportedSchedule = await owner.PostAsJsonAsync("/api/delete-schedules/preview",
-                new ScheduledDeletePreviewRequest(realm, entity.ToString(), ["1"], DateTimeOffset.UtcNow.AddHours(1)));
-            Assert.Equal(HttpStatusCode.BadRequest, unsupportedSchedule.StatusCode);
-        }
         using var denied = await member.PostAsJsonAsync("/api/deletes/preview", request);
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
         using var ambiguous = await owner.PostAsJsonAsync("/api/deletes/preview", request with { Ids = ["1", "1"] });
