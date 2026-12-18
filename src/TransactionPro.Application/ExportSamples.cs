@@ -15,6 +15,7 @@ public static class ExportSamples
             ["CustomerId"] = "101",
             ["VendorId"] = "201",
             ["TotalAmt"] = "100.00",
+            ["Amount"] = "100.00",
             ["Balance"] = "100.00",
             ["UnappliedAmt"] = "0.00",
             ["Currency"] = "USD",
@@ -24,17 +25,39 @@ public static class ExportSamples
             ["APAccountId"] = "32",
             ["BankAccountId"] = "40",
             ["DepositToAccountId"] = "40",
+            ["FromAccountId"] = "40",
+            ["ToAccountId"] = "41",
             ["PaymentMethodId"] = "3",
-            ["DisplayName"] = spec.Entity == "Vendor" ? "Example Vendor" : "Example Customer",
+            ["DisplayName"] = spec.Entity switch
+            {
+                "Vendor" => "Example Vendor",
+                "Employee" => "Example Employee",
+                _ => "Example Customer"
+            },
             ["CompanyName"] = "Example Vendor",
             ["PrimaryEmail"] = "contact@example.test",
-            ["Name"] = spec.Entity == "Account" ? "Example Service Income" : "Example Service",
-            ["FullyQualifiedName"] = "Example Service Income",
+            ["Name"] = spec.Entity switch
+            {
+                "Account" => "Example Service Income",
+                "Class" => "Consulting",
+                "Department" => "Central Office",
+                "Term" => "Net 30",
+                _ => "Example Service"
+            },
+            ["FullyQualifiedName"] = spec.Entity switch
+            {
+                "Class" => "Services:Consulting",
+                "Department" => "Region:Central Office",
+                _ => "Example Service Income"
+            },
+            ["ParentId"] = "15",
             ["AccountNumber"] = "4100",
             ["AccountType"] = "Income",
             ["AccountSubType"] = "ServiceFeeIncome",
             ["Sku"] = "SAMPLE-01",
-            ["Type"] = "Service",
+            ["Type"] = spec.Entity == "Term" ? "STANDARD" : "Service",
+            ["DueDays"] = "30",
+            ["DiscountPercent"] = "0",
             ["UnitPrice"] = "100.00",
             ["IncomeAccountId"] = "55",
             ["Active"] = "True"

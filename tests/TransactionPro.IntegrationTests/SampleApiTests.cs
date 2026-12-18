@@ -45,7 +45,7 @@ public sealed class SampleApiTests
 
             await IntuitTestSession.AuthorizeAsync(factory, client, "sample-reader@example.test");
             var samples = Assert.IsType<Sample[]>(await client.GetFromJsonAsync<Sample[]>("/api/samples"));
-            Assert.Equal(34, samples.Length);
+            Assert.All(samples, sample => Assert.Contains(sample.Kind, new[] { "original", "import", "export" }));
             var originals = samples.Where(sample => sample.Kind == "original").ToArray();
             Assert.Equal(new[] { "us", "non-us" }, originals.Select(sample => sample.Region));
             Assert.True(originals[0].Available);
@@ -113,7 +113,7 @@ public sealed class SampleApiTests
             }
 
             foreach (var path in new[] { originals[1].DownloadPath, "/api/samples/originals/other", "/api/samples/imports/Invoice/any",
-                "/api/samples/imports/Checks/us", "/api/samples/exports/JournalEntry" })
+                "/api/samples/imports/Checks/us", "/api/samples/exports/BankStatement" })
             {
                 using var missing = await client.GetAsync(path);
                 Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);

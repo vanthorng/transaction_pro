@@ -28,6 +28,15 @@ public sealed class ExportApiTests
     [InlineData("PurchaseOrder", "POStatus", "Open")]
     [InlineData("Payment", "PaymentRefNum", "REC-12")]
     [InlineData("BillPayment", "BankAccountId", "15")]
+    [InlineData("JournalEntry", "TotalAmt", "125.50")]
+    [InlineData("Deposit", "DepositToAccountId", "12")]
+    [InlineData("RefundReceipt", "DepositToAccountId", "12")]
+    [InlineData("VendorCredit", "VendorId", "42")]
+    [InlineData("Transfer", "FromAccountId", "40")]
+    [InlineData("Class", "Name", "Example")]
+    [InlineData("Department", "ParentId", "15")]
+    [InlineData("Employee", "DisplayName", "\"Acme, Inc\"")]
+    [InlineData("Term", "DueDays", "30")]
     public async Task OwnerCanPreviewAndDownloadSelectedFields(string entity, string field, string expected)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
@@ -50,7 +59,8 @@ public sealed class ExportApiTests
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
         using (var trial = await client.PostAsync("/api/subscriptions/trial", null)) trial.EnsureSuccessStatusCode();
         var payment = entity is "Payment" or "BillPayment";
-        var dateFilters = payment || entity is "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder";
+        var dateFilters = payment || entity is "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder"
+            or "JournalEntry" or "Deposit" or "RefundReceipt" or "VendorCredit" or "Transfer";
         var from = dateFilters ? "2026-11-01" : null;
         var to = dateFilters ? "2026-11-30" : null;
         var request = new { realmId = "export-realm", entity, fields = new[] { field, "Id" }, from, to };
@@ -155,6 +165,9 @@ public sealed class ExportApiTests
     [InlineData("Estimate", "PurchaseOrder", 5)]
     [InlineData("Payment", "BillPayment", 7)]
     [InlineData("BillPayment", "Payment", 30)]
+    [InlineData("JournalEntry", "Deposit", 4)]
+    [InlineData("RefundReceipt", "VendorCredit", null)]
+    [InlineData("Transfer", "JournalEntry", 6)]
     public async Task ScheduledTransactionExportsUseDateRangesAndExposeScopedRunHistory(
         string recurringEntity, string oneTimeEntity, int? lookbackDays)
     {
@@ -252,7 +265,12 @@ public sealed class ExportApiTests
         using var deniedDownload = await client.GetAsync(oneTimeRun.GetProperty("downloadUrl").GetString());
         Assert.Equal(HttpStatusCode.NotFound, deniedDownload.StatusCode);
 
-        static string ReferenceColumn(string entity) => entity == "Payment" ? "PaymentRefNum" : "DocNumber";
+        static string ReferenceColumn(string entity) => entity switch
+        {
+            "Payment" => "PaymentRefNum",
+            "Deposit" or "Transfer" => "TxnDate",
+            _ => "DocNumber"
+        };
 
         async Task AssertExportAsync(JsonElement run, string entity, DateOnly? effectiveFrom, DateOnly effectiveTo)
         {
@@ -392,8 +410,10 @@ public sealed class ExportApiTests
             Task.FromResult<IReadOnlyList<IReadOnlyDictionary<string, string>>>([
                 new Dictionary<string, string> { ["Id"] = "7", ["DisplayName"] = "Acme, Inc",
                     ["CompanyName"] = "Supply Co", ["Sku"] = "A-100", ["AccountNumber"] = "1100", ["VendorId"] = "42",
-                    ["DepositToAccountId"] = spec.Entity == "SalesReceipt" &&
+                    ["DepositToAccountId"] = spec.Entity is ("SalesReceipt" or "Deposit" or "RefundReceipt") &&
                         from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "12" : "",
+                    ["TotalAmt"] = "125.50", ["FromAccountId"] = "40", ["Name"] = "Example",
+                    ["ParentId"] = "15", ["DueDays"] = "30",
                     ["Balance"] = spec.Entity == "CreditMemo" &&
                         from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "8.25" : "",
                     ["ExpirationDate"] = spec.Entity == "Estimate" &&
@@ -406,8 +426,11 @@ public sealed class ExportApiTests
                         : "",
                     ["BankAccountId"] = spec.Entity == "BillPayment" &&
                         from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "15" : "",
-                    ["TxnDate"] = to is null ? FormattableString.Invariant($"{from:yyyy-MM-dd}") : "",
+                    ["TxnDate"] = spec.Entity is "Deposit" or "Transfer"
+                        ? FormattableString.Invariant($"{spec.Entity}:{from:yyyy-MM-dd}:{to:yyyy-MM-dd}")
+                        : to is null ? FormattableString.Invariant($"{from:yyyy-MM-dd}") : "",
                     ["DocNumber"] = spec.Entity is "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder" or "BillPayment"
+                        or "JournalEntry" or "RefundReceipt" or "VendorCredit"
                         ? FormattableString.Invariant($"{spec.Entity}:{from:yyyy-MM-dd}:{to:yyyy-MM-dd}")
                         : from is DateOnly start && to is DateOnly end && end.DayNumber - start.DayNumber == 5
                             ? "scheduled-bill-window" : "no-window" }

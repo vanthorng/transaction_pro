@@ -39,21 +39,21 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
     private const int NoteLimit = 4000;
 
     public async Task<LedgerImportPreview> ExecuteAsync(string operatorId, string realmId, LedgerImportEntity entity,
-        string fileName, Stream file, string? sheetName, CancellationToken ct)
+        string fileName, Stream file, string? sheetName, CancellationToken ct, string? mappingJson = null)
     {
         using var buffer = new MemoryStream();
         await file.CopyToAsync(buffer, ct);
         var hash = Convert.ToHexString(SHA256.HashData(buffer.GetBuffer().AsSpan(0, (int)buffer.Length)));
         buffer.Position = 0;
         var tabular = reader.Read(buffer, fileName, sheetName, MaxRows);
+        if (mappingJson is not null)
+            tabular = ImportScheduleMapping.Apply(entity.ToString(), tabular, mappingJson);
         if (tabular.Rows.Count == 0) throw new InvalidDataException("The file contains no transaction lines.");
 
-        var journal = entity == LedgerImportEntity.JournalEntry;
-        string[] required = ["RefNumber", "TxnDate", "AccountId", "Amount", journal ? "PostingType" : "DepositToAccountId"];
-        string[] optional = journal ? ["PrivateNote", "Description", "EntityType", "EntityId"] : ["PrivateNote", "Description"];
+        var (supported, required) = MappingSchema(entity);
         var headers = tabular.Headers.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (!headers.IsSupersetOf(required) || !headers.IsSubsetOf(required.Concat(optional)))
-            throw new InvalidDataException($"Use {string.Join(", ", required)} and optionally {string.Join(", ", optional)}. Remove other columns.");
+        if (!headers.IsSupersetOf(required) || !headers.IsSubsetOf(supported))
+            throw new InvalidDataException($"Use {string.Join(", ", required)} and optionally {string.Join(", ", supported.Except(required))}. Remove other columns.");
 
         var documents = tabular.Rows.GroupBy(row => row.Get("RefNumber"), StringComparer.OrdinalIgnoreCase)
             .Select(rows => ParseDocument(entity, rows.Key, rows.ToArray())).ToArray();
@@ -73,6 +73,14 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
 
         var saved = await store.SaveLedgerPreviewAsync(operatorId, realmId, entity, Path.GetFileName(fileName), hash, documents, ct);
         return new(saved.JobId, saved.PreviewVersion, entity.ToString(), tabular.SheetNames, tabular.Headers, documents);
+    }
+
+    public static (IReadOnlySet<string> Supported, string[] Required) MappingSchema(LedgerImportEntity entity)
+    {
+        var journal = entity == LedgerImportEntity.JournalEntry;
+        string[] required = ["RefNumber", "TxnDate", "AccountId", "Amount", journal ? "PostingType" : "DepositToAccountId"];
+        string[] optional = journal ? ["PrivateNote", "Description", "EntityType", "EntityId"] : ["PrivateNote", "Description"];
+        return (new HashSet<string>(required.Concat(optional), StringComparer.OrdinalIgnoreCase), required);
     }
 
     private static PreparedLedgerDocument ParseDocument(LedgerImportEntity entity, string reference, SourceRow[] rows)

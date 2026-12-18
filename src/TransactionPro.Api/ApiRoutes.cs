@@ -106,12 +106,12 @@ public static partial class ApiRoutes
             if (!await tenant.CanUseCompanyAsync(db, body.RealmId, ct)) return Results.NotFound();
             var entity = ImportScheduleMapping.NormalizeEntity(body.Entity ?? "Invoice");
             if (entity is null || string.IsNullOrWhiteSpace(body.Name) || body.Fields is null)
-                return Results.BadRequest(new { error = "Provide a name, mapping fields, and Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, Customer, Vendor, Item, or Account entity" });
+                return Results.BadRequest(new { error = "Provide a name, mapping fields, and a supported import entity" });
             var region = ImportScheduleMapping.RequiresRegion(entity)
                 ? body.Region?.ToUpperInvariant() switch { "US" => "US", "NONUS" => "NonUS", _ => null }
                 : body.Region?.ToUpperInvariant() switch { null or "ANY" => ImportScheduleMapping.AnyRegion, _ => null };
             if (region is null)
-                return Results.BadRequest(new { error = "Use US or NonUS for Invoice, Bill, SalesReceipt, CreditMemo, Estimate, and PurchaseOrder mappings. Omit the region or use Any for payments and list mappings." });
+                return Results.BadRequest(new { error = "Use US or NonUS for Invoice, Bill, SalesReceipt, CreditMemo, Estimate, and PurchaseOrder mappings. Omit the region or use Any for other entities." });
             try
             {
                 if (entity != "Invoice") _ = ImportScheduleMapping.Parse(entity, JsonSerializer.Serialize(body.Fields));

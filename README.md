@@ -65,7 +65,7 @@ To enable the original downloads in Docker, place `Transaction_Pro_Importer_Onli
 | Operation | Supported now |
 | --- | --- |
 | Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
-| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Customer, Vendor, Item, and Account CSV with selected fields. All eight transaction types support transaction date filters. |
+| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, and Transfer CSV with transaction date filters. Customer, Vendor, Item, Account, Class, Location, Employee, and Term CSV with selected fields. |
 | Delete | Bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, and Bill Payment by QuickBooks ID, with preview, confirmation, and run history. All eight types support one-time schedules. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
@@ -147,9 +147,17 @@ Send the same body to `POST /api/exports/preview` and `POST /api/exports` with y
 
 Either date bound is optional. Inclusive filters use the QuickBooks transaction date. Download the CSV with `GET /api/exports/{jobId}/download`. [Intuit Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Payment) · [Intuit Bill Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment)
 
+### Export journal entries, deposits, refunds, vendor credits, and transfers
+
+Use `JournalEntry`, `Deposit`, `RefundReceipt`, `VendorCredit`, or `Transfer` with the existing export endpoints. Each CSV has one row per QuickBooks transaction. Date bounds are optional and inclusive. Use `GET /api/exports/capabilities/{entity}` for the complete column list.
+
+Transfer exports include `FromAccountId`, `ToAccountId`, and `Amount`. For `Deposit`, `DepositToAccountId` is the destination account. For `RefundReceipt`, QuickBooks uses the same field for the account funding the refund. [Intuit Transfer fields](https://static.developer.intuit.com/sdkdocs/qbv3doc/ippdotnetdevkitv3/html/b57696e0-31c9-6adb-bc91-4253163ffaed.htm) · [Intuit Deposit API](https://developer.intuit.com/docs/api/accounting/deposit) · [Intuit Refund Receipt API](https://developer.intuit.com/docs/api/accounting/refundreceipt)
+
+Use `Class`, `Department` (Location), `Employee`, or `Term` to export reference lists. Classes and locations include their parent ID and fully qualified name. Employee exports contain the record ID, display name, and QuickBooks active flag. Terms include the due-day field for the type of term that QuickBooks returns.
+
 ### Schedule QBO transaction exports
 
-Create a schedule with `POST /api/schedules` using your bearer token and `X-Organization-Id` header. Set `entity` to `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, or `BillPayment`. Choose `OneTime`, `Daily`, `Weekly`, or `Monthly`, and supply a timezone and the first run time.
+Create a schedule with `POST /api/schedules` using your bearer token and `X-Organization-Id` header. Choose an entity from `GET /api/exports/capabilities`, set the frequency to `OneTime`, `Daily`, `Weekly`, or `Monthly`, and supply a timezone and the first run time. For date bounds or a rolling lookback, choose an entity whose capabilities show `supportsTransactionDate`.
 
 Use inclusive `from` and `to` transaction dates for a fixed range. Either bound can be omitted. For a rolling range, supply `lookbackDays` from 1 to 365 and omit both fixed dates. The range ends on the scheduled date in the schedule's timezone and starts that many days earlier.
 
@@ -478,7 +486,7 @@ Customer projects, item categories, and item groups are blocked. The worker rech
 
 Use an organization owner or admin session with an active trial and a connected QuickBooks company. Include the bearer token and `X-Organization-Id` header. Clients supply files through the API, one pending upload per schedule.
 
-1. Save a mapping with `POST /api/mappings`. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, `BillPayment`, `Customer`, `Vendor`, `Item`, and `Account`. Existing presets without an `entity` field are Invoice presets. Send `US` or `NonUS` for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, and Purchase Order. Omit `region` or use `Any` for Payment, Bill Payment, Customer, Vendor, Item, and Account. Use `GET /api/mappings?realmId=<id>` to find preset IDs.
+1. Save a mapping with `POST /api/mappings`. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, `BillPayment`, `JournalEntry`, `Deposit`, `Customer`, `Vendor`, `Item`, and `Account`. Existing presets without an `entity` field are Invoice presets. Send `US` or `NonUS` for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, and Purchase Order. Omit `region` or use `Any` for the other entities. Use `GET /api/mappings?realmId=<id>` to find preset IDs.
 2. Create a schedule with `POST /api/import-schedules`. Set `name`, `realmId`, `entity`, `presetId`, `frequency`, `timeZoneId`, and a future `nextRunAt` in ISO 8601 format. Frequencies are `OneTime`, `Daily`, `Weekly`, and `Monthly`. The schedule saves the mapping and region from the preset as they were at creation time.
 3. Send `PUT /api/import-schedules/{scheduleId}/source` as multipart form data with one `file` and an optional `sheetName`. Specify the worksheet for a workbook with multiple sheets. A new valid upload replaces the pending file. Each occurrence consumes at most one file. For recurring schedules, upload a new file before each occurrence. An occurrence without a file records `NoSource`.
 4. Read `GET /api/import-schedules/{scheduleId}/runs` for history and `GET /api/import-schedules/{scheduleId}/runs/{runId}` for validation details and links to the import job and results CSV. History accepts `limit` and returns `nextBefore` for the next page. Use `PATCH /api/import-schedules/{scheduleId}` with `{"active":false}` or `{"active":true}` to pause or resume future runs, and `DELETE /api/import-schedules/{scheduleId}/source` to remove a pending file.
@@ -499,7 +507,9 @@ Use an organization owner or admin session with an active trial and a connected 
 }
 ```
 
-Each file may contain up to 10 MB. Payment and Bill Payment files allow up to 100 rows. Other transaction files allow up to 5,000 rows and 500 documents. Customer, Vendor, Item, and Account files allow up to 500 rows. Map every populated source column to a supported field. The upload checks the file layout, and the run checks references, amounts, duplicates, and company settings through the existing previews. A validation error on any record stops the entire automatic submission. The worker records individual QuickBooks outcomes for submitted batches. `CompletedWithIssues` means at least one submitted record failed or needs review.
+Each file may contain up to 10 MB. Payment, Bill Payment, Journal Entry, and Deposit files allow up to 100 rows. Other transaction files allow up to 5,000 rows and 500 documents. Customer, Vendor, Item, and Account files allow up to 500 rows. Map every populated source column to a supported field. The upload checks the file layout, and the run checks references, amounts, duplicates, and company settings through the existing previews. A validation error on any record stops the entire automatic submission. The worker records individual QuickBooks outcomes for submitted batches. `CompletedWithIssues` means at least one submitted record failed or needs review.
+
+For scheduled Journal Entries and Deposits, map `RefNumber`, `TxnDate`, `AccountId`, and `Amount`. Also map `PostingType` for Journal Entries or `DepositToAccountId` for Deposits. The same balance, account, and duplicate checks apply as in the immediate import.
 
 For a Sales Receipt file, a mapping can use these source headers.
 

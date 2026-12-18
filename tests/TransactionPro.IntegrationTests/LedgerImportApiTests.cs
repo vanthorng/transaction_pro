@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Testcontainers.PostgreSql;
@@ -120,6 +121,90 @@ public sealed class LedgerImportApiTests
             using var response = await client.PostAsync(root + "/preview", form);
             Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
             return await response.Content.ReadFromJsonAsync<JsonElement>();
+        }
+    }
+
+    [Theory]
+    [InlineData(LedgerImportEntity.JournalEntry, false)]
+    [InlineData(LedgerImportEntity.Deposit, true)]
+    public async Task ScheduledLedgerImportUsesSavedMappingAndStopsTheBatchOnValidationErrors(LedgerImportEntity entity, bool workbook)
+    {
+        const string realm = "scheduled-ledger-realm";
+        var journal = entity == LedgerImportEntity.JournalEntry;
+        var gateway = new FakeLedger();
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host.ConfigureServices(services =>
+            services.RemoveAll<ILedgerImportGateway>().AddSingleton<ILedgerImportGateway>(gateway))
+            .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        using var client = factory.CreateClient();
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+        db.RealmConnections.Add(new RealmConnection { RealmId = realm, OperatorId = "admin" });
+        await db.SaveChangesAsync();
+        await IntuitTestSession.UseImportOrganizationAsync(factory, client);
+
+        var fields = new Dictionary<string, string>
+        {
+            ["RefNumber"] = "Batch reference", ["AccountId"] = "Line account", ["TxnDate"] = "Date",
+            [journal ? "PostingType" : "DepositToAccountId"] = "Posting or bank", ["Amount"] = "Line amount"
+        };
+        using var mapping = await client.PostAsJsonAsync("/api/mappings", new MappingRequest(
+            realm, "Ledger sheet", fields, Entity: entity.ToString()));
+        mapping.EnsureSuccessStatusCode();
+        var preset = (await mapping.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        var now = DateTimeOffset.UtcNow;
+        using var created = await client.PostAsJsonAsync("/api/import-schedules", new CreateImportScheduleRequest(
+            "Daily ledger", realm, entity.ToString(), preset, "Daily", "UTC", now.AddHours(1)));
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var scheduleId = (await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        var path = $"/api/import-schedules/{scheduleId}";
+
+        var headers = fields.Values.ToArray();
+        string[] first = ["READY", "2", "2026-12-14", journal ? "Debit" : "1", "25.50"];
+        string[] second = ["READY", "2", "", journal ? "Credit" : "", "25.50"];
+        string[] invalid = ["INVALID", "99", "2026-12-14", journal ? "Debit" : "1", "25.50"];
+        using var mixedFile = await UploadAsync([headers, first, second, invalid]);
+        mixedFile.EnsureSuccessStatusCode();
+        await MakeDueAsync(now.AddMinutes(-2));
+        var failed = await WaitAsync("ValidationFailed");
+        var failureId = failed.GetProperty("id").GetGuid();
+        var details = await client.GetFromJsonAsync<JsonElement>($"{path}/runs/{failureId}");
+        var failure = Assert.Single(details.GetProperty("validation").EnumerateArray());
+        Assert.Equal("INVALID", Text(failure, "refNumber"));
+        Assert.Empty(gateway.Created);
+
+        using var validFile = await UploadAsync([headers, first, second]);
+        validFile.EnsureSuccessStatusCode();
+        await MakeDueAsync(now.AddMinutes(-1));
+        var completed = await WaitAsync("Completed");
+        Assert.Equal(1, completed.GetProperty("succeeded").GetInt32());
+        var posted = Assert.Single(gateway.Created);
+        Assert.Equal(entity, posted.Entity);
+        Assert.Equal("READY", posted.Document.RefNumber);
+        Assert.Equal(journal ? 25.50m : 51m, posted.Document.Total);
+        Assert.Contains("\"READY\",\"2;3\",\"Succeeded\"", await client.GetStringAsync(Text(completed, "resultsUrl")));
+
+        async Task<HttpResponseMessage> UploadAsync(string[][] rows)
+        {
+            using var file = SalesDocumentImportApiTests.MakeUpload(realm, "US", workbook, rows);
+            return await client.PutAsync($"{path}/source", file);
+        }
+
+        Task<int> MakeDueAsync(DateTimeOffset at) => db.ImportSchedules.Where(x => x.Id == scheduleId)
+            .ExecuteUpdateAsync(x => x.SetProperty(s => s.NextRunAt, at));
+
+        async Task<JsonElement> WaitAsync(string status)
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            while (true)
+            {
+                var history = await client.GetFromJsonAsync<JsonElement>($"{path}/runs", deadline.Token);
+                foreach (var run in history.GetProperty("runs").EnumerateArray())
+                    if (Text(run, "status") == status) return run;
+                await Task.Delay(250, deadline.Token);
+            }
         }
     }
 

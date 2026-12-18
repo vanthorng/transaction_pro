@@ -52,6 +52,15 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
                 ("POStatus", order.POStatusSpecified ? order.POStatus.ToString() : null)), ct),
             "Payment" => ReadAsync<Payment>(context, "Payment", TransactionDateFilter(from, to), PaymentRow, ct),
             "BillPayment" => ReadAsync<BillPayment>(context, "BillPayment", TransactionDateFilter(from, to), BillPaymentRow, ct),
+            "JournalEntry" => ReadAsync<JournalEntry>(context, "JournalEntry", TransactionDateFilter(from, to), JournalRow, ct),
+            "Deposit" => ReadAsync<Deposit>(context, "Deposit", TransactionDateFilter(from, to), DepositRow, ct),
+            "RefundReceipt" => ReadAsync<RefundReceipt>(context, "RefundReceipt", TransactionDateFilter(from, to), refund =>
+                SalesRow(refund, ("DepositToAccountId", refund.DepositToAccountRef?.Value)), ct),
+            "VendorCredit" => ReadAsync<VendorCredit>(context, "VendorCredit", TransactionDateFilter(from, to), credit => Row(
+                ("Id", credit.Id), ("DocNumber", credit.DocNumber), ("TxnDate", TransactionDate(credit)),
+                ("VendorId", credit.VendorRef?.Value), ("TotalAmt", credit.TotalAmtSpecified ? Number(credit.TotalAmt) : null),
+                ("Currency", credit.CurrencyRef?.Value)), ct),
+            "Transfer" => ReadAsync<Transfer>(context, "Transfer", TransactionDateFilter(from, to), TransferRow, ct),
             "Vendor" => ReadAsync<Vendor>(context, "Vendor", AllActiveStatuses, vendor => Row(
                 ("Id", vendor.Id), ("DisplayName", vendor.DisplayName), ("CompanyName", vendor.CompanyName),
                 ("PrimaryEmail", vendor.PrimaryEmailAddr?.Address), ("Active", vendor.Active.ToString())), ct),
@@ -63,6 +72,14 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
                 ("Id", account.Id), ("Name", account.Name), ("FullyQualifiedName", account.FullyQualifiedName),
                 ("AccountType", account.AccountTypeSpecified ? account.AccountType.ToString() : null),
                 ("AccountSubType", account.AccountSubType), ("AccountNumber", account.AcctNum), ("Active", account.Active.ToString())), ct),
+            "Class" => ReadAsync<Class>(context, "Class", AllActiveStatuses, item => ClassificationRow(
+                item.Id, item.Name, item.FullyQualifiedName, item.ParentRef?.Value, item.ActiveSpecified ? item.Active : null), ct),
+            "Department" => ReadAsync<Department>(context, "Department", AllActiveStatuses, item => ClassificationRow(
+                item.Id, item.Name, item.FullyQualifiedName, item.ParentRef?.Value, item.ActiveSpecified ? item.Active : null), ct),
+            "Employee" => ReadAsync<Employee>(context, "Employee", AllActiveStatuses, employee => Row(
+                ("Id", employee.Id), ("DisplayName", employee.DisplayName),
+                ("Active", employee.ActiveSpecified ? employee.Active.ToString() : null)), ct),
+            "Term" => ReadAsync<Term>(context, "Term", AllActiveStatuses, TermRow, ct),
             _ => throw new ArgumentException("Unsupported export entity", nameof(spec))
         };
         return await query;
@@ -119,6 +136,40 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
             ("APAccountId", payment.APAccountRef?.Value),
             ("BankAccountId", (payment.AnyIntuitObject as BillPaymentCheck)?.BankAccountRef?.Value),
             ("CreditCardAccountId", (payment.AnyIntuitObject as BillPaymentCreditCard)?.CCAccountRef?.Value));
+
+    internal static IReadOnlyDictionary<string, string> JournalRow(JournalEntry journal) =>
+        Row(("Id", journal.Id), ("DocNumber", journal.DocNumber), ("TxnDate", TransactionDate(journal)),
+            ("TotalAmt", journal.TotalAmtSpecified ? Number(journal.TotalAmt) : null), ("Currency", journal.CurrencyRef?.Value));
+
+    internal static IReadOnlyDictionary<string, string> DepositRow(Deposit deposit) =>
+        Row(("Id", deposit.Id), ("TxnDate", TransactionDate(deposit)), ("DepositToAccountId", deposit.DepositToAccountRef?.Value),
+            ("TotalAmt", deposit.TotalAmtSpecified ? Number(deposit.TotalAmt) : null), ("Currency", deposit.CurrencyRef?.Value));
+
+    internal static IReadOnlyDictionary<string, string> TransferRow(Transfer transfer) =>
+        Row(("Id", transfer.Id), ("TxnDate", TransactionDate(transfer)), ("FromAccountId", transfer.FromAccountRef?.Value),
+            ("ToAccountId", transfer.ToAccountRef?.Value), ("Amount", transfer.AmountSpecified ? Number(transfer.Amount) : null),
+            ("Currency", transfer.CurrencyRef?.Value));
+
+    private static IReadOnlyDictionary<string, string> ClassificationRow(
+        string id, string? name, string? fullName, string? parentId, bool? active) =>
+        Row(("Id", id), ("Name", name), ("FullyQualifiedName", fullName), ("ParentId", parentId), ("Active", active?.ToString()));
+
+    internal static IReadOnlyDictionary<string, string> TermRow(Term term)
+    {
+        string? ReadDay(ItemsChoiceType field) => term.ItemsElementName?
+            .Zip(term.AnyIntuitObjects ?? [])
+            .Where(choice => choice.First == field)
+            .Select(choice => Convert.ToString(choice.Second, CultureInfo.InvariantCulture))
+            .FirstOrDefault();
+
+        return Row(("Id", term.Id), ("Name", term.Name), ("Type", term.Type),
+            ("DueDays", ReadDay(ItemsChoiceType.DueDays)), ("DayOfMonthDue", ReadDay(ItemsChoiceType.DayOfMonthDue)),
+            ("DiscountPercent", term.DiscountPercentSpecified ? Number(term.DiscountPercent) : null),
+            ("Active", term.ActiveSpecified ? term.Active.ToString() : null));
+    }
+
+    private static string? TransactionDate(Transaction transaction) =>
+        transaction.TxnDateSpecified ? Date(transaction.TxnDate) : null;
 
     private static string? Date(DateTime value) =>
         value == default ? null : value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);

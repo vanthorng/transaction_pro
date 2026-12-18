@@ -15,14 +15,23 @@ public sealed record ExportSpec(string Entity, IReadOnlyList<string> Fields)
             "DepositToAccountId", "PaymentMethodId"],
         ["BillPayment"] = ["Id", "DocNumber", "TxnDate", "VendorId", "TotalAmt", "Currency", "PayType",
             "APAccountId", "BankAccountId", "CreditCardAccountId"],
+        ["JournalEntry"] = ["Id", "DocNumber", "TxnDate", "TotalAmt", "Currency"],
+        ["Deposit"] = ["Id", "TxnDate", "DepositToAccountId", "TotalAmt", "Currency"],
+        ["RefundReceipt"] = ["Id", "DocNumber", "TxnDate", "CustomerId", "TotalAmt", "Currency", "DepositToAccountId"],
+        ["VendorCredit"] = ["Id", "DocNumber", "TxnDate", "VendorId", "TotalAmt", "Currency"],
+        ["Transfer"] = ["Id", "TxnDate", "FromAccountId", "ToAccountId", "Amount", "Currency"],
         ["Vendor"] = ["Id", "DisplayName", "CompanyName", "PrimaryEmail", "Active"],
         ["Item"] = ["Id", "Name", "Sku", "Type", "UnitPrice", "IncomeAccountId", "Active"],
-        ["Account"] = ["Id", "Name", "FullyQualifiedName", "AccountType", "AccountSubType", "AccountNumber", "Active"]
+        ["Account"] = ["Id", "Name", "FullyQualifiedName", "AccountType", "AccountSubType", "AccountNumber", "Active"],
+        ["Class"] = ["Id", "Name", "FullyQualifiedName", "ParentId", "Active"],
+        ["Department"] = ["Id", "Name", "FullyQualifiedName", "ParentId", "Active"],
+        ["Employee"] = ["Id", "DisplayName", "Active"],
+        ["Term"] = ["Id", "Name", "Type", "DueDays", "DayOfMonthDue", "DiscountPercent", "Active"]
     };
 
     public static IReadOnlyDictionary<string, string[]> Supported => Allowed;
     public bool SupportsTransactionDate =>
-        Entity is "Invoice" or "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder" or "Payment" or "BillPayment";
+        Allowed.TryGetValue(Entity, out var fields) && fields.Contains("TxnDate", StringComparer.Ordinal);
 
     public bool AcceptsDateRange(DateOnly? from, DateOnly? to) =>
         (SupportsTransactionDate || (from is null && to is null)) &&
