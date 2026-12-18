@@ -26,6 +26,13 @@ public sealed partial class IntuitQboGateway : IBulkDeleteGateway
                     x.BalanceSpecified ? x.Balance : null)).ToArray(), ct),
             BulkEntity.SalesReceipt => await ReadSalesReceiptsForDeleteAsync(context, filter, ct),
             BulkEntity.Payment => await ReadPaymentsForDeleteAsync(context, filter, ct),
+            BulkEntity.RefundReceipt => await ReadDepositableForDeleteAsync<RefundReceipt>(
+                context, entity, filter, MapRefundReceiptForDelete, ct),
+            BulkEntity.Transfer => await ReadDepositableForDeleteAsync<Transfer>(
+                context, entity, filter, MapTransferForDelete, ct),
+            BulkEntity.VendorCredit => await Task.Run(() => new QueryService<VendorCredit>(context)
+                .ExecuteIdsQuery($"select * from VendorCredit where Id IN ({filter}) maxresults {BulkAction.Limit}")
+                .Select(MapVendorCreditForDelete).ToArray(), ct),
             BulkEntity.BillPayment => await Task.Run(() => new QueryService<BillPayment>(context)
                 .ExecuteIdsQuery($"select * from BillPayment where Id IN ({filter}) maxresults {BulkAction.Limit}")
                 .Select(MapBillPaymentForDelete).ToArray(), ct),
@@ -64,6 +71,11 @@ public sealed partial class IntuitQboGateway : IBulkDeleteGateway
                 BulkEntity.PurchaseOrder => service.Delete(new PurchaseOrder { Id = id, SyncToken = syncToken }),
                 BulkEntity.Payment => service.Delete(new Payment { Id = id, SyncToken = syncToken }),
                 BulkEntity.BillPayment => service.Delete(new BillPayment { Id = id, SyncToken = syncToken }),
+                BulkEntity.RefundReceipt => service.Delete(new RefundReceipt { Id = id, SyncToken = syncToken }),
+                BulkEntity.VendorCredit => service.Delete(new VendorCredit { Id = id, SyncToken = syncToken }),
+                // Transfers require the complete record, with the same version that was previewed.
+                BulkEntity.Transfer => service.Delete(ValidateTransferForDelete(
+                    service.FindById(new Transfer { Id = id }), id, syncToken)),
                 _ => throw new ArgumentOutOfRangeException(nameof(entity))
             }, ct);
             if (result?.Id != id || result.status != EntityStatusEnum.Deleted)
@@ -73,6 +85,24 @@ public sealed partial class IntuitQboGateway : IBulkDeleteGateway
         {
             throw new QboRejectedException("QuickBooks rejected the deletion", ex);
         }
+    }
+
+    internal static Transfer ValidateTransferForDelete(Transfer? transfer, string id, string syncToken)
+    {
+        if (transfer is null || transfer.Id != id || transfer.SyncToken != syncToken ||
+            BulkDelete.EligibilityIssue(BulkEntity.Transfer, MapTransferForDelete(transfer)) is not null)
+            throw new QboRejectedException("The transfer changed or is no longer eligible for deletion.",
+                new InvalidOperationException("Transfer no longer matches the approved version."));
+        return transfer;
+    }
+
+    private static async Task<IReadOnlyList<DeleteTransaction>> ReadDepositableForDeleteAsync<T>(
+        ServiceContext context, BulkEntity entity, string filter, Func<T, DeleteTransaction> map, CancellationToken ct) where T : IEntity
+    {
+        var rows = await Task.Run(() => new QueryService<T>(context)
+            .ExecuteIdsQuery($"select * from {entity} where Id IN ({filter}) maxresults {BulkAction.Limit}")
+            .Select(map).ToArray(), ct);
+        return await MarkDepositedAsync(context, entity, rows, ct);
     }
 
     private static async Task<IReadOnlyList<DeleteTransaction>> ReadSalesReceiptsForDeleteAsync(
@@ -170,10 +200,37 @@ public sealed partial class IntuitQboGateway : IBulkDeleteGateway
 
     private static string? PaymentProtection(Transaction row, PaymentApplication[]? applications)
     {
-        if (row.status == EntityStatusEnum.Voided || string.Equals(row.TxnStatus, "Voided", StringComparison.OrdinalIgnoreCase))
-            return "voided_transaction";
+        if (IsVoided(row)) return "voided_transaction";
         return applications is null ? "unsupported_payment_links" : null;
     }
+
+    private static bool IsVoided(Transaction row) =>
+        row.status == EntityStatusEnum.Voided || string.Equals(row.TxnStatus, "Voided", StringComparison.OrdinalIgnoreCase);
+
+    internal static DeleteTransaction MapRefundReceiptForDelete(RefundReceipt row) =>
+        Map(row, row.DocNumber ?? row.PaymentRefNum, row.CustomerRef, row.TotalAmtSpecified ? row.TotalAmt : null,
+            row.BalanceSpecified ? row.Balance : null) with
+        {
+            ProtectionCode = IsIntuitPayment(row) || row.AnyIntuitObject is CreditCardPayment ||
+                (row.PaymentTypeSpecified && row.PaymentType == PaymentTypeEnum.CreditCard)
+                ? "processed_refund" : IsVoided(row) ? "voided_transaction" : null,
+            DepositAccountId = row.DepositToAccountRef?.Value
+        };
+
+    internal static DeleteTransaction MapVendorCreditForDelete(VendorCredit row) =>
+        Map(row, row.DocNumber, row.VendorRef, row.TotalAmtSpecified ? row.TotalAmt : null,
+            row.BalanceSpecified ? row.Balance : null) with
+        {
+            ProtectionCode = IsVoided(row) ? "voided_transaction" : null
+        };
+
+    internal static DeleteTransaction MapTransferForDelete(Transfer row) =>
+        Map(row, row.DocNumber, null, row.AmountSpecified ? row.Amount : null, null) with
+        {
+            FromAccountId = row.FromAccountRef?.Value,
+            ToAccountId = row.ToAccountRef?.Value,
+            ProtectionCode = IsVoided(row) ? "voided_transaction" : null
+        };
 
     private static PaymentApplication[]? ReadApplications(Transaction row, string documentType, decimal? total, decimal? unapplied)
     {

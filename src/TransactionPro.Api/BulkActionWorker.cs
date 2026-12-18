@@ -57,7 +57,7 @@ public sealed class BulkActionWorker(IServiceScopeFactory scopes, ILogger<BulkAc
             else if (issue is not null) rows[i] = WithOutcome(candidate, "Skipped", issue);
             else if ((job.ScheduledAt is not null || reactivate is not null || update is not null ||
                 BulkAction.IsSalesDocument(job.Entity) || BulkAction.IsOrderDocument(job.Entity) ||
-                BulkAction.IsPayment(job.Entity)) && !await store.CanExecuteAsync(job, ct))
+                BulkAction.IsPayment(job.Entity) || BulkAction.IsRefundCreditOrTransfer(job.Entity)) && !await store.CanExecuteAsync(job, ct))
             {
                 await SkipUnauthorizedAsync(job.Id, rows, i, store, ct);
                 return;

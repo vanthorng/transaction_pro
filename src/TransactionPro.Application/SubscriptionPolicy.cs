@@ -10,7 +10,8 @@ public static class PlanCatalog
         ["InvoiceImport", "BillImport", "EstimateImport", "PurchaseOrderImport", "PaymentImport", "BillPaymentImport", "JournalEntryImport", "DepositImport", "SalesReceiptImport", "CreditMemoImport", "CustomerImport", "VendorImport", "ItemImport", "AccountImport", "InvoiceExport", "CustomerExport", "BillExport", "SalesReceiptExport", "CreditMemoExport", "EstimateExport", "PurchaseOrderExport", "PaymentExport", "BillPaymentExport", "VendorExport",
             "RefundReceiptImport", "VendorCreditImport", "TransferImport",
             "ItemExport", "AccountExport", "JournalEntryExport", "DepositExport", "RefundReceiptExport", "VendorCreditExport", "TransferExport",
-            "ClassExport", "DepartmentExport", "EmployeeExport", "TermExport", "InvoiceDelete", "BillDelete", "SalesReceiptDelete", "CreditMemoDelete", "EstimateDelete", "PurchaseOrderDelete", "PaymentDelete", "BillPaymentDelete", "CustomerDeactivate", "VendorDeactivate", "ItemDeactivate",
+            "ClassExport", "DepartmentExport", "EmployeeExport", "TermExport", "InvoiceDelete", "BillDelete", "SalesReceiptDelete", "CreditMemoDelete", "EstimateDelete", "PurchaseOrderDelete", "PaymentDelete", "BillPaymentDelete",
+            "RefundReceiptDelete", "VendorCreditDelete", "TransferDelete", "CustomerDeactivate", "VendorDeactivate", "ItemDeactivate",
             "AccountDeactivate", "CustomerReactivate", "VendorReactivate", "ItemReactivate", "AccountReactivate",
             "ExportSchedules", "ImportSchedules", "DeleteSchedules", "DeactivationSchedules", "ReactivationSchedules", "InvoiceUpdate", "BillUpdate", "SalesReceiptUpdate", "CreditMemoUpdate", "EstimateUpdate", "PurchaseOrderUpdate", "CustomerUpdate", "VendorUpdate", "ItemUpdate", "AccountUpdate", "UpdateSchedules", "TeamManagement"];
 

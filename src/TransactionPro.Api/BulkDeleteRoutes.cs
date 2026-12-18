@@ -10,7 +10,8 @@ public static partial class BulkDeleteRoutes
         var group = app.MapGroup(path).RequireAuthorization().WithTags("Bulk deletion");
         group.MapPost("/preview", (DeletePreviewRequest request, RequestTenant tenant, ImportDbContext db,
             IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct) => PreviewDeleteAsync(request, null, tenant, db, gateway, store, ct))
-            .WithSummary("Preview permanent deletion of QuickBooks invoices, bills, sales receipts, credit memos, estimates, purchase orders, payments, or bill payments");
+            .WithSummary("Preview permanent deletion of QuickBooks transactions")
+            .WithDescription("Supports Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, RefundReceipt, VendorCredit, and Transfer.");
         MapJobEndpoints(group, path, BulkOperation.Delete);
         MapRunHistory(group, path, BulkOperation.Delete, scheduled: false);
     }
@@ -79,7 +80,8 @@ public static partial class BulkDeleteRoutes
                     (x.Entity == BulkEntity.Invoice || x.Entity == BulkEntity.Bill ||
                      x.Entity == BulkEntity.SalesReceipt || x.Entity == BulkEntity.CreditMemo ||
                      x.Entity == BulkEntity.Estimate || x.Entity == BulkEntity.PurchaseOrder ||
-                     x.Entity == BulkEntity.Payment || x.Entity == BulkEntity.BillPayment)),
+                     x.Entity == BulkEntity.Payment || x.Entity == BulkEntity.BillPayment ||
+                     x.Entity == BulkEntity.RefundReceipt || x.Entity == BulkEntity.VendorCredit || x.Entity == BulkEntity.Transfer)),
                 BulkOperation.Deactivate => query.Where(x => !x.IsReactivation && (x.Entity == BulkEntity.Customer || x.Entity == BulkEntity.Vendor ||
                     x.Entity == BulkEntity.Item || x.Entity == BulkEntity.Account)),
                 BulkOperation.Update => query.Where(x => x.IsUpdate),
@@ -111,10 +113,15 @@ public static partial class BulkDeleteRoutes
             "PURCHASEORDER" => BulkEntity.PurchaseOrder,
             "PAYMENT" => BulkEntity.Payment,
             "BILLPAYMENT" => BulkEntity.BillPayment,
+            "REFUNDRECEIPT" when scheduledAt is null => BulkEntity.RefundReceipt,
+            "VENDORCREDIT" when scheduledAt is null => BulkEntity.VendorCredit,
+            "TRANSFER" when scheduledAt is null => BulkEntity.Transfer,
             _ => (BulkEntity?)null
         };
         if (entity is null || !BulkAction.TryValidateIds(request.Ids))
-            return InvalidSelection("Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, or BillPayment");
+            return InvalidSelection(scheduledAt is null
+                ? "Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, RefundReceipt, VendorCredit, or Transfer"
+                : "Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, or BillPayment");
         if (!ValidScheduleTime(scheduledAt))
             return Results.BadRequest(new { error = "ScheduledAt must be a valid future time" });
         if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();
