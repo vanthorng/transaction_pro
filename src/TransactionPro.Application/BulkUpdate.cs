@@ -52,9 +52,9 @@ public static class BulkUpdate
         string[] fields = entity switch
         {
             BulkEntity.Invoice or BulkEntity.Bill => ["DueDate", "PrivateNote"],
-            BulkEntity.SalesReceipt or BulkEntity.CreditMemo => ["PrivateNote", "CustomerMemo"],
+            BulkEntity.SalesReceipt or BulkEntity.CreditMemo or BulkEntity.RefundReceipt => ["PrivateNote", "CustomerMemo"],
             BulkEntity.Estimate => ["PrivateNote", "CustomerMemo", "ExpirationDate"],
-            BulkEntity.PurchaseOrder or BulkEntity.Payment or BulkEntity.BillPayment => ["PrivateNote"],
+            BulkEntity.PurchaseOrder or BulkEntity.Payment or BulkEntity.BillPayment or BulkEntity.VendorCredit or BulkEntity.Transfer => ["PrivateNote"],
             BulkEntity.Customer or BulkEntity.Vendor => ["PrimaryEmail", "PhoneNumber"],
             BulkEntity.Item => ["SKU", "SalesDescription"],
             BulkEntity.Account => ["Description"],
@@ -79,9 +79,10 @@ public static class BulkUpdate
             (changes, issue) = entity switch
             {
                 BulkEntity.Invoice or BulkEntity.Bill => PreviewTransaction(source, current!),
-                BulkEntity.SalesReceipt or BulkEntity.CreditMemo => PreviewSalesDocument(source, current!),
+                BulkEntity.SalesReceipt or BulkEntity.CreditMemo or BulkEntity.RefundReceipt => PreviewSalesDocument(source, current!),
                 BulkEntity.Estimate => PreviewEstimate(source, current!),
-                BulkEntity.PurchaseOrder or BulkEntity.Payment or BulkEntity.BillPayment => PreviewPrivateNote(source, current!),
+                BulkEntity.PurchaseOrder or BulkEntity.Payment or BulkEntity.BillPayment or BulkEntity.VendorCredit => PreviewPrivateNote(source, current!),
+                BulkEntity.Transfer => PreviewTransfer(source, current!),
                 BulkEntity.Customer or BulkEntity.Vendor => PreviewContact(source, current!),
                 BulkEntity.Item => PreviewItem(source, current!),
                 BulkEntity.Account => PreviewAccount(source, current!),
@@ -162,6 +163,30 @@ public static class BulkUpdate
         var note = source.Get("PrivateNote");
         if (note.Length > 4000) return (null, "private_note_too_long");
         return (new BulkUpdateChanges(PrivateNote: Change(current.PrivateNote, note)), null);
+    }
+
+    private static (BulkUpdateChanges?, string?) PreviewTransfer(SourceRow source, UpdateRecord current)
+    {
+        var note = source.Get("PrivateNote");
+        if (note.Length == 0) return (EmptyChanges, null);
+
+        var existingPrefix = TransferReferencePrefix(current.PrivateNote);
+        var suppliedPrefix = TransferReferencePrefix(note);
+        if (suppliedPrefix is not null && suppliedPrefix != existingPrefix)
+            return (null, "transfer_reference_change");
+        if (existingPrefix is not null && suppliedPrefix is null)
+            note = existingPrefix + " " + note;
+        if (note.Length > 4000) return (null, "private_note_too_long");
+        return (new BulkUpdateChanges(PrivateNote: Change(current.PrivateNote, note)), null);
+    }
+
+    private static string? TransferReferencePrefix(string? note)
+    {
+        const int referenceStart = 5; // "[Ref "
+        if (note is null || !note.StartsWith("[Ref ", StringComparison.OrdinalIgnoreCase)) return null;
+        var end = note.IndexOf(']', referenceStart);
+        return end > referenceStart && end <= referenceStart + 21 && (end == note.Length - 1 || note[end + 1] == ' ')
+            ? note[..(end + 1)] : null;
     }
 
     private static (BulkUpdateChanges?, string?) PreviewContact(SourceRow source, UpdateRecord current)

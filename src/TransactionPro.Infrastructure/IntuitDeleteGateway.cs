@@ -211,11 +211,14 @@ public sealed partial class IntuitQboGateway : IBulkDeleteGateway
         Map(row, row.DocNumber ?? row.PaymentRefNum, row.CustomerRef, row.TotalAmtSpecified ? row.TotalAmt : null,
             row.BalanceSpecified ? row.Balance : null) with
         {
-            ProtectionCode = IsIntuitPayment(row) || row.AnyIntuitObject is CreditCardPayment ||
-                (row.PaymentTypeSpecified && row.PaymentType == PaymentTypeEnum.CreditCard)
+            ProtectionCode = IsProcessedRefund(row)
                 ? "processed_refund" : IsVoided(row) ? "voided_transaction" : null,
             DepositAccountId = row.DepositToAccountRef?.Value
         };
+
+    private static bool IsProcessedRefund(RefundReceipt row) =>
+        IsIntuitPayment(row) || row.AnyIntuitObject is CreditCardPayment ||
+        (row.PaymentTypeSpecified && row.PaymentType == PaymentTypeEnum.CreditCard);
 
     internal static DeleteTransaction MapVendorCreditForDelete(VendorCredit row) =>
         Map(row, row.DocNumber, row.VendorRef, row.TotalAmtSpecified ? row.TotalAmt : null,

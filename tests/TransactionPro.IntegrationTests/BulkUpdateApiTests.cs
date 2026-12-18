@@ -34,12 +34,19 @@ public sealed class BulkUpdateApiTests
     [InlineData(BulkEntity.BillPayment, false)]
     [InlineData(BulkEntity.Payment, true)]
     [InlineData(BulkEntity.BillPayment, true)]
-    public async Task PreviewsConfirmsAndTracksSelectedChanges(BulkEntity entity, bool scheduled)
+    [InlineData(BulkEntity.RefundReceipt, false, false)]
+    [InlineData(BulkEntity.RefundReceipt, false, true)]
+    [InlineData(BulkEntity.VendorCredit, false, false)]
+    [InlineData(BulkEntity.VendorCredit, false, true)]
+    [InlineData(BulkEntity.Transfer, false, false)]
+    [InlineData(BulkEntity.Transfer, false, true)]
+    public async Task PreviewsConfirmsAndTracksSelectedChanges(BulkEntity entity, bool scheduled, bool workbook = false)
     {
         const string realm = "update-test-realm";
-        var salesDocument = BulkAction.IsSalesDocument(entity);
+        var salesDocument = BulkAction.IsSalesDocument(entity) || entity == BulkEntity.RefundReceipt;
         var orderDocument = BulkAction.IsOrderDocument(entity);
         var paymentDocument = BulkAction.IsPayment(entity);
+        var noteOnlyDocument = entity is BulkEntity.VendorCredit or BulkEntity.Transfer;
         var root = scheduled ? "/api/update-schedules" : "/api/updates";
         var otherRoot = scheduled ? "/api/updates" : "/api/update-schedules";
         var scheduledAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds())
@@ -71,14 +78,14 @@ public sealed class BulkUpdateApiTests
         using var trial = await client.PostAsync("/api/subscriptions/trial", null);
         trial.EnsureSuccessStatusCode();
 
-        using var wrongTimeUpload = MakeChangesUpload(realm, entity);
+        using var wrongTimeUpload = MakeChangesUpload(realm, entity, workbook);
         wrongTimeUpload.Add(new StringContent(scheduled
             ? scheduledAt.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture)
             : scheduledAt.ToString("O")), "scheduledAt");
         using var wrongTime = await client.PostAsync(root + "/preview", wrongTimeUpload);
         Assert.Equal(HttpStatusCode.BadRequest, wrongTime.StatusCode);
 
-        if (salesDocument || orderDocument || paymentDocument)
+        if (salesDocument || orderDocument || paymentDocument || noteOnlyDocument)
         {
             using var dueDate = MakeUpload(realm, entity, new StringContent("Id,DueDate\n1,2027-01-31"), "invalid-date.csv");
             AddSchedule(dueDate);
@@ -95,7 +102,7 @@ public sealed class BulkUpdateApiTests
         using var duplicateFile = await client.PostAsync(root + "/preview", duplicateUpload);
         Assert.Equal(HttpStatusCode.BadRequest, duplicateFile.StatusCode);
 
-        using var upload = MakeChangesUpload(realm, entity);
+        using var upload = MakeChangesUpload(realm, entity, workbook);
         AddSchedule(upload);
         using var response = await client.PostAsync(root + "/preview", upload);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
@@ -115,12 +122,14 @@ public sealed class BulkUpdateApiTests
             Assert.Equal("Thanks for your business", changes.GetProperty("customerMemo").GetProperty("after").GetString());
             Assert.False(changes.TryGetProperty("dueDate", out _));
             Assert.Equal("customer_memo_too_long", Field(Row(preview, "4"), "code"));
-            Assert.Equal("voided_transaction", Field(Row(preview, "6"), "code"));
+            Assert.Equal(entity == BulkEntity.RefundReceipt ? "processed_refund" : "voided_transaction", Field(Row(preview, "6"), "code"));
         }
-        else if (orderDocument || paymentDocument)
+        else if (orderDocument || paymentDocument || noteOnlyDocument)
         {
-            Assert.Equal("Old note", changes.GetProperty("privateNote").GetProperty("before").GetString());
-            Assert.Equal("Reviewed", changes.GetProperty("privateNote").GetProperty("after").GetString());
+            Assert.Equal(entity == BulkEntity.Transfer ? "[Ref MOVE-1] Old note" : "Old note",
+                changes.GetProperty("privateNote").GetProperty("before").GetString());
+            Assert.Equal(entity == BulkEntity.Transfer ? "[Ref MOVE-1] Reviewed" : "Reviewed",
+                changes.GetProperty("privateNote").GetProperty("after").GetString());
             Assert.False(changes.TryGetProperty("dueDate", out _));
             if (entity == BulkEntity.Estimate)
             {
@@ -233,9 +242,11 @@ public sealed class BulkUpdateApiTests
                     CustomerMemo = new("Old customer memo", "Thanks for your business")
                 }, update.Changes);
             }
-            else if (orderDocument || paymentDocument)
+            else if (orderDocument || paymentDocument || noteOnlyDocument)
             {
                 var expected = new BulkUpdateChanges(PrivateNote: new("Old note", "Reviewed"));
+                if (entity == BulkEntity.Transfer)
+                    expected = new(PrivateNote: new("[Ref MOVE-1] Old note", "[Ref MOVE-1] Reviewed"));
                 if (entity == BulkEntity.Estimate)
                     expected = expected with
                     {
@@ -449,9 +460,9 @@ public sealed class BulkUpdateApiTests
         return MakeUpload(realm, entity, new ByteArrayContent(stream.ToArray()), "updates.xlsx");
     }
 
-    private static MultipartFormDataContent MakeChangesUpload(string realm, BulkEntity entity)
+    private static MultipartFormDataContent MakeChangesUpload(string realm, BulkEntity entity, bool useWorkbook = false)
     {
-        if (BulkAction.IsSalesDocument(entity))
+        if (BulkAction.IsSalesDocument(entity) || entity == BulkEntity.RefundReceipt)
         {
             string[][] rows =
             [
@@ -460,7 +471,7 @@ public sealed class BulkUpdateApiTests
                 ["2", "New note", ""], ["3", "Revised note", ""], ["4", "", new string('m', 1001)],
                 ["5", "Old note", ""], ["6", "Cannot update", ""], ["7", "Check again when due", ""], ["9", "New note", ""]
             ];
-            return entity == BulkEntity.CreditMemo
+            return entity == BulkEntity.CreditMemo || useWorkbook
                 ? MakeListWorkbook(realm, entity, rows)
                 : MakeUpload(realm, entity, new StringContent(string.Join('\n', rows.Select(row => string.Join(',', row)))), "updates.csv");
         }
@@ -476,7 +487,7 @@ public sealed class BulkUpdateApiTests
             ];
             return MakeListWorkbook(realm, entity, rows);
         }
-        if (BulkAction.IsPayment(entity))
+        if (BulkAction.IsPayment(entity) || entity is BulkEntity.VendorCredit or BulkEntity.Transfer)
         {
             string[][] rows =
             [
@@ -485,7 +496,7 @@ public sealed class BulkUpdateApiTests
                 ["4", new string('n', 4001)], ["5", "Old note"], ["6", "Cannot update"],
                 ["7", "Recheck when due"], ["9", "New note"]
             ];
-            return entity == BulkEntity.BillPayment
+            return entity == BulkEntity.BillPayment || useWorkbook
                 ? MakeListWorkbook(realm, entity, rows)
                 : MakeUpload(realm, entity, new StringContent(string.Join('\n', rows.Select(row => string.Join(',', row)))), "updates.csv");
         }
@@ -544,7 +555,7 @@ public sealed class BulkUpdateApiTests
                     var version = id == "2" && secondRecordChanged ? "6" : "5";
                     return BulkAction.IsDelete(entity)
                         ? new UpdateRecord(id, version, "Ref-" + id, new DateOnly(2026, 12, 1), "Test payee",
-                            new DateOnly(2027, 1, 1), "Old note")
+                            new DateOnly(2027, 1, 1), entity == BulkEntity.Transfer && id == "1" ? "[Ref MOVE-1] Old note" : "Old note")
                         {
                             CustomerMemo = "Old customer memo",
                             ExpirationDate = entity == BulkEntity.Estimate ? new DateOnly(2027, 1, 1) : null,
@@ -555,6 +566,7 @@ public sealed class BulkUpdateApiTests
                                     => "voided_transaction",
                                 BulkEntity.Payment when id == "6" || (id == "7" && secondRecordChanged) => "processed_payment",
                                 BulkEntity.BillPayment when id == "6" || (id == "7" && secondRecordChanged) => "voided_transaction",
+                                BulkEntity.RefundReceipt when id == "6" => "processed_refund",
                                 _ => null
                             }
                         }

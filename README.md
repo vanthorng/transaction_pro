@@ -469,6 +469,20 @@ Each upload takes up to 25 unique QuickBooks IDs and supports editing the privat
 
 Within 15 minutes, send `POST /api/updates/{jobId}/confirm` with the same `realmId`, selected eligible `ids`, and `"confirmation":"UPDATE"`. View confirmed runs at `GET /api/updates/runs?realmId=<id>` and follow each run's `detailsUrl` for per-row outcomes. The worker rechecks eligibility and skips records changed since preview. Check QuickBooks for any row marked `NeedsReview` before retrying.
 
+### Bulk update QBO refund receipts, vendor credits, and transfers
+
+Send multipart `realmId`, `entity`, and a CSV or XLSX `file` to `POST /api/updates/preview`. Include `sheetName` when selecting a worksheet. Each upload accepts up to 25 unique QuickBooks IDs of one entity type. Blank cells keep the current value.
+
+| Entity | Columns besides `Id` |
+| --- | --- |
+| `RefundReceipt` | `PrivateNote`, `CustomerMemo` |
+| `VendorCredit` | `PrivateNote` |
+| `Transfer` | `PrivateNote` |
+
+Preview blocks processed refunds, voided records, and vendor credits that are applied, linked, or missing details needed for a full update. Transfer notes retain any existing `[Ref …]` import reference. For a vendor credit, the worker reads the full record again, verifies the previewed version, and submits it with the approved note. [Intuit Vendor Credit API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/VendorCredit)
+
+Review the before-and-after values, then send the selected eligible IDs and `"confirmation":"UPDATE"` to `POST /api/updates/{jobId}/confirm` within 15 minutes. The worker skips records that changed since preview. View results at `GET /api/updates/{jobId}` and confirmed run history at `GET /api/updates/runs?realmId=<id>`.
+
 ### Schedule bulk updates of QBO records
 
 Use the same CSV or XLSX layout and organization access as immediate bulk updates. Each schedule runs once and takes up to 25 rows of a single entity type. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, `BillPayment`, `Customer`, `Vendor`, `Item`, and `Account`. Include `Id` and at least one editable column. Estimates support `PrivateNote`, `CustomerMemo`, and `ExpirationDate`. Purchase Orders, Payments, and Bill Payments support `PrivateNote`.
