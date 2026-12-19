@@ -485,13 +485,13 @@ Review the before-and-after values, then send the selected eligible IDs and `"co
 
 ### Schedule bulk updates of QBO records
 
-Use the same CSV or XLSX layout and organization access as immediate bulk updates. Each schedule runs once and takes up to 25 rows of a single entity type. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, `BillPayment`, `Customer`, `Vendor`, `Item`, and `Account`. Include `Id` and at least one editable column. Estimates support `PrivateNote`, `CustomerMemo`, and `ExpirationDate`. Purchase Orders, Payments, and Bill Payments support `PrivateNote`.
+Use the same CSV or XLSX layout and organization access as immediate bulk updates. Each schedule runs once and takes up to 25 rows of a single entity type. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, `BillPayment`, `RefundReceipt`, `VendorCredit`, `Transfer`, `Customer`, `Vendor`, `Item`, and `Account`. Include `Id` and at least one editable column. Estimates support `PrivateNote`, `CustomerMemo`, and `ExpirationDate`. Refund Receipts support `PrivateNote` and `CustomerMemo`. Purchase Orders, Payments, Bill Payments, Vendor Credits, and Transfers support `PrivateNote`. Transfer notes preserve existing `[Ref …]` import references.
 
 1. Send `POST /api/update-schedules/preview` as multipart form data with `realmId`, `entity`, `file`, and a future `scheduledAt` such as `2027-01-15T09:00:00+07:00`. Include `sheetName` for a workbook with multiple sheets. Review the time, before-and-after values, and any blocked rows.
 2. Send `POST /api/update-schedules/{jobId}/confirm` as the same user within 15 minutes and before the scheduled time. Include `realmId`, the selected eligible `ids`, and `"confirmation":"UPDATE"`. The worker uses those previewed values when the job is due.
 3. List confirmed runs with `GET /api/update-schedules/runs?realmId=<id>` and open `GET /api/update-schedules/{jobId}` for per-row outcomes. Use `DELETE /api/update-schedules/{jobId}` to cancel before the worker claims the job. Cancelled and expired runs stay in history.
 
-The worker checks access and the QuickBooks record version again at execution. Records that changed after preview are skipped. The worker also skips records that become ineligible before execution, including converted or voided Estimates and voided or processor-linked payment records. A confirmed run expires if the worker cannot claim it within 15 minutes after the scheduled time.
+The worker checks access and the QuickBooks record version again at execution. Records that changed after preview are skipped. The worker also skips records that become ineligible before execution, including converted or voided Estimates, voided or processor-linked payment records, processed refunds, applied or linked Vendor Credits, and voided Transfers. A confirmed run expires if the worker cannot claim it within 15 minutes after the scheduled time.
 
 ### Bulk update QBO customers, vendors, items, and accounts
 
