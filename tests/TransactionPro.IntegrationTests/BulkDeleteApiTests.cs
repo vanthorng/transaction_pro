@@ -22,6 +22,11 @@ public sealed class BulkDeleteApiTests
     [InlineData(BulkEntity.CreditMemo)]
     [InlineData(BulkEntity.Estimate)]
     [InlineData(BulkEntity.PurchaseOrder)]
+    [InlineData(BulkEntity.Payment)]
+    [InlineData(BulkEntity.BillPayment)]
+    [InlineData(BulkEntity.RefundReceipt)]
+    [InlineData(BulkEntity.VendorCredit)]
+    [InlineData(BulkEntity.Transfer)]
     public async Task RequiresScopedConfirmationAndOnlyDeletesUnchangedEligibleRecords(BulkEntity entity)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
@@ -56,13 +61,20 @@ public sealed class BulkDeleteApiTests
 
         var receipt = entity == BulkEntity.SalesReceipt;
         var orderDocument = entity is BulkEntity.Estimate or BulkEntity.PurchaseOrder;
-        var receiptOrOrder = receipt || orderDocument;
-        var runningState = orderDocument ? BulkActionStore.OrderDeleteRunning :
+        var payment = BulkAction.IsPayment(entity);
+        var refundCreditOrTransfer = BulkAction.IsRefundCreditOrTransfer(entity);
+        var hasLateCheck = receipt || orderDocument || payment || refundCreditOrTransfer;
+        var runningState = refundCreditOrTransfer ? BulkActionStore.TransactionDeleteRunning :
+            payment ? BulkActionStore.PaymentDeleteRunning :
+            orderDocument ? BulkActionStore.OrderDeleteRunning :
             BulkAction.IsSalesDocument(entity) ? BulkActionStore.SalesDeleteRunning : "Running";
         var historyUrl = $"/api/deletes/runs?realmId={realm}";
         string[] ids = ["1", "2", "3", "4", "5", "6", "7", "8"];
         if (receipt) ids = [..ids, "10", "11", "12"];
-        if (orderDocument) ids = [..ids, "12", "13"];
+        if (orderDocument || payment) ids = [..ids, "12", "13"];
+        if (entity == BulkEntity.Payment) ids = [..ids, "11"];
+        if (refundCreditOrTransfer) ids = [..ids, "12"];
+        if (entity is BulkEntity.RefundReceipt or BulkEntity.Transfer) ids = [..ids, "11"];
         var request = new DeletePreviewRequest(realm, entity.ToString().ToLowerInvariant(), ids);
         using var denied = await member.PostAsJsonAsync("/api/deletes/preview", request);
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
@@ -82,10 +94,21 @@ public sealed class BulkDeleteApiTests
         {
             BulkEntity.Estimate => "converted_estimate",
             BulkEntity.PurchaseOrder => "purchase_order_not_open",
+            BulkEntity.Payment => "processed_payment",
+            BulkEntity.BillPayment => "unsupported_bill_payment_method",
+            BulkEntity.RefundReceipt => "processed_refund",
+            BulkEntity.Transfer => "incomplete_transfer_accounts",
             _ => "applied_payment_or_credit"
         };
         Assert.Equal(protectedCode, Field(previewRows["4"], "code"));
         Assert.Equal("not_found", Field(previewRows["5"], "code"));
+        if (entity is BulkEntity.RefundReceipt or BulkEntity.Transfer)
+            Assert.Equal("linked_deposit", Field(previewRows["11"], "code"));
+        if (entity == BulkEntity.Transfer)
+        {
+            Assert.Equal("100", Field(previewRows["1"], "fromAccountId"));
+            Assert.Equal("101", Field(previewRows["1"], "toAccountId"));
+        }
         if (receipt)
         {
             Assert.Equal(0m, previewRows["1"].GetProperty("balance").GetDecimal());
@@ -99,13 +122,21 @@ public sealed class BulkDeleteApiTests
             Assert.Equal(entity == BulkEntity.Estimate ? "Pending" : "Open", Field(previewRows["1"], "transactionStatus"));
             Assert.Equal("incomplete_transaction", Field(previewRows["13"], "code"));
         }
+        if (payment)
+        {
+            var application = Assert.Single(previewRows["1"].GetProperty("applications").EnumerateArray());
+            Assert.Equal("101", Field(application, "documentId"));
+            Assert.Equal(100m, application.GetProperty("amount").GetDecimal());
+            Assert.Equal("incomplete_transaction", Field(previewRows["13"], "code"));
+            if (entity == BulkEntity.Payment) Assert.Equal("linked_deposit", Field(previewRows["11"], "code"));
+        }
         using var deniedHistory = await member.GetAsync(historyUrl);
         Assert.Equal(HttpStatusCode.Forbidden, deniedHistory.StatusCode);
         var pending = await owner.GetFromJsonAsync<JsonElement>(historyUrl);
         Assert.Empty(pending.GetProperty("runs").EnumerateArray());
         Assert.Empty(gateway.Attempts);
 
-        var confirm = new DeleteConfirmRequest(realm, receiptOrOrder ? ["1", "2", "6", "7", "12"] : ["1", "2", "6", "7"], "DELETE");
+        var confirm = new DeleteConfirmRequest(realm, hasLateCheck ? ["1", "2", "6", "7", "12"] : ["1", "2", "6", "7"], "DELETE");
         using var noPhrase = await owner.PostAsJsonAsync(path + "/confirm", confirm with { Confirmation = null });
         Assert.Equal(HttpStatusCode.BadRequest, noPhrase.StatusCode);
         using var blocked = await owner.PostAsJsonAsync(path + "/confirm", confirm with { Ids = ["1", "3"] });
@@ -136,12 +167,23 @@ public sealed class BulkDeleteApiTests
             await Task.Delay(250);
         }
         Assert.NotNull(results);
-        Assert.Equal(receiptOrOrder ? 5 : 4, results.Count);
+        Assert.Equal(hasLateCheck ? 5 : 4, results.Count);
         if (receipt) Assert.Equal("linked_deposit", Field(results["12"], "code"));
         if (orderDocument)
         {
             Assert.Equal("Skipped", Field(results["12"], "status"));
             Assert.Equal("linked_transaction", Field(results["12"], "code"));
+        }
+        if (payment)
+        {
+            Assert.Equal("Skipped", Field(results["12"], "status"));
+            Assert.Equal("changed_since_preview", Field(results["12"], "code"));
+        }
+        if (refundCreditOrTransfer)
+        {
+            Assert.Equal("Skipped", Field(results["12"], "status"));
+            Assert.Equal(entity == BulkEntity.VendorCredit ? "applied_payment_or_credit" : "linked_deposit",
+                Field(results["12"], "code"));
         }
         Assert.Equal("Deleted", Field(results["1"], "status"));
         Assert.Equal("changed_since_preview", Field(results["2"], "code"));
@@ -217,12 +259,29 @@ public sealed class BulkDeleteApiTests
                     BulkEntity.PurchaseOrder => id == "4" ? "Closed" : "Open",
                     _ => null
                 };
-                decimal? balance = orderDocument ? null : id == "4" ? 75m : entity == BulkEntity.SalesReceipt ? 0m : 100m;
+                var payment = BulkAction.IsPayment(entity);
+                decimal? balance = orderDocument || entity is BulkEntity.BillPayment or BulkEntity.RefundReceipt or BulkEntity.Transfer
+                    ? null : entity is BulkEntity.Payment or BulkEntity.SalesReceipt ? 0m : id == "4" ? 75m : 100m;
+                if (entity == BulkEntity.SalesReceipt && id == "4") balance = 75m;
+                if (entity == BulkEntity.VendorCredit && Changed && id == "12") balance = 75m;
+                var protection = entity switch
+                {
+                    BulkEntity.SalesReceipt => ReceiptProtection(id),
+                    BulkEntity.Payment when id == "4" => "processed_payment",
+                    BulkEntity.Payment when id == "11" => "linked_deposit",
+                    BulkEntity.BillPayment when id == "4" => "unsupported_bill_payment_method",
+                    BulkEntity.RefundReceipt when id == "4" => "processed_refund",
+                    BulkEntity.RefundReceipt or BulkEntity.Transfer when id == "11" || (Changed && id == "12") => "linked_deposit",
+                    _ => null
+                };
+                PaymentApplication[]? applications = payment ? [new(Changed && id == "12" ? "102" : "101", 100m)] : null;
                 return new DeleteTransaction(
                     id, Changed && id == "2" ? "1" : "0", "D-" + id, new DateOnly(2026, 12, 1), "Test Payee",
                     id == "13" ? null : 100m, balance, "USD", id == "3" || (orderDocument && Changed && id == "12"),
-                    entity == BulkEntity.SalesReceipt ? ReceiptProtection(id) : null,
-                    entity == BulkEntity.SalesReceipt ? "100" : null, transactionStatus);
+                    protection, entity is BulkEntity.SalesReceipt or BulkEntity.Payment or BulkEntity.RefundReceipt ? "100" : null,
+                    transactionStatus, applications,
+                    FromAccountId: entity == BulkEntity.Transfer && id != "4" ? "100" : null,
+                    ToAccountId: entity == BulkEntity.Transfer ? "101" : null);
             }).ToArray());
 
         private string? ReceiptProtection(string id) => id switch

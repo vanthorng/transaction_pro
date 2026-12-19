@@ -35,6 +35,8 @@ public sealed class IntuitSignInTests
         using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
         { AllowAutoRedirect = false, BaseAddress = new Uri("https://api.example.test") });
 
+        string? callbackPath = null;
+        string? browserCookie = null;
         async Task<HttpResponseMessage> CallbackAsync(string? fault)
         {
             using var start = await client.GetAsync("/api/auth/intuit/start");
@@ -42,7 +44,9 @@ public sealed class IntuitSignInTests
             var query = QueryHelpers.ParseQuery(start.Headers.Location!.Query);
             provider.Nonce = query["nonce"].ToString();
             provider.Fault = fault;
-            return await client.GetAsync($"/api/auth/intuit/callback?state={query["state"]}&code=provider-code");
+            callbackPath = $"/api/auth/intuit/callback?state={query["state"]}&code=provider-code";
+            browserCookie = start.Headers.GetValues("Set-Cookie").Single().Split(';', 2)[0];
+            return await client.GetAsync(callbackPath);
         }
 
         foreach (var fault in new[] { "nonce", "issuer", "audience", "expiry", "signature" })
@@ -52,6 +56,13 @@ public sealed class IntuitSignInTests
         }
         using var callback = await CallbackAsync(null);
         Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
+        using var isolatedBrowser = factory.CreateClient(new WebApplicationFactoryClientOptions
+        { AllowAutoRedirect = false, HandleCookies = false, BaseAddress = client.BaseAddress! });
+        using var replayRequest = new HttpRequestMessage(HttpMethod.Get, callbackPath);
+        replayRequest.Headers.Add("Cookie", browserCookie);
+        using var stateReplay = await isolatedBrowser.SendAsync(replayRequest);
+        Assert.Equal(HttpStatusCode.BadRequest, stateReplay.StatusCode);
+        Assert.Contains("invalid_signin_state", await stateReplay.Content.ReadAsStringAsync());
         Assert.Equal("app.example.test", callback.Headers.Location!.Host);
         Assert.Empty(callback.Headers.Location.Query);
         var code = QueryHelpers.ParseQuery(callback.Headers.Location.Fragment.TrimStart('#'))["code"].ToString();
@@ -70,6 +81,15 @@ public sealed class IntuitSignInTests
         var refreshToken = document.RootElement.GetProperty("refreshToken").GetString();
         using var refreshed = await client.PostAsJsonAsync("/api/auth/intuit/refresh", new { refreshToken });
         refreshed.EnsureSuccessStatusCode();
+
+        provider.Subject = "different-intuit-subject";
+        using var collision = await CallbackAsync(null);
+        Assert.Equal(HttpStatusCode.Conflict, collision.StatusCode);
+        Assert.Contains("intuit_account_conflict", await collision.Content.ReadAsStringAsync());
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+        Assert.Single(await db.Users.ToListAsync());
+        Assert.Equal("intuit-test-user", await db.UserLogins.Select(login => login.ProviderKey).SingleAsync());
     }
 
     private sealed class IntuitProvider : HttpMessageHandler
@@ -129,7 +149,8 @@ public sealed class IntuitSignInTests
             .UseSetting("IntuitSignIn:RedirectUri", "https://api.example.test/api/auth/intuit/callback")
             .UseSetting("IntuitSignIn:ClientSubscriptionUrl", "https://app.example.test/subscriptions")
             .UseSetting("IntuitSignIn:DiscoveryUrl", "https://developer.api.intuit.com/.well-known/openid_sandbox_configuration"));
-        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        { AllowAutoRedirect = false, BaseAddress = new Uri("https://api.example.test") });
         using var response = await client.GetAsync("/api/auth/intuit/start");
         Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
         var location = response.Headers.Location!.ToString();
@@ -140,6 +161,15 @@ public sealed class IntuitSignInTests
         Assert.Contains("redirect_uri=https://api.example.test/api/auth/intuit/callback", decoded);
         Assert.Contains("state=", decoded);
         Assert.Contains("nonce=", decoded);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            await db.IntuitSignInStates.ExecuteUpdateAsync(x => x.SetProperty(s => s.ExpiresAt, DateTimeOffset.UtcNow.AddMinutes(-1)));
+        }
+        var state = QueryHelpers.ParseQuery(response.Headers.Location!.Query)["state"].ToString();
+        using var expired = await client.GetAsync($"/api/auth/intuit/callback?state={state}&code=unused");
+        Assert.Equal(HttpStatusCode.BadRequest, expired.StatusCode);
+        Assert.Contains("invalid_signin_state", await expired.Content.ReadAsStringAsync());
         using var callback = await client.GetAsync("/api/auth/intuit/callback?state=unknown&code=unused");
         Assert.Equal(HttpStatusCode.BadRequest, callback.StatusCode);
         using var exchange = await client.PostAsync("/api/auth/intuit/exchange",
@@ -147,8 +177,11 @@ public sealed class IntuitSignInTests
         Assert.Equal(HttpStatusCode.BadRequest, exchange.StatusCode);
     }
 
-    [Fact]
-    public async Task RejectsUnconfiguredRedirect()
+    [Theory]
+    [InlineData("")]
+    [InlineData("http://app.example.test/subscriptions")]
+    [InlineData("https://app.example.test/subscriptions?returnTo=https://elsewhere.example.test")]
+    public async Task MissingOrUnsafeClientUrlDisablesOnlySignIn(string clientUrl)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
@@ -156,11 +189,19 @@ public sealed class IntuitSignInTests
             .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
             .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32]))
             .UseSetting("IntuitSignIn:ClientId", "intuit-client")
-            .UseSetting("IntuitSignIn:ClientSecret", "intuit-secret"));
+            .UseSetting("IntuitSignIn:ClientSecret", "intuit-secret")
+            .UseSetting("IntuitSignIn:RedirectUri", "https://api.example.test/api/auth/intuit/callback")
+            .UseSetting("IntuitSignIn:DiscoveryUrl", "https://provider.example.test/discovery")
+            .UseSetting("IntuitSignIn:ClientSubscriptionUrl", clientUrl));
         using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        using var health = await client.GetAsync("/health");
+        Assert.Equal(HttpStatusCode.OK, health.StatusCode);
         using var response = await client.GetAsync("/api/auth/intuit/start");
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         Assert.Contains("intuit_signin_unavailable", await response.Content.ReadAsStringAsync());
+        using var callback = await client.GetAsync("/api/auth/intuit/callback?state=unused&code=unused");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, callback.StatusCode);
+        Assert.Null(callback.Headers.Location);
         foreach (var path in new[] { "/api/auth/register", "/api/auth/login", "/api/auth/forgotPassword", "/api/auth/intuit/link" })
         {
             using var retired = await client.PostAsJsonAsync(path, new { email = "person@example.test", password = "Sample-password-112!" });

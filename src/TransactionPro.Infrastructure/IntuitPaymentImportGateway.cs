@@ -101,10 +101,8 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
                     string.Equals(bill.DocNumber, payment.RefNumber, StringComparison.OrdinalIgnoreCase),
                 _ => false
             };
-            var targetType = entity == PaymentImportEntity.Payment ? "Invoice" : "Bill";
             if (!detailsMatch || created?.Id is not { Length: > 0 } id ||
-                created.Line is not [{ AmountSpecified: true, Amount: var amount, LinkedTxn: [{ TxnId: var target, TxnType: var type }] }] ||
-                amount != payment.Amount || target != payment.DocumentId || !string.Equals(type, targetType, StringComparison.OrdinalIgnoreCase))
+                !MatchesPaymentAllocations(created.Line, entity, payment))
                 throw new InvalidOperationException("QuickBooks did not confirm the requested payment and application.");
             return id;
         }
@@ -112,6 +110,23 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
         {
             throw new QboRejectedException("QuickBooks rejected the payment record. Review the payment and target document.", ex);
         }
+    }
+
+    internal static bool MatchesPaymentAllocations(Line[]? lines, PaymentImportEntity entity, PreparedPayment payment)
+    {
+        var allocations = payment.GetAllocations();
+        if (lines is null || lines.Length != allocations.Count) return false;
+
+        var expectedType = entity == PaymentImportEntity.Payment ? "Invoice" : "Bill";
+        var expected = allocations.ToDictionary(line => line.DocumentId, line => line.Amount);
+        foreach (var line in lines)
+        {
+            if (!line.AmountSpecified || line.LinkedTxn is not [{ TxnId: { } id, TxnType: var type }] ||
+                !string.Equals(type, expectedType, StringComparison.OrdinalIgnoreCase) ||
+                !expected.Remove(id, out var amount) || line.Amount != amount)
+                return false;
+        }
+        return expected.Count == 0;
     }
 
     internal static Transaction BuildRecordedPayment(PaymentImportEntity entity, PreparedPayment payment)
@@ -147,14 +162,11 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
         request.TxnDate = payment.Date.ToDateTime(TimeOnly.MinValue);
         request.TxnDateSpecified = true;
         request.PrivateNote = payment.PrivateNote.Length == 0 ? null : payment.PrivateNote;
-        request.Line =
-        [
-            new Line
-            {
-                Amount = payment.Amount, AmountSpecified = true,
-                LinkedTxn = [new LinkedTxn { TxnId = payment.DocumentId, TxnType = receipt ? "Invoice" : "Bill" }]
-            }
-        ];
+        request.Line = payment.GetAllocations().Select(line => new Line
+        {
+            Amount = line.Amount, AmountSpecified = true,
+            LinkedTxn = [new LinkedTxn { TxnId = line.DocumentId, TxnType = receipt ? "Invoice" : "Bill" }]
+        }).ToArray();
         return request;
     }
 }

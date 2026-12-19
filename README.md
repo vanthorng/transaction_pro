@@ -50,13 +50,23 @@ An owner or admin creates an invitation at POST /api/organizations/{id}/invitati
 
 The interactive page is an API testing tool. It does not automatically choose invoices or submit them after preview.
 
+### Download sample files from Scalar
+
+In Scalar, open **Sample downloads**, select **Bearer**, and enter your API access token. Run **List original workbooks, import templates, and export samples** (`GET /api/samples`), then use the download operation for the record and region you want. You can do this before creating an organization or connecting QuickBooks.
+
+- **Original workbooks** (`/api/samples/originals/{region}`) use `us` or `non-us`. These are the complete supplied workbooks. Some worksheets cover records with no current import route.
+- **XLSX import templates** (`/api/samples/imports/{entity}/{region}`) use the record and region shown in the catalog. Use `any` for records with a shared template. Replace example names, references, account IDs, and other company-specific values before uploading. Each template has one worksheet, so leave `sheetName` blank when you preview it.
+- **CSV export samples** (`/api/samples/exports/{entity}`) show the default columns and example values for each supported export.
+
+To enable the original downloads in Docker, place `Transaction_Pro_Importer_Online_Sample_Import_Files_-_US_Version.xlsx` and `Transaction_Pro_Importer_Online_Sample_Import_Files_-_Non-US_Version.xlsx` in `.samples/originals/` at the repository root. Compose mounts this directory read-only. To use a different directory under `.samples/` or outside the repository, set `SAMPLE_ORIGINALS_DIR` in `.env`. For host runs, set `Samples__OriginalsDirectory` to the full directory path. The catalog marks missing originals as unavailable.
+
 ### Current capability matrix
 
 | Operation | Supported now |
 | --- | --- |
-| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
-| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Customer, Vendor, Item, and Account CSV with selected fields. All six transaction types support transaction date filters. |
-| Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, and Purchase Order by QuickBooks ID, with preview, confirmation, and run history. |
+| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, Credit Card Credit, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
+| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, and Credit Card Credit CSV with transaction date filters. Customer, Vendor, Item, Account, Class, Location, Employee, and Term CSV with selected fields. |
+| Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Refund Receipt, Vendor Credit, and Transfer by QuickBooks ID, with preview, confirmation, and run history. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
 | Schedule | One-time, daily, weekly, and monthly exports and imports, with pause/resume and import run history. |
@@ -119,17 +129,43 @@ Send this request to `POST /api/exports/preview` to check the first 25 rows, the
 
 The optional `from` and `to` bounds are inclusive and apply to `TxnDate`. Supply either date on its own for an open-ended range or omit both for all dates. Download the results from `GET /api/exports/{jobId}/download`. [Intuit query filters](https://static.developer.intuit.com/output_html/qbo/docs/learn/explore-the-quickbooks-online-api/data-queries.html)
 
+### Export QBO payments and bill payments
+
+Use `GET /api/exports/capabilities/Payment` or `GET /api/exports/capabilities/BillPayment` to discover available columns. Each CSV has one row per QuickBooks record. Payment columns include `PaymentRefNum`, `CustomerId`, `TotalAmt`, and `UnappliedAmt`. Bill Payment columns include `DocNumber`, `VendorId`, `PayType`, and the applicable funding account ID.
+
+Send the same body to `POST /api/exports/preview` and `POST /api/exports` with your bearer token and `X-Organization-Id` header.
+
+```json
+{
+  "realmId": "<connected QBO company ID>",
+  "entity": "Payment",
+  "fields": ["Id", "PaymentRefNum", "TxnDate", "CustomerId", "TotalAmt", "UnappliedAmt"],
+  "from": "2026-12-01",
+  "to": "2026-12-31"
+}
+```
+
+Either date bound is optional. Inclusive filters use the QuickBooks transaction date. Download the CSV with `GET /api/exports/{jobId}/download`. [Intuit Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Payment) · [Intuit Bill Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment)
+
+### Export journal entries, deposits, refunds, vendor credits, and transfers
+
+Use `JournalEntry`, `Deposit`, `RefundReceipt`, `VendorCredit`, or `Transfer` with the existing export endpoints. Each CSV has one row per QuickBooks transaction. Date bounds are optional and inclusive. Use `GET /api/exports/capabilities/{entity}` for the complete column list.
+
+Transfer exports include `FromAccountId`, `ToAccountId`, and `Amount`. For `Deposit`, `DepositToAccountId` is the destination account. For `RefundReceipt`, QuickBooks uses the same field for the account funding the refund. [Intuit Transfer fields](https://static.developer.intuit.com/sdkdocs/qbv3doc/ippdotnetdevkitv3/html/b57696e0-31c9-6adb-bc91-4253163ffaed.htm) · [Intuit Deposit API](https://developer.intuit.com/docs/api/accounting/deposit) · [Intuit Refund Receipt API](https://developer.intuit.com/docs/api/accounting/refundreceipt)
+
+Use `Class`, `Department` (Location), `Employee`, or `Term` to export reference lists. Classes and locations include their parent ID and fully qualified name. Employee exports contain the record ID, display name, and QuickBooks active flag. Terms include the due-day field for the type of term that QuickBooks returns.
+
 ### Schedule QBO transaction exports
 
-Create a schedule with `POST /api/schedules` using your bearer token and `X-Organization-Id` header. Set `entity` to `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, or `PurchaseOrder`. Choose `OneTime`, `Daily`, `Weekly`, or `Monthly`, and supply a timezone and the first run time.
+Create a schedule with `POST /api/schedules` using your bearer token and `X-Organization-Id` header. Choose an entity from `GET /api/exports/capabilities`, set the frequency to `OneTime`, `Daily`, `Weekly`, or `Monthly`, and supply a timezone and the first run time. For date bounds or a rolling lookback, choose an entity whose capabilities show `supportsTransactionDate`.
 
 Use inclusive `from` and `to` transaction dates for a fixed range. Either bound can be omitted. For a rolling range, supply `lookbackDays` from 1 to 365 and omit both fixed dates. The range ends on the scheduled date in the schedule's timezone and starts that many days earlier.
 
 ```json
 {
   "realmId": "<connected QBO company ID>",
-  "entity": "Estimate",
-  "fields": ["DocNumber", "TxnDate", "CustomerId", "ExpirationDate", "TotalAmt"],
+  "entity": "BillPayment",
+  "fields": ["DocNumber", "TxnDate", "VendorId", "PayType", "TotalAmt"],
   "from": "2026-12-01",
   "to": "2026-12-31",
   "frequency": "OneTime",
@@ -138,7 +174,7 @@ Use inclusive `from` and `to` transaction dates for a fixed range. Either bound 
 }
 ```
 
-For Purchase Orders, use `PurchaseOrder` and select fields such as `VendorId`, `POStatus`, and `TotalAmt`. Use the entity's export capabilities endpoint to see all fields.
+For received payments, use `Payment` and select fields such as `PaymentRefNum`, `CustomerId`, and `UnappliedAmt`. Use `GET /api/exports/capabilities/{entity}` for all available fields.
 
 Use `GET /api/schedules/{scheduleId}/runs` for history. Each entry shows the effective date range, status, and job link. A completed run includes a `downloadUrl` while its CSV is available. Use `limit` and the returned `nextBefore` cursor to page through runs. CSVs remain available for seven days and run metadata for 90 days.
 
@@ -244,6 +280,7 @@ Use `POST /api/imports/payments/preview` for payments received against invoices 
 ```csv
 RefNumber,InvoiceId,CustomerId,AccountId,TxnDate,Amount,PrivateNote
 REC-104,1042,27,35,2026-12-14,25.50,Payment received
+REC-104,1043,,,,14.50,
 ```
 
 ```csv
@@ -252,39 +289,104 @@ CHK-204,3051,48,42,2026-12-14,80.00,Check already issued
 ```
 
 - Use QuickBooks IDs from the matching exports. For Payments, `AccountId` selects an active bank or Undeposited Funds account. For Bill Payments it selects an active bank account, and the importer uses the bill's A/P account.
-- Use one row per reference and per invoice or bill. An amount can cover all or part of the open balance. Enter a positive amount with up to two decimal places. Use `YYYY-MM-DD` or an XLSX date cell for `TxnDate`.
+- For customer Payments, use one row per invoice allocation. Rows with the same case-insensitive `RefNumber` become one Payment. Enter the customer, receiving account, date, and optional note once, or repeat the same values. Preview shows each allocation, its open balance and source row, and the payment total in `amount`. A Bill Payment uses one row per reference and per bill.
+- Each invoice or bill can appear once per file. Allocate all or part of its open balance with a positive amount and up to two decimal places. Use `YYYY-MM-DD` or an XLSX date cell for `TxnDate`. Download the two-invoice XLSX example in Scalar under **Sample downloads**, or at `/api/samples/imports/Payment/any`.
 - QuickBooks duplicate checks use the customer's Payment references or the Bill Payment document number. This API also reserves each submitted reference for its company and payment type.
 - Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/payments/{jobId}/submit` or `POST /api/imports/bill-payments/{jobId}/submit`. Follow the returned job URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>`.
-- The worker rechecks the open document and account before writing. Create a new preview if the balance or version changes. For `NeedsReview`, compare the reference and application in QuickBooks before submitting another payment for that document.
+- Submission reserves the target invoices while the payment is active. The worker rechecks every invoice and the receiving account before writing. Create a new preview if a balance or version changes. For `NeedsReview`, compare the reference and applications in QuickBooks before submitting another payment. When a worker is interrupted during a customer payment write, the affected invoices stay reserved for reconciliation.
 
 These endpoints enter accounting records for payments already made. Customer Payment requests explicitly disable processing. Bill Payments record a check without queuing it for printing.
+
+### Import QBO journal entries and deposits
+
+Use `POST /api/imports/journal-entries/preview` or `POST /api/imports/deposits/preview` with multipart `realmId`, a CSV or XLSX `file`, and optional `sheetName`. Each file accepts up to 100 lines and 10 MB for a single-currency QuickBooks company. Use the QuickBooks account IDs and amounts with up to two decimal places. Rows with the same `RefNumber` form one transaction. Enter header values once per reference or repeat the same values on each line. Use `YYYY-MM-DD` or an XLSX date cell for `TxnDate`.
+
+**Journal Entries** require positive debit and credit lines with equal totals. Use `EntityType` and `EntityId` for the customer on A/R lines and the vendor on A/P lines. `PrivateNote` and line `Description` are optional. [Intuit Journal Entry API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/journalentry)
+
+```csv
+RefNumber,TxnDate,AccountId,PostingType,Amount,Description
+JE-1042,2026-12-14,51,Debit,120.00,December expense
+JE-1042,,62,Credit,120.00,December offset
+```
+
+**Direct deposits** use positive lines, an active bank destination, and active source accounts that differ from the destination. Direct lines exclude Undeposited Funds, A/R, and A/P. The worker uses the import reference at the start of the QuickBooks memo to detect an earlier deposit with the same reference and date. `PrivateNote` and line `Description` are optional. [Intuit Deposit API](https://developer.intuit.com/docs/api/accounting/deposit)
+
+```csv
+RefNumber,TxnDate,DepositToAccountId,AccountId,Amount,PrivateNote
+DP-1042,2026-12-14,35,74,120.00,December cash receipt
+DP-1042,,,75,45.00,
+```
+
+**Linked bank deposits** group existing QuickBooks Payments and Sales Receipts that are in Undeposited Funds. Use one row per source transaction and its full positive QuickBooks amount. Enter the QuickBooks record ID in `LinkedTxnId`, and use `Payment` or `SalesReceipt` in `LinkedTxnType`. The deposit date must be on or after both source dates. Use a linked-only file and omit `AccountId` and `Description`.
+
+```csv
+RefNumber,TxnDate,DepositToAccountId,LinkedTxnType,LinkedTxnId,Amount,PrivateNote
+DP-1043,2026-12-14,35,Payment,310,75.00,December bank deposit
+DP-1043,,,SalesReceipt,311,25.00,
+```
+
+In Scalar, download the **LinkedDeposit** template from **Sample downloads**, or use `GET /api/samples/imports/LinkedDeposit/any`. Submit through **Deposit imports**. Linked files use manual submission. To detect deposits created outside the importer, both preview and the worker check QuickBooks deposit history. If more than 50,000 deposits must be scanned, validation stops before writing. A source reserved by a successful or uncertain import stays reserved. If a deposit is marked `NeedsReview`, check the QuickBooks deposit and its links before acting on the source transactions. [Intuit linked transaction guide](https://static.developer.intuit.com/output_html/qbo/docs/workflows/manage-linked-transactions.html)
+
+Preview returns transaction totals, source rows, and validation issues. Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/journal-entries/{jobId}/submit` or `POST /api/imports/deposits/{jobId}/submit`. The worker checks active references and duplicates again before writing. Follow the returned job URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>` for outcomes.
+
+### Import recorded refunds, vendor credits, and transfers
+
+Send a multipart `file` and `realmId` to these preview endpoints. For XLSX files with multiple worksheets, include `sheetName`. Set `region` to `US` or `NonUS` for Refund Receipts and Vendor Credits. Download an XLSX layout from `/api/samples/imports/{entity}/{region}`, using `any` as the Transfer template region.
+
+| Entity | Preview endpoint | Required fields |
+| --- | --- | --- |
+| `RefundReceipt` | `POST /api/imports/refund-receipts/preview` | `RefNumber`, `Customer`, `TxnDate`, `LineItem`, `DepositToAccount`, `PaymentRefNumber`, and `LineAmount` or quantity and unit price |
+| `VendorCredit` | `POST /api/imports/vendor-credits/preview` | `RefNumber`, `Vendor`, `TxnDate`, and an expense or item line with a positive amount |
+| `Transfer` | `POST /api/imports/transfers/preview` | `RefNumber`, `TxnDate`, `FromAccountId`, `ToAccountId`, `Amount` |
+
+- **Refund Receipt** records a refund already issued. Supply the active Bank or Other Current Asset account name as `DepositToAccount` and the original refund reference as `PaymentRefNumber`. The request records item lines and omits payment processing, email, and print instructions. [Intuit Refund Receipt API](https://developer.intuit.com/docs/api/accounting/refundreceipt)
+- **Vendor Credit** records a standalone credit. Use `ExpenseAccount` with `ExpenseAmount`, or `LineItem` with `LineAmount` or `LineQty` and `LineUnitPrice`. You can also name an A/P account through `APAccount`. The request leaves bill links empty. [Intuit Vendor Credit API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/VendorCredit)
+- **Transfer** records an existing movement between two distinct active bank accounts. Use one row per transfer and numeric QuickBooks account IDs. The importer includes the unique `RefNumber` in the QuickBooks memo and checks for the same reference and date before writing. [Intuit Transfer fields](https://static.developer.intuit.com/sdkdocs/qbv3doc/ippdotnetdevkitv3/html/b57696e0-31c9-6adb-bc91-4253163ffaed.htm)
+
+All three imports require a single-currency company and accept `PrivateNote`. Refund Receipts and Vendor Credits also require custom transaction numbers for the corresponding sales or purchase settings. Group their lines by `RefNumber`. The preview reports populated unsupported fields, including links, currency overrides, and payment instructions. Transfers accept up to 100 rows. Refund Receipts and Vendor Credits accept up to 5,000 rows and 500 documents. The file limit is 10 MB.
+
+After preview, post `realmId`, `previewVersion`, and the selected `refNumbers` to `/api/imports/{entity-path}/{jobId}/submit`, using the same path segment as the preview. Review the import status and CSV results through the shared `/api/imports/{jobId}` and `/api/imports/{jobId}/results.csv` endpoints with `realmId` in the query. Resolve `NeedsReview` in QuickBooks first if the write outcome is uncertain.
+
+### Import and export recorded expenses and credit card credits
+
+1. In Scalar, open **Expense imports** or **Credit Card Credit imports**. Send a CSV or XLSX file to `POST /api/imports/expenses/preview` or `POST /api/imports/credit-card-credits/preview`. Include `realmId`, `file`, and optionally `sheetName`. Use your bearer token and `X-Organization-Id`.
+2. Review the funding account, charge or credit direction, expense category, amounts, and row issues. Submit selected references to `POST /api/imports/<route>/{jobId}/submit` with `realmId`, `previewVersion`, and `refNumbers`. Use the returned status URL and the standard import results CSV.
+3. To export, use `Expense` or `CreditCardCredit` with `POST /api/exports`. You can select columns and pass inclusive `from` and `to` transaction dates. Download the CSV from the completed export job. Each export scans at most 50,000 Purchase records in the selected date range.
+
+Both import templates use `RefNumber`, `TxnDate` (YYYY-MM-DD or an XLSX date cell), `PaymentAccountId`, `ExpenseAccountId`, and positive `Amount` values. Rows sharing a reference form one transaction. Repeat or leave shared fields blank after the first row. Expenses also require `PaymentType` (`Cash`, `Check`, or `CreditCard`). Use a bank account for cash and checks, or a credit card account for card expenses and credits. `VendorId`, `Description`, and `PrivateNote` are optional.
+
+This import handles up to 100 account-based lines per file in a single-currency company. Use it for recorded amounts without separate tax codes. QuickBooks stores the import reference in the transaction's private note. Scalar's **Sample downloads** has XLSX templates at `/api/samples/imports/Expense/any` and `/api/samples/imports/CreditCardCredit/any` and CSV export examples at `/api/samples/exports/Expense` and `/api/samples/exports/CreditCardCredit`.
 
 ### Bulk delete QBO transactions
 
 An organization owner or admin with an active trial can delete up to 25 records of a single type in one job. Deletion is permanent. Use the QuickBooks `Id` column from the matching export. QuickBooks transaction IDs are strings in these requests.
 
-1. Send `POST /api/deletes/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"Estimate","ids":["1042","1043"]}`. Use `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, or `PurchaseOrder` as the entity. Preview reads QuickBooks and shows each document number, date, payee, totals, and eligibility. Estimates and Purchase Orders also show their QuickBooks transaction status when available.
+1. Send `POST /api/deletes/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"Transfer","ids":["1042","1043"]}`. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, `BillPayment`, `RefundReceipt`, `VendorCredit`, and `Transfer`. Preview reads QuickBooks and shows each document number, date, payee, totals, and eligibility when available. Estimates and Purchase Orders also show their QuickBooks transaction status.
 2. Within 15 minutes, send `POST /api/deletes/{jobId}/confirm` as the same user with the realm and exact eligible IDs you wish to delete. For example, use `{"realmId":"<id>","ids":["1042"],"confirmation":"DELETE"}`. Repeating the same selection returns the existing job. A different selection requires a new preview once the job is confirmed.
 3. Poll the `Location` URL or call `GET /api/deletes/{jobId}`. The worker verifies access and checks each selected record again before deleting it. A changed or newly linked record is skipped. Results include `Deleted`, `Skipped`, `Rejected`, and `NeedsReview`. A job marked `Completed` can have a mix of outcomes. For `NeedsReview`, verify the record directly in QuickBooks before considering another job. An interrupted job never resumes automatically.
 
 4. Use `GET /api/deletes/runs?realmId=<id>` for confirmed run history. Follow each run's `detailsUrl` for per-record results. Use `limit` and `offset` to paginate.
 
-Linked transactions, missing records, incomplete QuickBooks data, and applied payments or credits block a row. Sales Receipt deletion also checks for card-payment data and bank deposit links in QuickBooks. Credit Memos must still show the full amount available. [Intuit delete operations](https://static.developer.intuit.com/output_html/qbo/docs/learn/explore-the-quickbooks-online-api.html) · [Intuit deposit links](https://developer.intuit.com/docs/api/accounting/deposit)
+For invoices, bills, sales receipts, credit memos, estimates, and purchase orders, linked transactions or existing payment or credit applications can block a row. Missing records and incomplete QuickBooks data also block a row. Sales Receipt deletion also checks for card-payment data and bank deposit links in QuickBooks. Credit Memos must still show the full amount available. [Intuit delete operations](https://static.developer.intuit.com/output_html/qbo/docs/learn/explore-the-quickbooks-online-api.html) · [Intuit deposit links](https://developer.intuit.com/docs/api/accounting/deposit)
 
 Converted Estimates are blocked. Purchase Orders must be open in QuickBooks. Both types are blocked when QuickBooks shows a link at the document or line level. The worker rechecks eligibility and uses the QuickBooks version captured at preview to prevent deletion after an edit. [Intuit linked transactions](https://static.developer.intuit.com/output_html/qbo/docs/workflows/manage-linked-transactions.html) · [Purchase Order status](https://quickbooks.intuit.com/learn-support/en-us/help-article/purchase-orders/add-purchase-orders-expenses-bills-checks-online/L9pRK49uC_US_en_US)
+
+Payment previews show the invoice IDs and applied amounts. Bill Payment previews show the bill IDs and applied amounts for recorded checks. Review those applications before confirming because permanently deleting the payment record removes its application from the linked invoice or bill. The worker skips records whose version or applications changed. The API blocks Payments with processing or card details or linked deposits, Bill Payments other than recorded checks, and credit or journal applications. [Intuit Payment deletion](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Payment) · [Intuit Bill Payment deletion](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment)
+
+Refund Receipt previews show the funding account ID and block card-processed refunds and deposit links. Vendor Credits must still have their full balance available. Transfer previews show the source and destination account IDs and block transfers linked to deposits. All three block linked or voided transactions. [Intuit Refund Receipt deletion](https://developer.intuit.com/docs/api/accounting/refundreceipt) · [Intuit Vendor Credit deletion](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/VendorCredit) · [Intuit deposit links](https://developer.intuit.com/docs/api/accounting/deposit)
 
 The API records who confirmed each job. Unconfirmed previews are cleaned up one day after their confirmation window closes. Confirmed job results are retained in PostgreSQL.
 
 ### Schedule bulk deletion of QBO transactions
 
-An organization owner or admin with an active trial can schedule one permanent deletion of up to 25 records of a single type. Use `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, or `PurchaseOrder`, and take the QuickBooks `Id` values from the matching export. Each scheduled deletion requires its own preview and confirmation. Linked documents, converted Estimates, and Purchase Orders that aren’t open are blocked.
+An organization owner or admin with an active trial can schedule one permanent deletion of up to 25 records of a single type. Use `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, `BillPayment`, `RefundReceipt`, `VendorCredit`, or `Transfer`, and take the QuickBooks `Id` values from the matching export. Each scheduled deletion requires its own preview and confirmation.
 
-1. Send `POST /api/delete-schedules/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"PurchaseOrder","ids":["1042","1043"],"scheduledAt":"2027-01-15T09:00:00+07:00"}`. Use a future date and include its UTC offset. Review the returned time and eligible records.
+1. Send `POST /api/delete-schedules/preview` with your bearer token and `X-Organization-Id`. For example, use `{"realmId":"<id>","entity":"Transfer","ids":["1042","1043"],"scheduledAt":"2027-01-15T09:00:00+07:00"}`. Use a future date and include its UTC offset. Review the returned time and eligible records.
 2. Send `POST /api/delete-schedules/{jobId}/confirm` as the same user before the scheduled time and within 15 minutes of preview. Use `{"realmId":"<id>","ids":["1042"],"confirmation":"DELETE"}` to approve that exact selection. The job remains `Scheduled` until the worker claims it at or after the confirmed time.
 3. Read `GET /api/delete-schedules/runs?realmId=<id>` for confirmed run history. Follow each run's `detailsUrl` or call `GET /api/delete-schedules/{jobId}` for per-record outcomes. History accepts `limit` and `offset` and returns `nextOffset` when more runs are available.
 4. To cancel a confirmed job before it starts, send `DELETE /api/delete-schedules/{jobId}`. The run and its `Cancelled` result remain in history.
 
-The worker rechecks membership, trial, company connection, QuickBooks eligibility, and the version from preview before each deletion. It skips changed records, Sales Receipts with card-payment data or deposit links, and Credit Memos with applied credit. A job expires if it cannot start within 15 minutes of its scheduled time. Uncertain writes are marked `NeedsReview` and require checking QuickBooks. Interrupted runs are not replayed automatically.
+The worker rechecks membership, trial, company connection, QuickBooks eligibility, and the version from preview before each deletion. It skips changed records, Sales Receipts with card-payment data or deposit links, and Credit Memos with applied credit. Payment previews show their invoice or bill applications. The worker skips payments with changed applications and applies the same protections as immediate deletion, including the check-only restriction for Bill Payments. Processed Refund Receipts, applied Vendor Credits, and Transfers linked to deposits are also blocked. A job expires if it cannot start within 15 minutes of its scheduled time. Uncertain writes are marked `NeedsReview` and require checking QuickBooks. Interrupted runs are not replayed automatically.
 
 ### Bulk deactivate QBO customers, vendors, items, and accounts
 
@@ -376,15 +478,42 @@ Id,ExpirationDate,CustomerMemo
 
 Preview shows the old and new values and source row numbers. Within 15 minutes, send `POST /api/updates/{jobId}/confirm` with the same `realmId`, selected eligible `ids`, and `"confirmation":"UPDATE"`. Read `GET /api/updates/runs?realmId=<id>` and follow each run's `detailsUrl` for results. The worker skips records changed since preview and records uncertain writes as `NeedsReview`.
 
+### Bulk update QBO payments and bill payments
+
+Send multipart `realmId`, `entity` (`Payment` or `BillPayment`), and a CSV or XLSX `file` to `POST /api/updates/preview`. Use an organization owner or admin session with an active trial and company access. Include `sheetName` to select a worksheet from an XLSX file.
+
+```csv
+Id,PrivateNote
+1042,Reviewed during month-end close
+```
+
+Each upload takes up to 25 unique QuickBooks IDs and supports editing the private note of a recorded payment. Blank notes keep the current value. Notes can contain up to 4,000 characters. Preview shows the source row and before-and-after values, and blocks voided or processor-linked records. The worker sends the approved private note and record version using a sparse update. [Intuit sparse update guidance](https://github.com/intuit/quickbooks-online-mcp-server#updates-and-deletes)
+
+Within 15 minutes, send `POST /api/updates/{jobId}/confirm` with the same `realmId`, selected eligible `ids`, and `"confirmation":"UPDATE"`. View confirmed runs at `GET /api/updates/runs?realmId=<id>` and follow each run's `detailsUrl` for per-row outcomes. The worker rechecks eligibility and skips records changed since preview. Check QuickBooks for any row marked `NeedsReview` before retrying.
+
+### Bulk update QBO refund receipts, vendor credits, and transfers
+
+Send multipart `realmId`, `entity`, and a CSV or XLSX `file` to `POST /api/updates/preview`. Include `sheetName` when selecting a worksheet. Each upload accepts up to 25 unique QuickBooks IDs of one entity type. Blank cells keep the current value.
+
+| Entity | Columns besides `Id` |
+| --- | --- |
+| `RefundReceipt` | `PrivateNote`, `CustomerMemo` |
+| `VendorCredit` | `PrivateNote` |
+| `Transfer` | `PrivateNote` |
+
+Preview blocks processed refunds, voided records, and vendor credits that are applied, linked, or missing details needed for a full update. Transfer notes retain any existing `[Ref …]` import reference. For a vendor credit, the worker reads the full record again, verifies the previewed version, and submits it with the approved note. [Intuit Vendor Credit API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/VendorCredit)
+
+Review the before-and-after values, then send the selected eligible IDs and `"confirmation":"UPDATE"` to `POST /api/updates/{jobId}/confirm` within 15 minutes. The worker skips records that changed since preview. View results at `GET /api/updates/{jobId}` and confirmed run history at `GET /api/updates/runs?realmId=<id>`.
+
 ### Schedule bulk updates of QBO records
 
-Use the same CSV or XLSX layout and organization access as immediate bulk updates. Each schedule runs once and takes up to 25 rows of a single entity type. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Customer`, `Vendor`, `Item`, and `Account`. Include `Id` and at least one editable column. Estimates support `PrivateNote`, `CustomerMemo`, and `ExpirationDate`. Purchase Orders support `PrivateNote`.
+Use the same CSV or XLSX layout and organization access as immediate bulk updates. Each schedule runs once and takes up to 25 rows of a single entity type. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, `BillPayment`, `RefundReceipt`, `VendorCredit`, `Transfer`, `Customer`, `Vendor`, `Item`, and `Account`. Include `Id` and at least one editable column. Estimates support `PrivateNote`, `CustomerMemo`, and `ExpirationDate`. Refund Receipts support `PrivateNote` and `CustomerMemo`. Purchase Orders, Payments, Bill Payments, Vendor Credits, and Transfers support `PrivateNote`. Transfer notes preserve existing `[Ref …]` import references.
 
 1. Send `POST /api/update-schedules/preview` as multipart form data with `realmId`, `entity`, `file`, and a future `scheduledAt` such as `2027-01-15T09:00:00+07:00`. Include `sheetName` for a workbook with multiple sheets. Review the time, before-and-after values, and any blocked rows.
 2. Send `POST /api/update-schedules/{jobId}/confirm` as the same user within 15 minutes and before the scheduled time. Include `realmId`, the selected eligible `ids`, and `"confirmation":"UPDATE"`. The worker uses those previewed values when the job is due.
 3. List confirmed runs with `GET /api/update-schedules/runs?realmId=<id>` and open `GET /api/update-schedules/{jobId}` for per-row outcomes. Use `DELETE /api/update-schedules/{jobId}` to cancel before the worker claims the job. Cancelled and expired runs stay in history.
 
-The worker checks access and the QuickBooks record version again at execution. Records that changed after preview are skipped. The worker also skips records that become ineligible before execution, including converted or voided Estimates. A confirmed run expires if the worker cannot claim it within 15 minutes after the scheduled time.
+The worker checks access and the QuickBooks record version again at execution. Records that changed after preview are skipped. The worker also skips records that become ineligible before execution, including converted or voided Estimates, voided or processor-linked payment records, processed refunds, applied or linked Vendor Credits, and voided Transfers. A confirmed run expires if the worker cannot claim it within 15 minutes after the scheduled time.
 
 ### Bulk update QBO customers, vendors, items, and accounts
 
@@ -413,7 +542,7 @@ Customer projects, item categories, and item groups are blocked. The worker rech
 
 Use an organization owner or admin session with an active trial and a connected QuickBooks company. Include the bearer token and `X-Organization-Id` header. Clients supply files through the API, one pending upload per schedule.
 
-1. Save a mapping with `POST /api/mappings`. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, `BillPayment`, `Customer`, `Vendor`, `Item`, and `Account`. Existing presets without an `entity` field are Invoice presets. Send `US` or `NonUS` for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, and Purchase Order. Omit `region` or use `Any` for Payment, Bill Payment, Customer, Vendor, Item, and Account. Use `GET /api/mappings?realmId=<id>` to find preset IDs.
+1. Save a mapping with `POST /api/mappings`. Supported entities are `Invoice`, `Bill`, `SalesReceipt`, `CreditMemo`, `Estimate`, `PurchaseOrder`, `Payment`, `BillPayment`, `JournalEntry`, `Deposit`, `RefundReceipt`, `VendorCredit`, `Transfer`, `Customer`, `Vendor`, `Item`, and `Account`. Existing presets without an `entity` field are Invoice presets. Send `US` or `NonUS` for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Refund Receipt, and Vendor Credit. Omit `region` or use `Any` for the other entities. Use `GET /api/mappings?realmId=<id>` to find preset IDs.
 2. Create a schedule with `POST /api/import-schedules`. Set `name`, `realmId`, `entity`, `presetId`, `frequency`, `timeZoneId`, and a future `nextRunAt` in ISO 8601 format. Frequencies are `OneTime`, `Daily`, `Weekly`, and `Monthly`. The schedule saves the mapping and region from the preset as they were at creation time.
 3. Send `PUT /api/import-schedules/{scheduleId}/source` as multipart form data with one `file` and an optional `sheetName`. Specify the worksheet for a workbook with multiple sheets. A new valid upload replaces the pending file. Each occurrence consumes at most one file. For recurring schedules, upload a new file before each occurrence. An occurrence without a file records `NoSource`.
 4. Read `GET /api/import-schedules/{scheduleId}/runs` for history and `GET /api/import-schedules/{scheduleId}/runs/{runId}` for validation details and links to the import job and results CSV. History accepts `limit` and returns `nextBefore` for the next page. Use `PATCH /api/import-schedules/{scheduleId}` with `{"active":false}` or `{"active":true}` to pause or resume future runs, and `DELETE /api/import-schedules/{scheduleId}/source` to remove a pending file.
@@ -434,7 +563,11 @@ Use an organization owner or admin session with an active trial and a connected 
 }
 ```
 
-Each file may contain up to 10 MB. Payment and Bill Payment files allow up to 100 rows. Other transaction files allow up to 5,000 rows and 500 documents. Customer, Vendor, Item, and Account files allow up to 500 rows. Map every populated source column to a supported field. The upload checks the file layout, and the run checks references, amounts, duplicates, and company settings through the existing previews. A validation error on any record stops the entire automatic submission. The worker records individual QuickBooks outcomes for submitted batches. `CompletedWithIssues` means at least one submitted record failed or needs review.
+Each file may contain up to 10 MB. Payment, Bill Payment, Journal Entry, Deposit, and Transfer files allow up to 100 rows. Other transaction files allow up to 5,000 rows and 500 documents. Customer, Vendor, Item, and Account files allow up to 500 rows. Map every populated source column to a supported field. The upload checks the file layout, and the run checks references, amounts, duplicates, and company settings through the existing previews. A validation error on any record stops the entire automatic submission. The worker records individual QuickBooks outcomes for submitted batches. `CompletedWithIssues` means at least one submitted record failed or needs review.
+
+For scheduled Journal Entries and Deposits, map `RefNumber`, `TxnDate`, `AccountId`, and `Amount`. Also map `PostingType` for Journal Entries or `DepositToAccountId` for Deposits. The same balance, account, and duplicate checks apply as in the immediate import.
+
+For scheduled Refund Receipts, Vendor Credits, and Transfers, use the same target columns as the [immediate imports](#import-recorded-refunds-vendor-credits-and-transfers). A mapping's values are the actual headers in your source file. For example, map `PaymentRefNumber` to `Original Payment Reference` if that is the Refund Receipt file's header. Vendor Credit mappings must describe at least one complete expense or item line. Transfer mappings require both account IDs, with one row per transfer.
 
 For a Sales Receipt file, a mapping can use these source headers.
 
@@ -519,6 +652,8 @@ Source files are kept in PostgreSQL until they are replaced, removed, or process
 ### Configure Sign in with Intuit
 
 Set `INTUIT_SIGNIN_CLIENT_ID`, `INTUIT_SIGNIN_CLIENT_SECRET`, `INTUIT_SIGNIN_REDIRECT_URI`, and `INTUIT_SIGNIN_SUBSCRIPTION_URL` in `.env`. Register the exact HTTPS API callback ending in `/api/auth/intuit/callback` with Intuit. Set the subscription URL to an HTTPS route on your client app, with no query or fragment. For Docker development, put the API behind a local HTTPS reverse proxy to support the browser's secure sign-in cookie. The Accounting callback remains `/oauth/callback`. For host development, use the equivalent `IntuitSignIn__*` environment variables from `compose.yaml`.
+
+Compose defaults `INTUIT_SIGNIN_DISCOVERY_URL` to the Intuit sandbox discovery document. When running the API on the host, set `IntuitSignIn__DiscoveryUrl` explicitly. Use `https://developer.api.intuit.com/.well-known/openid_sandbox_configuration` for sandbox sign-in. Keep the Intuit client secret in your environment.
 
 The client reads the one-time code from the redirect fragment (`#code=...`), removes it from the URL, and posts it to the exchange endpoint within two minutes. The exchange response includes `nextAction` and the user's organization IDs. To renew the API session, post the refreshToken to /api/auth/intuit/refresh. Use a same-site HTTPS client and API for reliable browser cookie handling. Existing organizations keep their original trial periods during migration. New trial activation requires a linked Intuit owner and can be used once per Intuit identity.
 

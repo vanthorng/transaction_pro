@@ -152,6 +152,21 @@ public sealed class InvoiceAttempt
     public DateTimeOffset? ClaimedAt { get; set; }
 }
 
+public sealed class PaymentInvoiceReservation
+{
+    public string RealmId { get; set; } = "";
+    public string InvoiceId { get; set; } = "";
+    public Guid AttemptId { get; set; }
+}
+
+public sealed class DepositSourceReservation
+{
+    public string RealmId { get; set; } = "";
+    public string SourceType { get; set; } = "";
+    public string SourceId { get; set; } = "";
+    public Guid AttemptId { get; set; }
+}
+
 public sealed class AuditEvent
 {
     public Guid Id { get; set; } = Guid.NewGuid();
@@ -217,6 +232,8 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
     public DbSet<MappingPreset> MappingPresets => Set<MappingPreset>();
     public DbSet<ImportJob> ImportJobs => Set<ImportJob>();
     public DbSet<InvoiceAttempt> InvoiceAttempts => Set<InvoiceAttempt>();
+    public DbSet<PaymentInvoiceReservation> PaymentInvoiceReservations => Set<PaymentInvoiceReservation>();
+    public DbSet<DepositSourceReservation> DepositSourceReservations => Set<DepositSourceReservation>();
     public DbSet<AuditEvent> AuditEvents => Set<AuditEvent>();
     public DbSet<ExportJob> ExportJobs => Set<ExportJob>();
     public DbSet<BulkActionJob> BulkActionJobs => Set<BulkActionJob>();
@@ -295,6 +312,10 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<InvoiceAttempt>().HasIndex(x => new { x.RealmId, x.ReferenceScope, x.SecondaryKey })
             .IsUnique().HasFilter("\"SecondaryKey\" IS NOT NULL AND \"State\" <> 'Failed'");
         modelBuilder.Entity<InvoiceAttempt>().HasOne(x => x.Job).WithMany(x => x.Attempts).HasForeignKey(x => x.JobId);
+        modelBuilder.Entity<PaymentInvoiceReservation>().HasKey(x => new { x.RealmId, x.InvoiceId });
+        modelBuilder.Entity<PaymentInvoiceReservation>().HasOne<InvoiceAttempt>().WithMany().HasForeignKey(x => x.AttemptId);
+        modelBuilder.Entity<DepositSourceReservation>().HasKey(x => new { x.RealmId, x.SourceType, x.SourceId });
+        modelBuilder.Entity<DepositSourceReservation>().HasOne<InvoiceAttempt>().WithMany().HasForeignKey(x => x.AttemptId);
         modelBuilder.Entity<AuditEvent>().HasKey(x => x.Id);
         modelBuilder.Entity<AuditEvent>().Property(x => x.OrganizationId).HasDefaultValue(TenantIds.Legacy);
         modelBuilder.Entity<AuditEvent>().HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId);

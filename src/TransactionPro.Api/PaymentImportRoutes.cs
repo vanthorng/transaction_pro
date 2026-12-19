@@ -13,14 +13,22 @@ public static partial class ApiRoutes
             .WithMetadata(new RequestSizeLimitAttribute(PreviewPaymentImports.MaxBytes + 64 * 1024))
             .Produces<PaymentImportPreview>()
             .WithSummary($"Preview a CSV or XLSX of already-made {label} records")
-            .WithDescription("Send realmId, file, and optionally sheetName. Each row applies one payment to one open document.");
+            .WithDescription(entity == PaymentImportEntity.Payment
+                ? "Send realmId, file, and optionally sheetName. Rows sharing RefNumber form one customer Payment. Use one invoice and allocated amount per row. Preview returns the allocations and the total."
+                : "Send realmId, file, and optionally sheetName. Each row applies one bill payment to one open bill.");
         group.MapPost("/{jobId:guid}/submit", (Guid jobId, SubmitRequest body, ImportWorkflow service,
             ImportDbContext db, RequestTenant tenant, CancellationToken ct) => Queue(jobId, body, service, db, tenant, entity.ToString(), ct))
             .WithSummary($"Submit selected validated {label} records");
     }
 
-    private static async Task<IResult> PreviewPaymentAsync(HttpRequest request, PaymentImportEntity entity,
-        PreviewPaymentImports preview, ImportDbContext db, RequestTenant tenant, CancellationToken ct)
+    private static Task<IResult> PreviewPaymentAsync(HttpRequest request, PaymentImportEntity entity,
+        PreviewPaymentImports preview, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
+        PreviewImportUploadAsync(request, db, tenant,
+            (realm, name, stream, sheet) => preview.ExecuteAsync(tenant.OperatorId, realm, entity, name, stream, sheet, ct),
+            "Could not validate the payment against QuickBooks Online.", ct);
+
+    private static async Task<IResult> PreviewImportUploadAsync<T>(HttpRequest request, ImportDbContext db, RequestTenant tenant,
+        Func<string, string, Stream, string?, Task<T>> preview, string gatewayError, CancellationToken ct)
     {
         if (!request.HasFormContentType) return Results.BadRequest(new { error = "Use multipart form data." });
         try
@@ -33,15 +41,14 @@ public static partial class ApiRoutes
                 return Results.BadRequest(new { error = "Supply one CSV or XLSX file up to 10 MB." });
             var sheet = form["sheetName"].ToString().Trim();
             await using var stream = file.OpenReadStream();
-            return Results.Ok(await preview.ExecuteAsync(tenant.OperatorId, realmId, entity, file.FileName,
-                stream, sheet.Length == 0 ? null : sheet, ct));
+            return Results.Ok(await preview(realmId, file.FileName, stream, sheet.Length == 0 ? null : sheet));
         }
         catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
         catch (Exception ex) when (ex is Microsoft.VisualBasic.FileIO.MalformedLineException or
             DocumentFormat.OpenXml.Packaging.OpenXmlPackageException or System.Xml.XmlException or FormatException)
         { return Results.BadRequest(new { error = "Malformed CSV or XLSX file." }); }
         catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
-        { return Results.Problem("Could not validate the payment against QuickBooks Online.", statusCode: 502); }
+        { return Results.Problem(gatewayError, statusCode: 502); }
     }
 }
 

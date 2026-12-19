@@ -19,6 +19,9 @@ public sealed class ScheduledDeleteApiTests
     [InlineData(BulkEntity.Invoice, BulkEntity.Bill)]
     [InlineData(BulkEntity.SalesReceipt, BulkEntity.CreditMemo)]
     [InlineData(BulkEntity.Estimate, BulkEntity.PurchaseOrder)]
+    [InlineData(BulkEntity.Payment, BulkEntity.BillPayment)]
+    [InlineData(BulkEntity.RefundReceipt, BulkEntity.VendorCredit)]
+    [InlineData(BulkEntity.Transfer, BulkEntity.RefundReceipt)]
     public async Task OnlyConfirmedDueRecordsRunAndHistoryKeepsCancelledExpiredAndChangedRecords(BulkEntity firstEntity, BulkEntity secondEntity)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
@@ -48,7 +51,10 @@ public sealed class ScheduledDeleteApiTests
         var scheduledAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()).ToOffset(TimeSpan.FromHours(7));
         var salesDocuments = firstEntity == BulkEntity.SalesReceipt;
         var orderDocuments = firstEntity == BulkEntity.Estimate;
-        var firstSelection = salesDocuments || orderDocuments ? new[] { "1", "2", "10" } : ["1", "2"];
+        var paymentDocuments = firstEntity == BulkEntity.Payment;
+        var refundCreditOrTransfer = BulkAction.IsRefundCreditOrTransfer(firstEntity);
+        var firstSelection = salesDocuments || orderDocuments || paymentDocuments || refundCreditOrTransfer
+            ? new[] { "1", "2", "10" } : ["1", "2"];
         var firstJob = await PreviewAsync(firstEntity.ToString(), [..firstSelection, "3"]);
         if (orderDocuments)
         {
@@ -57,7 +63,30 @@ public sealed class ScheduledDeleteApiTests
             var closed = await PreviewAsync(secondEntity.ToString(), ["13"]);
             Assert.Equal("purchase_order_not_open", Row(await ReadAsync(closed), "13").GetProperty("code").GetString());
         }
+        if (paymentDocuments)
+        {
+            var processed = await PreviewAsync(firstEntity.ToString(), ["12"]);
+            Assert.Equal("processed_payment", Row(await ReadAsync(processed), "12").GetProperty("code").GetString());
+            var unsupported = await PreviewAsync(secondEntity.ToString(), ["13"]);
+            Assert.Equal("unsupported_bill_payment_method", Row(await ReadAsync(unsupported), "13").GetProperty("code").GetString());
+        }
         var preview = await ReadAsync(firstJob);
+        if (firstEntity == BulkEntity.Transfer)
+        {
+            Assert.Equal("31", Row(preview, "1").GetProperty("fromAccountId").GetString());
+            Assert.Equal("32", Row(preview, "1").GetProperty("toAccountId").GetString());
+        }
+        if (firstEntity == BulkEntity.RefundReceipt)
+        {
+            var processed = await PreviewAsync(firstEntity.ToString(), ["12"]);
+            Assert.Equal("processed_refund", Row(await ReadAsync(processed), "12").GetProperty("code").GetString());
+        }
+        if (paymentDocuments)
+        {
+            var application = Assert.Single(Row(preview, "1").GetProperty("applications").EnumerateArray());
+            Assert.Equal("101", application.GetProperty("documentId").GetString());
+            Assert.Equal(100m, application.GetProperty("amount").GetDecimal());
+        }
         Assert.Equal(scheduledAt, preview.GetProperty("scheduledAt").GetDateTimeOffset());
         Assert.True(preview.GetProperty("expiresAt").GetDateTimeOffset() < scheduledAt);
         Assert.Equal("linked_transaction", Row(preview, "3").GetProperty("code").GetString());
@@ -89,14 +118,17 @@ public sealed class ScheduledDeleteApiTests
         {
             var store = scope.ServiceProvider.GetRequiredService<BulkActionStore>();
             var persisted = await store.FindAsync(orgId, firstJob, default);
-            var expectedState = orderDocuments ? BulkActionStore.OrderDeleteScheduled :
+            var expectedState = refundCreditOrTransfer ? BulkActionStore.TransactionDeleteScheduled :
+                paymentDocuments ? BulkActionStore.PaymentDeleteScheduled :
+                orderDocuments ? BulkActionStore.OrderDeleteScheduled :
                 salesDocuments ? BulkActionStore.SalesDeleteScheduled : "Scheduled";
             Assert.Equal(expectedState, persisted?.Status);
             Assert.Null(await store.ClaimAsync(default));
         }
         Assert.Empty(qbo.Attempts);
 
-        var secondSelection = salesDocuments || orderDocuments ? new[] { "7", "9", "11" } : ["7", "9"];
+        var secondSelection = salesDocuments || orderDocuments || paymentDocuments || refundCreditOrTransfer
+            ? new[] { "7", "9", "11" } : ["7", "9"];
         var secondJob = await PreviewAsync(secondEntity.ToString(), secondSelection);
         await ConfirmAsync(secondJob, secondSelection);
         var cancelled = await PreviewAsync(secondEntity.ToString(), ["4"]);
@@ -126,6 +158,17 @@ public sealed class ScheduledDeleteApiTests
         {
             Assert.Equal("linked_transaction", Row(firstResult, "10").GetProperty("code").GetString());
             Assert.Equal("purchase_order_not_open", Row(secondResult, "11").GetProperty("code").GetString());
+        }
+        if (paymentDocuments)
+        {
+            Assert.Equal("linked_deposit", Row(firstResult, "10").GetProperty("code").GetString());
+            Assert.Equal("changed_since_preview", Row(secondResult, "11").GetProperty("code").GetString());
+        }
+        if (refundCreditOrTransfer)
+        {
+            Assert.Equal("linked_deposit", Row(firstResult, "10").GetProperty("code").GetString());
+            Assert.Equal(secondEntity == BulkEntity.VendorCredit ? "applied_payment_or_credit" : "linked_deposit",
+                Row(secondResult, "11").GetProperty("code").GetString());
         }
         var expiredResult = await AwaitStatusAsync(expired, "Expired");
         Assert.Equal("execution_expired", Row(expiredResult, "5").GetProperty("code").GetString());
@@ -223,8 +266,22 @@ public sealed class ScheduledDeleteApiTests
             Task.FromResult<IReadOnlyList<DeleteTransaction>>(ids.Select(id => new DeleteTransaction(id, Changed && id == "2" ? "1" : "0",
                 "DOC-" + id, new DateOnly(2026, 12, 1), "Example", 100m, Balance(entity, id), "USD",
                 id == "3" || (Changed && entity == BulkEntity.Estimate && id == "10"),
-                ProtectionCode: Changed && entity == BulkEntity.SalesReceipt && id == "10" ? "linked_deposit" : null,
-                TransactionStatus: Status(entity, id))).ToArray());
+                ProtectionCode: Protection(entity, id),
+                DepositAccountId: entity == BulkEntity.RefundReceipt ? "31" : null,
+                TransactionStatus: Status(entity, id),
+                Applications: BulkAction.IsPayment(entity) ? [new PaymentApplication(Changed && id == "11" ? "102" : "101", 100m)] : null,
+                FromAccountId: entity == BulkEntity.Transfer ? "31" : null,
+                ToAccountId: entity == BulkEntity.Transfer ? "32" : null)).ToArray());
+
+        private string? Protection(BulkEntity entity, string id) => entity switch
+        {
+            BulkEntity.Payment or BulkEntity.SalesReceipt when Changed && id == "10" => "linked_deposit",
+            BulkEntity.RefundReceipt or BulkEntity.Transfer when Changed && id is "10" or "11" => "linked_deposit",
+            BulkEntity.RefundReceipt when id == "12" => "processed_refund",
+            BulkEntity.Payment when id == "12" => "processed_payment",
+            BulkEntity.BillPayment when id == "13" => "unsupported_bill_payment_method",
+            _ => null
+        };
 
         private string? Status(BulkEntity entity, string id) => entity switch
         {
@@ -235,9 +292,9 @@ public sealed class ScheduledDeleteApiTests
 
         private decimal? Balance(BulkEntity entity, string id) => entity switch
         {
-            BulkEntity.SalesReceipt => 0m,
-            BulkEntity.Estimate or BulkEntity.PurchaseOrder => null,
-            BulkEntity.CreditMemo when Changed && id == "11" => 50m,
+            BulkEntity.SalesReceipt or BulkEntity.Payment => 0m,
+            BulkEntity.Estimate or BulkEntity.PurchaseOrder or BulkEntity.BillPayment or BulkEntity.RefundReceipt or BulkEntity.Transfer => null,
+            BulkEntity.CreditMemo or BulkEntity.VendorCredit when Changed && id == "11" => 50m,
             _ => 100m
         };
 

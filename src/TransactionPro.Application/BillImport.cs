@@ -13,6 +13,7 @@ public sealed record PreparedBillLine(string ReferenceId, bool IsItem, string De
     decimal? Quantity, decimal? UnitPrice, string? TaxCodeId, int SourceRow);
 
 public enum BillReference { Vendor, PayableAccount, ExpenseAccount, Item, Term, TaxCode }
+public enum PurchaseDocumentEntity { Bill, PurchaseOrder, VendorCredit }
 
 public interface IBillGateway
 {
@@ -52,11 +53,25 @@ public interface IPurchaseOrderPreviewStore
         string fileName, string fileSha256, IReadOnlyList<PreparedBill> purchaseOrders, CancellationToken ct);
 }
 
+public interface IVendorCreditGateway
+{
+    Task<bool> CanImportVendorCreditsAsync(string realmId, CancellationToken ct);
+    Task<string?> FindVendorCreditIdAsync(string realmId, string refNumber, CancellationToken ct);
+    Task<string> CreateVendorCreditAsync(string realmId, PreparedBill credit, CancellationToken ct);
+}
+
+public interface IVendorCreditPreviewStore
+{
+    Task<(Guid JobId, int PreviewVersion)> SaveVendorCreditPreviewAsync(string operatorId, string realmId, Region region,
+        string fileName, string fileSha256, IReadOnlyList<PreparedBill> credits, CancellationToken ct);
+}
+
 public sealed record BillPreviewResult(Guid JobId, int PreviewVersion, string[] SheetNames, string[] Headers,
     string[] IgnoredHeaders, IReadOnlyList<PreparedBill> Bills);
 
 public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store, IBillGateway qbo,
-    IPurchaseOrderPreviewStore? purchaseOrderStore = null, IPurchaseOrderGateway? purchaseOrders = null)
+    IPurchaseOrderPreviewStore? purchaseOrderStore = null, IPurchaseOrderGateway? purchaseOrders = null,
+    IVendorCreditPreviewStore? vendorCreditStore = null, IVendorCreditGateway? vendorCredits = null)
 {
     public static IReadOnlySet<string> SupportedFields { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
@@ -67,6 +82,10 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
 
     internal static readonly string[] RequiredBillFields = ["RefNumber", "Vendor", "TxnDate"];
     internal static readonly string[] RequiredPurchaseOrderFields = [..RequiredBillFields, "APAccount", "LineItem"];
+    internal static readonly IReadOnlySet<string> VendorCreditFields = new HashSet<string>(
+        SupportedFields.Where(field => field is not ("DueDate" or "SalesTerm")), StringComparer.OrdinalIgnoreCase);
+    internal const string VendorCreditSettingsMessage =
+        "Vendor Credit imports require a single-currency company with custom purchase transaction numbers enabled.";
 
     internal static readonly IReadOnlySet<string> PurchaseOrderFields = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
@@ -81,10 +100,14 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
     ];
 
     public async Task<BillPreviewResult> ExecuteAsync(string operatorId, string realmId, Region region, string fileName,
-        Stream file, string? sheetName, CancellationToken ct, string? scheduledMappingJson = null, bool purchaseOrder = false)
+        Stream file, string? sheetName, CancellationToken ct, string? scheduledMappingJson = null,
+        PurchaseDocumentEntity entity = PurchaseDocumentEntity.Bill)
     {
-        var label = purchaseOrder ? "Purchase Order" : "Bill";
+        var purchaseOrder = entity == PurchaseDocumentEntity.PurchaseOrder;
+        var vendorCredit = entity == PurchaseDocumentEntity.VendorCredit;
+        var label = purchaseOrder ? "Purchase Order" : vendorCredit ? "Vendor Credit" : "Bill";
         var gateway = purchaseOrder ? purchaseOrders ?? throw new InvalidOperationException("Purchase Order gateway is unavailable") : null;
+        var creditGateway = vendorCredit ? vendorCredits ?? throw new InvalidOperationException("Vendor Credit gateway is unavailable") : null;
         using var memory = new MemoryStream();
         await file.CopyToAsync(memory, ct);
         var hash = Convert.ToHexString(SHA256.HashData(memory.ToArray()));
@@ -92,7 +115,7 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
         var document = reader.Read(memory, fileName, sheetName, maxRows: 5_000);
         var import = document;
         if (scheduledMappingJson is not null)
-            import = ImportScheduleMapping.Apply(purchaseOrder ? "PurchaseOrder" : "Bill", document, scheduledMappingJson);
+            import = ImportScheduleMapping.Apply(entity.ToString(), document, scheduledMappingJson);
         var requiredFields = purchaseOrder ? RequiredPurchaseOrderFields : RequiredBillFields;
         var missing = requiredFields.Except(import.Headers, StringComparer.OrdinalIgnoreCase).ToArray();
         if (missing.Length > 0) throw new InvalidDataException($"Missing {label} columns: {string.Join(", ", missing)}");
@@ -105,9 +128,10 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
         if (us != (region == Region.US))
             throw new InvalidDataException("The selected region does not match the QBO company country");
 
-        var supported = purchaseOrder ? PurchaseOrderFields : SupportedFields;
+        var supported = purchaseOrder ? PurchaseOrderFields : vendorCredit ? VendorCreditFields : SupportedFields;
         var ignored = import.Headers.Where(header => !supported.Contains(header)).ToArray();
         var preferences = gateway is null ? null : await gateway.ReadPurchaseOrderPreferencesAsync(realmId, ct);
+        var creditAllowed = creditGateway is null || await creditGateway.CanImportVendorCreditsAsync(realmId, ct);
         var cache = new Dictionary<(BillReference Kind, string Name), (string? Id, bool Ambiguous)>();
         var bills = new List<PreparedBill>(groups.Length);
         foreach (var group in groups)
@@ -120,7 +144,9 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
             var reference = group.Key;
             if (preferences?.BlockReason() is { } blocked)
                 issues.Add(new(blocked.Code, blocked.Message, sourceRows));
-            if (purchaseOrder && (reference.Any(char.IsControl) || reference.Equals("AUTO_GENERATE", StringComparison.OrdinalIgnoreCase)))
+            if (!creditAllowed)
+                issues.Add(new("VENDOR_CREDIT_SETTINGS_UNSUPPORTED", VendorCreditSettingsMessage, sourceRows));
+            if (entity != PurchaseDocumentEntity.Bill && (reference.Any(char.IsControl) || reference.Equals("AUTO_GENERATE", StringComparison.OrdinalIgnoreCase)))
                 issues.Add(new("REF_INVALID", "Use a fixed RefNumber without control characters.", sourceRows));
             if (reference.Length is 0 or > 21) issues.Add(new("REF_INVALID", "RefNumber must contain 1 to 21 characters", sourceRows));
             string Header(string field)
@@ -148,14 +174,14 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
 
             var vendor = Header("Vendor");
             var dateText = Header("TxnDate");
-            var dueText = purchaseOrder ? "" : Header("DueDate");
+            var dueText = entity == PurchaseDocumentEntity.Bill ? Header("DueDate") : "";
             var taxMode = Header("AmountsInclTax");
             var memo = Header("PrivateNote");
             var apName = Header("APAccount");
-            var termName = purchaseOrder ? "" : Header("SalesTerm");
+            var termName = entity == PurchaseDocumentEntity.Bill ? Header("SalesTerm") : "";
             if (purchaseOrder && apName.Length == 0)
                 issues.Add(new("AP_ACCOUNT_REQUIRED", "APAccount must name an Accounts Payable account.", sourceRows));
-            if (purchaseOrder && memo.Length > 4000)
+            if (entity != PurchaseDocumentEntity.Bill && memo.Length > 4000)
                 issues.Add(new("PRIVATE_NOTE_TOO_LONG", "PrivateNote exceeds 4000 characters.", sourceRows));
             if (vendor.Length == 0) issues.Add(new("VENDOR_REQUIRED", "Vendor is required", sourceRows));
             if (!ParseDate(dateText, out var date)) issues.Add(new("DATE_INVALID", "TxnDate must be a valid ISO or US date", sourceRows));
@@ -173,7 +199,7 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
             {
                 var populated = rows.Where(row => row.Get(header).Length > 0).Select(row => row.Number).ToArray();
                 if (populated.Length == 0) continue;
-                var critical = purchaseOrder || UnsupportedAccountingFields.Contains(header, StringComparer.OrdinalIgnoreCase);
+                var critical = entity != PurchaseDocumentEntity.Bill || UnsupportedAccountingFields.Contains(header, StringComparer.OrdinalIgnoreCase);
                 issues.Add(new(critical ? "UNSUPPORTED_ACCOUNTING_FIELD" : "IGNORED_COLUMN",
                     $"{label} import does not map {header}", populated, critical ? IssueSeverity.Error : IssueSeverity.Warning));
             }
@@ -191,7 +217,7 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
                 var hasItem = item.Length > 0 || row.Get("LineAmount").Length > 0 || row.Get("LineQty").Length > 0 ||
                     row.Get("LineUnitPrice").Length > 0 || row.Get("LineDesc").Length > 0 || row.Get("LineTaxCode").Length > 0;
                 if (!hasExpense && !hasItem)
-                    issues.Add(new("LINE_REQUIRED", purchaseOrder ? "Every purchase order row must contain an item line." : "Every bill row must contain an expense or item line", numbers));
+                    issues.Add(new("LINE_REQUIRED", purchaseOrder ? "Every purchase order row must contain an item line." : $"Every {label} row must contain an expense or item line.", numbers));
                 if (hasExpense)
                     await AddLine(false, expense, row.Get("ExpenseDesc"), row.Get("ExpenseAmount"), "", "", row.Get("ExpenseTaxCode"), numbers);
                 if (hasItem)
@@ -214,26 +240,36 @@ public sealed class PreviewBills(ITabularReader reader, IBillPreviewStore store,
                 if (id is not null) lines.Add(new(id, isItem, description, amount, qty, rate, taxId, numbers[0]));
             }
 
-            if (lines.Count == 0) issues.Add(new(purchaseOrder ? "PURCHASE_ORDER_HAS_NO_LINES" : "BILL_HAS_NO_LINES",
+            if (lines.Count == 0) issues.Add(new(purchaseOrder ? "PURCHASE_ORDER_HAS_NO_LINES" : vendorCredit ? "VENDOR_CREDIT_HAS_NO_LINES" : "BILL_HAS_NO_LINES",
                 $"This {label} has no valid lines", sourceRows));
             if (!issues.Any(x => x.Severity == IssueSeverity.Error))
             {
-                var existing = gateway is null
-                    ? await qbo.FindBillIdAsync(realmId, vendorId, reference, ct)
-                    : await gateway.FindPurchaseOrderIdAsync(realmId, reference, ct);
+                var existing = entity switch
+                {
+                    PurchaseDocumentEntity.PurchaseOrder => await gateway!.FindPurchaseOrderIdAsync(realmId, reference, ct),
+                    PurchaseDocumentEntity.VendorCredit => await creditGateway!.FindVendorCreditIdAsync(realmId, reference, ct),
+                    _ => await qbo.FindBillIdAsync(realmId, vendorId, reference, ct)
+                };
                 if (existing is not null)
-                    issues.Add(purchaseOrder
-                        ? new("DUPLICATE_PURCHASE_ORDER", "This purchase order reference already exists in QBO.", sourceRows)
-                        : new("DUPLICATE_BILL", "This vendor already has a bill with this reference in QBO", sourceRows));
+                    issues.Add(entity switch
+                    {
+                        PurchaseDocumentEntity.PurchaseOrder => new("DUPLICATE_PURCHASE_ORDER", "This purchase order reference already exists in QBO.", sourceRows),
+                        PurchaseDocumentEntity.VendorCredit => new("DUPLICATE_VENDOR_CREDIT", "This vendor credit reference already exists in QBO.", sourceRows),
+                        _ => new("DUPLICATE_BILL", "This vendor already has a bill with this reference in QBO", sourceRows)
+                    });
             }
             bills.Add(new(reference, vendor, vendorId, date, dueDate, apId, termId, memo, region, taxMode, lines, sourceRows, issues));
         }
 
         var sourceFileName = Path.GetFileName(fileName);
-        var saved = purchaseOrder
-            ? await (purchaseOrderStore ?? throw new InvalidOperationException("Purchase Order preview store is unavailable"))
-                .SavePurchaseOrderPreviewAsync(operatorId, realmId, region, sourceFileName, hash, bills, ct)
-            : await store.SaveBillPreviewAsync(operatorId, realmId, region, sourceFileName, hash, bills, ct);
+        var saved = entity switch
+        {
+            PurchaseDocumentEntity.PurchaseOrder => await (purchaseOrderStore ?? throw new InvalidOperationException("Purchase Order preview store is unavailable"))
+                .SavePurchaseOrderPreviewAsync(operatorId, realmId, region, sourceFileName, hash, bills, ct),
+            PurchaseDocumentEntity.VendorCredit => await (vendorCreditStore ?? throw new InvalidOperationException("Vendor Credit preview store is unavailable"))
+                .SaveVendorCreditPreviewAsync(operatorId, realmId, region, sourceFileName, hash, bills, ct),
+            _ => await store.SaveBillPreviewAsync(operatorId, realmId, region, sourceFileName, hash, bills, ct)
+        };
         return new(saved.JobId, saved.PreviewVersion, document.SheetNames, document.Headers, ignored, bills);
     }
 

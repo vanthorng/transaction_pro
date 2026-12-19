@@ -8,7 +8,7 @@ public static partial class BulkDeleteRoutes
 {
     private const string UpdatePath = "/api/updates";
     private const string UpdateSchedulePath = "/api/update-schedules";
-    private const string UpdateColumns = "Use Id and entity-specific columns. Invoice/Bill: DueDate, PrivateNote. Customer/Vendor: PrimaryEmail, PhoneNumber. Item: SKU, SalesDescription. Account: Description. SalesReceipt/CreditMemo: PrivateNote, CustomerMemo. Estimate: PrivateNote, CustomerMemo, ExpirationDate. PurchaseOrder: PrivateNote.";
+    private const string UpdateColumns = "Use Id and entity-specific columns. Invoice/Bill: DueDate, PrivateNote. Customer/Vendor: PrimaryEmail, PhoneNumber. Item: SKU, SalesDescription. Account: Description. SalesReceipt/CreditMemo: PrivateNote, CustomerMemo. Estimate: PrivateNote, CustomerMemo, ExpirationDate. PurchaseOrder/Payment/BillPayment: PrivateNote. RefundReceipt: PrivateNote, CustomerMemo. VendorCredit/Transfer: PrivateNote.";
     private static readonly string[] ScheduleFormats = ["yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"];
 
     public static void MapBulkUpdateRoutes(this WebApplication app)
@@ -69,6 +69,11 @@ public static partial class BulkDeleteRoutes
             "CREDITMEMO" => BulkEntity.CreditMemo,
             "ESTIMATE" => BulkEntity.Estimate,
             "PURCHASEORDER" => BulkEntity.PurchaseOrder,
+            "PAYMENT" => BulkEntity.Payment,
+            "BILLPAYMENT" => BulkEntity.BillPayment,
+            "REFUNDRECEIPT" => BulkEntity.RefundReceipt,
+            "VENDORCREDIT" => BulkEntity.VendorCredit,
+            "TRANSFER" => BulkEntity.Transfer,
             _ => ParseListEntity(entityName)
         };
         var file = form.Files.GetFile("file");

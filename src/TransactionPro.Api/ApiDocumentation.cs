@@ -36,7 +36,8 @@ public static class ApiDocumentation
                         [new OpenApiSecuritySchemeReference("Bearer", document)] = []
                     });
                     if (!path.Key.StartsWith("/api/organizations", StringComparison.Ordinal) &&
-                        !path.Key.StartsWith("/api/invitations", StringComparison.Ordinal))
+                        !path.Key.StartsWith("/api/invitations", StringComparison.Ordinal) &&
+                        !new PathString(path.Key).StartsWithSegments(SampleRoutes.Prefix))
                     {
                         operation.Parameters ??= [];
                         operation.Parameters.Add(new OpenApiParameter

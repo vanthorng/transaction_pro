@@ -36,6 +36,12 @@ services:
       IntuitSignIn__RedirectUri: ${INTUIT_SIGNIN_REDIRECT_URI:-}
       IntuitSignIn__ClientSubscriptionUrl: ${INTUIT_SIGNIN_SUBSCRIPTION_URL:-}
       IntuitSignIn__DiscoveryUrl: ${INTUIT_SIGNIN_DISCOVERY_URL:-https://developer.api.intuit.com/.well-known/openid_sandbox_configuration}
+      Samples__OriginalsDirectory: /app/sample-originals
+    volumes:
+      - type: bind
+        source: ${SAMPLE_ORIGINALS_DIR:-./.samples/originals}
+        target: /app/sample-originals
+        read_only: true
     ports:
       - "127.0.0.1:5000:8080"
 

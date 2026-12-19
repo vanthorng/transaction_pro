@@ -10,6 +10,17 @@ public sealed class ExportSpecTests
     [InlineData("creditmemo", "CreditMemo", "Balance", true)]
     [InlineData("estimate", "Estimate", "ExpirationDate", true)]
     [InlineData("purchaseorder", "PurchaseOrder", "POStatus", true)]
+    [InlineData("payment", "Payment", "PaymentRefNum", true)]
+    [InlineData("billpayment", "BillPayment", "BankAccountId", true)]
+    [InlineData("journalentry", "JournalEntry", "DocNumber", true)]
+    [InlineData("deposit", "Deposit", "DepositToAccountId", true)]
+    [InlineData("refundreceipt", "RefundReceipt", "DepositToAccountId", true)]
+    [InlineData("vendorcredit", "VendorCredit", "VendorId", true)]
+    [InlineData("transfer", "Transfer", "FromAccountId", true)]
+    [InlineData("class", "Class", "Name", false)]
+    [InlineData("department", "Department", "Name", false)]
+    [InlineData("employee", "Employee", "DisplayName", false)]
+    [InlineData("term", "Term", "DueDays", false)]
     [InlineData("vendor", "Vendor", "PrimaryEmail", false)]
     [InlineData("item", "Item", "IncomeAccountId", false)]
     [InlineData("account", "Account", "AccountType", false)]
@@ -29,7 +40,11 @@ public sealed class ExportSpecTests
     [Fact]
     public void UnsupportedEntityOrFieldIsRejected()
     {
-        Assert.False(ExportSpec.TryCreate("Payment", ["Id"], out _));
+        Assert.False(ExportSpec.TryCreate("BankStatement", ["Id"], out _));
+        Assert.False(ExportSpec.TryCreate("Employee", ["SSN"], out _));
+        Assert.False(ExportSpec.TryCreate("Deposit", ["DocNumber"], out _));
+        Assert.False(ExportSpec.TryCreate("Payment", ["ProcessPayment"], out _));
+        Assert.False(ExportSpec.TryCreate("BillPayment", ["CreditCardPayment"], out _));
         Assert.False(ExportSpec.TryCreate("Invoice", ["PasswordHash"], out _));
         Assert.False(ExportSpec.TryCreate("CreditMemo", ["DepositToAccountId"], out _));
         Assert.False(ExportSpec.TryCreate("SalesReceipt", ["CreditCardPayment"], out _));

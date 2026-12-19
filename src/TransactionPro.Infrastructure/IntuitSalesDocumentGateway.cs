@@ -31,6 +31,8 @@ public sealed partial class IntuitQboGateway : ISalesDocumentGateway
                 .ExecuteIdsQuery($"select * from CreditMemo {filter}").FirstOrDefault()?.Id,
             SalesDocumentEntity.Estimate => new QueryService<Estimate>(context)
                 .ExecuteIdsQuery($"select * from Estimate {filter}").FirstOrDefault()?.Id,
+            SalesDocumentEntity.RefundReceipt => new QueryService<RefundReceipt>(context)
+                .ExecuteIdsQuery($"select * from RefundReceipt {filter}").FirstOrDefault()?.Id,
             _ => throw new ArgumentOutOfRangeException(nameof(entity))
         }, ct);
     }
@@ -59,10 +61,15 @@ public sealed partial class IntuitQboGateway : ISalesDocumentGateway
                 SalesReceipt receipt => service.Add(receipt),
                 CreditMemo memo => service.Add(memo),
                 Estimate estimate => service.Add(estimate),
+                RefundReceipt refund => service.Add(refund),
                 _ => throw new ArgumentOutOfRangeException(nameof(entity))
             }, ct);
             if (created?.Id is not { Length: > 0 } id || !string.Equals(created.DocNumber, document.RefNumber, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("QuickBooks did not confirm the document ID and reference number.");
+            if (created is RefundReceipt refundReceipt &&
+                (refundReceipt.DepositToAccountRef?.Value != document.DepositAccountId ||
+                 refundReceipt.PaymentRefNum != document.PaymentRefNumber))
+                throw new InvalidOperationException("QuickBooks did not confirm the requested refund account and payment reference.");
             return id;
         }
         catch (Intuit.Ipp.Exception.ValidationException ex)

@@ -4,13 +4,17 @@ using TransactionPro.Infrastructure;
 
 public static partial class BulkDeleteRoutes
 {
+    private const string DeleteEntities =
+        "Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, RefundReceipt, VendorCredit, or Transfer";
+
     public static void MapBulkDeleteRoutes(this WebApplication app)
     {
         const string path = "/api/deletes";
         var group = app.MapGroup(path).RequireAuthorization().WithTags("Bulk deletion");
         group.MapPost("/preview", (DeletePreviewRequest request, RequestTenant tenant, ImportDbContext db,
             IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct) => PreviewDeleteAsync(request, null, tenant, db, gateway, store, ct))
-            .WithSummary("Preview permanent deletion of QuickBooks invoices, bills, sales receipts, credit memos, estimates, or purchase orders");
+            .WithSummary("Preview permanent deletion of QuickBooks transactions")
+            .WithDescription($"Choose {DeleteEntities}.");
         MapJobEndpoints(group, path, BulkOperation.Delete);
         MapRunHistory(group, path, BulkOperation.Delete, scheduled: false);
     }
@@ -21,7 +25,8 @@ public static partial class BulkDeleteRoutes
         group.MapPost("/preview", (ScheduledDeletePreviewRequest request, RequestTenant tenant, ImportDbContext db,
             IBulkDeleteGateway gateway, BulkActionStore store, CancellationToken ct) =>
             PreviewDeleteAsync(new(request.RealmId, request.Entity, request.Ids), request.ScheduledAt.ToUniversalTime(), tenant, db, gateway, store, ct))
-            .WithSummary("Preview one-time permanent deletion of QuickBooks invoices, bills, sales receipts, credit memos, estimates, or purchase orders");
+            .WithSummary("Preview a one-time permanent deletion of QuickBooks transactions")
+            .WithDescription($"Choose {DeleteEntities}, and provide a future scheduled time.");
         MapScheduleEndpoints(group, "/api/delete-schedules", BulkOperation.Delete);
     }
 
@@ -78,7 +83,9 @@ public static partial class BulkDeleteRoutes
                 BulkOperation.Delete => query.Where(x => !x.IsUpdate && !x.IsReactivation &&
                     (x.Entity == BulkEntity.Invoice || x.Entity == BulkEntity.Bill ||
                      x.Entity == BulkEntity.SalesReceipt || x.Entity == BulkEntity.CreditMemo ||
-                     x.Entity == BulkEntity.Estimate || x.Entity == BulkEntity.PurchaseOrder)),
+                     x.Entity == BulkEntity.Estimate || x.Entity == BulkEntity.PurchaseOrder ||
+                     x.Entity == BulkEntity.Payment || x.Entity == BulkEntity.BillPayment ||
+                     x.Entity == BulkEntity.RefundReceipt || x.Entity == BulkEntity.VendorCredit || x.Entity == BulkEntity.Transfer)),
                 BulkOperation.Deactivate => query.Where(x => !x.IsReactivation && (x.Entity == BulkEntity.Customer || x.Entity == BulkEntity.Vendor ||
                     x.Entity == BulkEntity.Item || x.Entity == BulkEntity.Account)),
                 BulkOperation.Update => query.Where(x => x.IsUpdate),
@@ -108,10 +115,15 @@ public static partial class BulkDeleteRoutes
             "CREDITMEMO" => BulkEntity.CreditMemo,
             "ESTIMATE" => BulkEntity.Estimate,
             "PURCHASEORDER" => BulkEntity.PurchaseOrder,
+            "PAYMENT" => BulkEntity.Payment,
+            "BILLPAYMENT" => BulkEntity.BillPayment,
+            "REFUNDRECEIPT" => BulkEntity.RefundReceipt,
+            "VENDORCREDIT" => BulkEntity.VendorCredit,
+            "TRANSFER" => BulkEntity.Transfer,
             _ => (BulkEntity?)null
         };
         if (entity is null || !BulkAction.TryValidateIds(request.Ids))
-            return InvalidSelection("Invoice, Bill, SalesReceipt, CreditMemo, Estimate, or PurchaseOrder");
+            return InvalidSelection(DeleteEntities);
         if (!ValidScheduleTime(scheduledAt))
             return Results.BadRequest(new { error = "ScheduledAt must be a valid future time" });
         if (!await tenant.CanUseCompanyAsync(db, request.RealmId, ct)) return Results.NotFound();

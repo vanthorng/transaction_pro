@@ -1,0 +1,7 @@
+# Linked bank deposits
+
+The existing Deposit preview and submit endpoints accept linked CSV/XLSX files in addition to direct deposits. A linked file requires RefNumber, TxnDate, DepositToAccountId, LinkedTxnType, LinkedTxnId, and Amount. PrivateNote is optional. One row identifies one existing Payment or SalesReceipt by numeric QuickBooks ID and its expected full amount. Repeated references group into one deposit, with a shared date, bank destination, and memo. The file uses the linked or direct format throughout.
+
+Use an active destination bank account and a single-currency realm. At preview and again before create, require that each source exists, has the expected positive full amount, is dated on or before the deposit, remains in Undeposited Funds, is eligible for manual settlement, and is absent from existing deposits. Reject repeated source identities within or across groups in one file. Confirm a create only if QuickBooks returns the bank account, reference, date, and each exact linked type, ID and amount. Preserve uncertain results for review.
+
+Reserve source identities by realm, type and ID atomically with selected submission. Keep successful and uncertain claims and release only after a definitive failure. Preserve the existing Deposit history, result downloads, direct import templates, and scheduled direct-import mapping. Scalar publishes an additional XLSX template with a Payment and a SalesReceipt in the same deposit.

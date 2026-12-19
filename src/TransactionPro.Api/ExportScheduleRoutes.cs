@@ -48,7 +48,7 @@ public static class ExportScheduleRoutes
                 schedule.Id, schedule.NextRunAt, schedule.Frequency, schedule.From, schedule.To, schedule.LookbackDays
             });
         }).WithSummary("Create a one-time or recurring QBO export schedule")
-            .WithDescription("Use inclusive from/to dates or LookbackDays for Invoice, Bill, SalesReceipt, CreditMemo, Estimate, and PurchaseOrder exports.");
+            .WithDescription("Use inclusive from/to dates or LookbackDays for entities that support transaction date filtering.");
         group.MapGet("/", async (RequestTenant tenant, ImportDbContext db, CancellationToken ct) =>
         {
             var schedules = await db.ExportSchedules.AsNoTracking().Where(x => x.OrganizationId == tenant.OrganizationId)

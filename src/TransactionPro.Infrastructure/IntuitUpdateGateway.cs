@@ -22,6 +22,11 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
             BulkEntity.CreditMemo => (await ReadCatalogAsync<CreditMemo>(context, "CreditMemo", filter, ct)).Select(MapSalesUpdate).ToArray(),
             BulkEntity.Estimate => (await ReadCatalogAsync<Estimate>(context, "Estimate", filter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.PurchaseOrder => (await ReadCatalogAsync<PurchaseOrder>(context, "PurchaseOrder", filter, ct)).Select(MapUpdate).ToArray(),
+            BulkEntity.Payment => (await ReadCatalogAsync<Payment>(context, "Payment", filter, ct)).Select(MapUpdate).ToArray(),
+            BulkEntity.BillPayment => (await ReadCatalogAsync<BillPayment>(context, "BillPayment", filter, ct)).Select(MapUpdate).ToArray(),
+            BulkEntity.RefundReceipt => (await ReadCatalogAsync<RefundReceipt>(context, "RefundReceipt", filter, ct)).Select(MapUpdate).ToArray(),
+            BulkEntity.VendorCredit => (await ReadCatalogAsync<VendorCredit>(context, "VendorCredit", filter, ct)).Select(MapUpdate).ToArray(),
+            BulkEntity.Transfer => (await ReadCatalogAsync<Transfer>(context, "Transfer", filter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Customer => (await ReadCatalogAsync<Customer>(context, "Customer", listFilter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Vendor => (await ReadCatalogAsync<Vendor>(context, "Vendor", listFilter, ct)).Select(MapUpdate).ToArray(),
             BulkEntity.Item => (await ReadCatalogAsync<Item>(context, "Item", listFilter, ct)).Select(MapUpdate).ToArray(),
@@ -35,9 +40,11 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
     {
         var context = await Context(realmId, ct);
         var service = new DataService(context);
-        var patch = CreateUpdatePatch(entity, id, syncToken, changes);
         try
         {
+            var patch = entity == BulkEntity.VendorCredit
+                ? await Task.Run(() => PrepareVendorCreditUpdate(service.FindById(new VendorCredit { Id = id }), id, syncToken, changes), ct)
+                : CreateUpdatePatch(entity, id, syncToken, changes);
             var result = await Task.Run(() => patch switch
             {
                 Invoice invoice => MapResult(service.Update(invoice), MapUpdate),
@@ -46,6 +53,11 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
                 CreditMemo memo => MapResult(service.Update(memo), MapSalesUpdate),
                 Estimate estimate => MapResult(service.Update(estimate), MapUpdate),
                 PurchaseOrder order => MapResult(service.Update(order), MapUpdate),
+                Payment payment => MapResult(service.Update(payment), MapUpdate),
+                BillPayment payment => MapResult(service.Update(payment), MapUpdate),
+                RefundReceipt refund => MapResult(service.Update(refund), MapUpdate),
+                VendorCredit credit => MapResult(service.Update(credit), MapUpdate),
+                Transfer transfer => MapResult(service.Update(transfer), MapUpdate),
                 Customer customer => MapResult(service.Update(customer), MapUpdate),
                 Vendor vendor => MapResult(service.Update(vendor), MapUpdate),
                 Item item => MapResult(service.Update(item), MapUpdate),
@@ -76,6 +88,10 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
                 ExpirationDate = expirationDate.GetValueOrDefault(), ExpirationDateSpecified = expirationDate.HasValue
             }, changes),
             BulkEntity.PurchaseOrder => new PurchaseOrder { PrivateNote = changes.PrivateNote?.After },
+            BulkEntity.Payment => new Payment { PrivateNote = changes.PrivateNote?.After },
+            BulkEntity.BillPayment => new BillPayment { PrivateNote = changes.PrivateNote?.After },
+            BulkEntity.RefundReceipt => ApplySalesMemos(new RefundReceipt(), changes),
+            BulkEntity.Transfer => new Transfer { PrivateNote = changes.PrivateNote?.After },
             BulkEntity.Customer => new Customer(),
             BulkEntity.Vendor => new Vendor(),
             BulkEntity.Item => new Item { Sku = changes.Sku?.After, Description = changes.SalesDescription?.After },
@@ -94,6 +110,19 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
         return patch;
     }
 
+    internal static VendorCredit PrepareVendorCreditUpdate(VendorCredit? credit, string id, string syncToken, BulkUpdateChanges changes)
+    {
+        if (credit is null || credit.Id != id || credit.SyncToken != syncToken ||
+            BulkUpdate.EligibilityIssue(BulkEntity.VendorCredit, MapUpdate(credit)) is not null ||
+            changes.PrivateNote is not { After: { Length: > 0 } note } || credit.PrivateNote != changes.PrivateNote.Before)
+            throw new QboRejectedException("The vendor credit changed or is no longer eligible for update.",
+                new InvalidOperationException("Vendor credit no longer matches the approved preview."));
+        credit.PrivateNote = note;
+        credit.sparse = false;
+        credit.sparseSpecified = true;
+        return credit;
+    }
+
     private static SalesTransaction ApplySalesMemos(SalesTransaction patch, BulkUpdateChanges changes)
     {
         patch.PrivateNote = changes.PrivateNote?.After;
@@ -109,8 +138,11 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
         };
 
     private static bool IsVoidedSalesDocument(SalesTransaction row) =>
+        IsVoidedForUpdate(row, row.TotalAmtSpecified && row.TotalAmt == 0m);
+
+    private static bool IsVoidedForUpdate(Transaction row, bool zeroTotal) =>
         row.status == EntityStatusEnum.Voided || string.Equals(row.TxnStatus, "Voided", StringComparison.OrdinalIgnoreCase) ||
-        (row.TotalAmtSpecified && row.TotalAmt == 0m && row.PrivateNote is { } note &&
+        (zeroTotal && row.PrivateNote is { } note &&
          (note.Equals("Voided", StringComparison.OrdinalIgnoreCase) || note.StartsWith("Voided ", StringComparison.OrdinalIgnoreCase)));
 
     private static bool MatchesChanges(UpdateRecord returned, BulkUpdateChanges changes) =>
@@ -144,6 +176,48 @@ public sealed partial class IntuitQboGateway : IBulkUpdateGateway
     }
 
     private static UpdateRecord MapUpdate(PurchaseOrder row) => MapUpdate(row, row.DocNumber, row.VendorRef, null);
+
+    internal static UpdateRecord MapUpdate(Payment row) =>
+        MapUpdate(row, row.PaymentRefNum, row.CustomerRef, null) with
+        {
+            ProtectionCode = PaymentUpdateProtection(row, row.TotalAmtSpecified && row.TotalAmt == 0m, IsMerchantPayment(row))
+        };
+
+    internal static UpdateRecord MapUpdate(BillPayment row) =>
+        MapUpdate(row, row.DocNumber, row.VendorRef, null) with
+        {
+            ProtectionCode = PaymentUpdateProtection(row, row.TotalAmtSpecified && row.TotalAmt == 0m, IsIntuitPayment(row))
+        };
+
+    internal static UpdateRecord MapUpdate(RefundReceipt row)
+    {
+        var refund = MapSalesUpdate(row);
+        return refund with
+        {
+            ProtectionCode = refund.ProtectionCode ?? (IsProcessedRefund(row) ? "processed_refund" : null)
+        };
+    }
+
+    internal static UpdateRecord MapUpdate(VendorCredit row) =>
+        MapUpdate(row, row.DocNumber, row.VendorRef, null) with
+        {
+            ProtectionCode = IsVoidedForUpdate(row, row.TotalAmtSpecified && row.TotalAmt == 0m) ? "voided_transaction"
+                : row.sparse || row.VendorRef?.Value is not { Length: > 0 } || row.Line is not { Length: > 0 }
+                    ? "incomplete_transaction"
+                    : BulkDelete.EligibilityIssue(BulkEntity.VendorCredit, MapVendorCreditForDelete(row))
+        };
+
+    internal static UpdateRecord MapUpdate(Transfer row) =>
+        MapUpdate(row, row.DocNumber, null, null) with
+        {
+            ProtectionCode = IsVoidedForUpdate(row, row.AmountSpecified && row.Amount == 0m) ? "voided_transaction" : null
+        };
+
+    private static string? PaymentUpdateProtection(Transaction row, bool zeroTotal, bool processed)
+    {
+        if (IsVoidedForUpdate(row, zeroTotal)) return "voided_transaction";
+        return processed ? "processed_payment" : null;
+    }
 
     private static UpdateRecord MapUpdate(Transaction row, string? number, ReferenceType? payee, DateTime? dueDate) =>
         new(row.Id, row.SyncToken, number, row.TxnDateSpecified ? DateOnly.FromDateTime(row.TxnDate) : null,

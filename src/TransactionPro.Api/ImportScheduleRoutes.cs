@@ -10,7 +10,7 @@ public static class ImportScheduleRoutes
     {
         var group = app.MapGroup("/api/import-schedules").RequireAuthorization().WithTags("Import schedules");
         group.MapPost("/", CreateAsync).WithSummary("Schedule recurring or one-time imports with a saved mapping")
-            .WithDescription("Supports Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, Customer, Vendor, Item, and Account. Create a matching preset via POST /api/mappings, then upload a source file.");
+            .WithDescription("Supports Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, JournalEntry, Deposit, RefundReceipt, VendorCredit, Transfer, Customer, Vendor, Item, and Account. Create a matching preset via POST /api/mappings, then upload a source file.");
         group.MapPut("/{scheduleId:guid}/source", UploadAsync).Accepts<ScheduledImportSource>("multipart/form-data")
             .WithMetadata(new RequestSizeLimitAttribute(ImportScheduleMapping.MaxBytes + 64 * 1024))
             .WithSummary("Upload or replace the file for the next occurrence");
@@ -87,7 +87,7 @@ public static class ImportScheduleRoutes
         var entity = ImportScheduleMapping.NormalizeEntity(request.Entity);
         if (entity is null || request.Name?.Trim() is not { Length: > 0 and <= 120 } name ||
             request.Frequency is not ("OneTime" or "Daily" or "Weekly" or "Monthly"))
-            return Results.BadRequest(new { error = "Provide a schedule name, Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, Customer, Vendor, Item, or Account, and OneTime, Daily, Weekly, or Monthly" });
+            return Results.BadRequest(new { error = "Provide a schedule name, a supported import entity, and OneTime, Daily, Weekly, or Monthly" });
         var preset = await db.MappingPresets.AsNoTracking().SingleOrDefaultAsync(x => x.Id == request.PresetId &&
             x.OrganizationId == tenant.OrganizationId && x.RealmId == request.RealmId && x.Entity == entity, ct);
         if (preset is null) return Results.NotFound(new { error = "mapping_preset_not_found" });

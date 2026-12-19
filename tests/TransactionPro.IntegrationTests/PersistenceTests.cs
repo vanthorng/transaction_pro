@@ -297,8 +297,13 @@ public class PersistenceTests
             }
             var results = await Task.WhenAll(TryConnectAsync(oauth, "other-org", "first"),
                 TryConnectAsync(other, "competing", "second"));
-            Assert.Single(results.Where(x => x));
+            Assert.Single(results, connected => connected);
             Assert.Equal(2, handler.Calls); // One token exchange and one company verification.
+            var winner = await db.RealmConnections.SingleAsync(x => x.OrganizationId == org.Id && x.IsConnected);
+            var reconnect = await oauth.BeginAsync(org.Id.ToString(), owner.Id, CancellationToken.None);
+            var state = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(reconnect.Query)["state"].ToString();
+            await oauth.CompleteAsync(state, "reconnect-code", winner.RealmId, CancellationToken.None);
+            Assert.Equal(4, handler.Calls);
             Assert.Equal(1, await db.RealmConnections.CountAsync(x => x.OrganizationId == org.Id && x.IsConnected));
         }
     }

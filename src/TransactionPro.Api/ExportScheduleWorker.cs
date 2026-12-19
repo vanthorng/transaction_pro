@@ -129,9 +129,8 @@ public sealed class ExportScheduleWorker(IServiceScopeFactory scopes, ILogger<Ex
         return true;
     }
 
-    private static async Task<bool> HasAccessAsync(ImportDbContext db, Guid organizationId, CancellationToken ct) =>
-        await SubscriptionStore.ActiveTrials(db, DateTimeOffset.UtcNow).AnyAsync(x => x.OrganizationId == organizationId, ct) ||
-        organizationId == TenantIds.Legacy && await db.Organizations.AnyAsync(x => x.Id == organizationId && !x.IsClaimed, ct);
+    private static Task<bool> HasAccessAsync(ImportDbContext db, Guid organizationId, CancellationToken ct) =>
+        SubscriptionStore.ActiveTrials(db, DateTimeOffset.UtcNow).AnyAsync(x => x.OrganizationId == organizationId, ct);
 
     private static Task FailQueuedAsync(ImportDbContext db, Guid id, string reason, CancellationToken ct) =>
         db.ExportJobs.Where(x => x.Id == id && x.Status == "Running")

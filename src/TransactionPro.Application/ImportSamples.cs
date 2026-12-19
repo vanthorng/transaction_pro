@@ -1,0 +1,90 @@
+namespace TransactionPro.Application;
+
+public sealed record ImportSample(string Entity, string Region, string[] Headers, string[][] Rows, string Guidance)
+{
+    public string FileName => $"import-{Entity}-{Region}.xlsx";
+}
+
+public static class ImportSamples
+{
+    private const string TransactionDate = "2026-01-15";
+    private const string ReferenceGuidance = "Replace the reference, customer or vendor, item, account, and tax values shown with values for your QuickBooks company.";
+    private const string PaymentGuidance = "Replace the reference and numeric IDs with the existing open document, customer or vendor, and account IDs from your QuickBooks company.";
+    private const string LedgerGuidance = "Replace the reference and numeric account IDs with values for your QuickBooks company.";
+
+    public static IReadOnlyList<ImportSample> All { get; } =
+    [
+        .. Regional("us"), .. Regional("non-us"),
+        new("Payment", "any", PreviewPaymentImports.MappingSchema(PaymentImportEntity.Payment).Required,
+            [["SAMPLE-PAY-01", "310", "101", "40", TransactionDate, "75.00"],
+             ["SAMPLE-PAY-01", "311", "", "", "", "25.00"]],
+            PaymentGuidance + " Rows with the same RefNumber form one customer payment."),
+        Payment(PaymentImportEntity.BillPayment, ["SAMPLE-BPAY-01", "410", "201", "40", TransactionDate, "100.00"]),
+        new("JournalEntry", "any", ["RefNumber", "TxnDate", "AccountId", "Amount", "PostingType", "Description"],
+            [["SAMPLE-JE-01", TransactionDate, "40", "100.00", "Debit", "Example debit"],
+             ["SAMPLE-JE-01", TransactionDate, "55", "100.00", "Credit", "Example credit"]],
+            LedgerGuidance + " Use equal debit and credit totals."),
+        new("Deposit", "any", ["RefNumber", "TxnDate", "DepositToAccountId", "AccountId", "Amount"],
+            [["SAMPLE-DEP-01", TransactionDate, "40", "55", "100.00"]],
+            LedgerGuidance + " Use a different source account from the destination bank account."),
+        new("Expense", "any", ["RefNumber", "TxnDate", "PaymentAccountId", "PaymentType", "ExpenseAccountId", "Amount", "VendorId", "Description"],
+            [["SAMPLE-EXP-01", TransactionDate, "40", "Check", "55", "100.00", "201", "Example office supplies"]],
+            LedgerGuidance + " Replace the optional VendorId and select the payment type for the funding account."),
+        new("CreditCardCredit", "any", ["RefNumber", "TxnDate", "PaymentAccountId", "ExpenseAccountId", "Amount", "VendorId", "Description"],
+            [["SAMPLE-CCC-01", TransactionDate, "42", "55", "25.00", "201", "Example refund"]],
+            LedgerGuidance + " Use an active credit card account and a positive amount."),
+        new("LinkedDeposit", "any", ["RefNumber", "TxnDate", "DepositToAccountId", "LinkedTxnType", "LinkedTxnId", "Amount", "PrivateNote"],
+            [["SAMPLE-DEP-02", TransactionDate, "40", "Payment", "310", "75.00", "Example bank deposit"],
+             ["SAMPLE-DEP-02", "", "", "SalesReceipt", "311", "25.00", ""]],
+            "Use Deposit imports in Scalar. Replace the bank account ID and enter the IDs and full amounts of existing Payments and Sales Receipts in Undeposited Funds."),
+        new("Transfer", "any", ["RefNumber", "TxnDate", "FromAccountId", "ToAccountId", "Amount"],
+            [["SAMPLE-XFER-01", TransactionDate, "40", "41", "100.00"]],
+            LedgerGuidance + " Use one row per completed transfer between two active bank accounts."),
+        new("Customer", "any", ["DisplayName", "PrimaryEmail", "Active"],
+            [["Example Customer", "customer@example.test", "true"]], "Replace the example name and contact details."),
+        new("Vendor", "any", ["DisplayName", "PrimaryEmail", "Active"],
+            [["Example Vendor", "vendor@example.test", "true"]], "Replace the example name and contact details."),
+        new("Item", "any", ["Name", "Type", "SKU", "IncomeAccount", "UnitPrice"],
+            [["Example Service", "Service", "SAMPLE-01", "Services", "100.00"]],
+            "Replace the example item details and use an existing QuickBooks income account."),
+        new("Account", "any", ["Name", "AccountType", "AccountSubType", "AccountNumber"],
+            [["Example Service Income", "Income", "ServiceFeeIncome", "4100"]],
+            "Use an account name and number suitable for your chart of accounts.")
+    ];
+
+    private static IEnumerable<ImportSample> Regional(string region)
+    {
+        var us = region == "us";
+        string[] salesTaxHeaders = us ? ["LineTaxable"] : ["LineTaxCode", "AmountsInclTax"];
+        string[] salesTaxValues = us ? ["TAX"] : ["VAT", "TaxExcluded"];
+        string[] purchaseTaxHeaders = us ? [] : ["LineTaxCode", "AmountsInclTax"];
+        string[] expenseTaxHeaders = us ? [] : ["ExpenseTaxCode", "AmountsInclTax"];
+        string[] purchaseTaxValues = us ? [] : salesTaxValues;
+        string[] salesHeaders = [.. PreviewSalesDocuments.RequiredFields, "LineQty", "LineUnitPrice", .. salesTaxHeaders];
+        yield return new("Invoice", region, salesHeaders,
+            [SaleLine("SAMPLE-INV-01", "Consulting", "100.00", salesTaxValues),
+             SaleLine("SAMPLE-INV-01", "Training", "50.00", salesTaxValues)], ReferenceGuidance);
+        yield return new("SalesReceipt", region, salesHeaders,
+            [SaleLine("SAMPLE-SR-01", "Consulting", "100.00", salesTaxValues)], ReferenceGuidance);
+        yield return new("RefundReceipt", region, [.. salesHeaders, "DepositToAccount", "PaymentRefNumber"],
+            [[.. SaleLine("SAMPLE-RR-01", "Consulting", "100.00", salesTaxValues), "Checking", "REFUND-01"]],
+            ReferenceGuidance + " Use the funding account and reference for a refund already issued.");
+        yield return new("CreditMemo", region, salesHeaders,
+            [SaleLine("SAMPLE-CM-01", "Consulting", "100.00", salesTaxValues)], ReferenceGuidance);
+        yield return new("Estimate", region, [.. salesHeaders, "ExpirationDate"],
+            [[.. SaleLine("SAMPLE-EST-01", "Consulting", "100.00", salesTaxValues), "2026-02-15"]], ReferenceGuidance);
+        yield return new("Bill", region, [.. PreviewBills.RequiredBillFields, "ExpenseAccount", "ExpenseAmount", .. expenseTaxHeaders],
+            [["SAMPLE-BILL-01", "Example Vendor", TransactionDate, "Office Supplies", "100.00", .. purchaseTaxValues]], ReferenceGuidance);
+        yield return new("VendorCredit", region, [.. PreviewBills.RequiredBillFields, "ExpenseAccount", "ExpenseAmount", .. expenseTaxHeaders],
+            [["SAMPLE-VC-01", "Example Vendor", TransactionDate, "Office Supplies", "100.00", .. purchaseTaxValues]], ReferenceGuidance);
+        yield return new("PurchaseOrder", region, [.. PreviewBills.RequiredPurchaseOrderFields, "LineQty", "LineUnitPrice", .. purchaseTaxHeaders],
+            [["SAMPLE-PO-01", "Example Vendor", TransactionDate, "Accounts Payable", "Office Supplies", "1", "100.00", .. purchaseTaxValues]],
+            ReferenceGuidance);
+    }
+
+    private static string[] SaleLine(string reference, string item, string price, string[] taxValues) =>
+        [reference, "Example Customer", TransactionDate, item, "1", price, .. taxValues];
+
+    private static ImportSample Payment(PaymentImportEntity entity, string[] row) =>
+        new(entity.ToString(), "any", PreviewPaymentImports.MappingSchema(entity).Required, [row], PaymentGuidance);
+}

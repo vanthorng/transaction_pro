@@ -26,6 +26,19 @@ public sealed class ExportApiTests
     [InlineData("CreditMemo", "Balance", "8.25")]
     [InlineData("Estimate", "ExpirationDate", "2026-12-01")]
     [InlineData("PurchaseOrder", "POStatus", "Open")]
+    [InlineData("Payment", "PaymentRefNum", "REC-12")]
+    [InlineData("BillPayment", "BankAccountId", "15")]
+    [InlineData("JournalEntry", "TotalAmt", "125.50")]
+    [InlineData("Deposit", "DepositToAccountId", "12")]
+    [InlineData("RefundReceipt", "DepositToAccountId", "12")]
+    [InlineData("VendorCredit", "VendorId", "42")]
+    [InlineData("Transfer", "FromAccountId", "40")]
+    [InlineData("Expense", "PaymentType", "Check")]
+    [InlineData("CreditCardCredit", "Credit", "True")]
+    [InlineData("Class", "Name", "Example")]
+    [InlineData("Department", "ParentId", "15")]
+    [InlineData("Employee", "DisplayName", "\"Acme, Inc\"")]
+    [InlineData("Term", "DueDays", "30")]
     public async Task OwnerCanPreviewAndDownloadSelectedFields(string entity, string field, string expected)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
@@ -47,7 +60,9 @@ public sealed class ExportApiTests
         }
         client.DefaultRequestHeaders.Add("X-Organization-Id", orgId.ToString());
         using (var trial = await client.PostAsync("/api/subscriptions/trial", null)) trial.EnsureSuccessStatusCode();
-        var dateFilters = entity is "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder";
+        var payment = entity is "Payment" or "BillPayment";
+        var dateFilters = payment || entity is "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder"
+            or "JournalEntry" or "Deposit" or "RefundReceipt" or "VendorCredit" or "Transfer" or "Expense" or "CreditCardCredit";
         var from = dateFilters ? "2026-11-01" : null;
         var to = dateFilters ? "2026-11-30" : null;
         var request = new { realmId = "export-realm", entity, fields = new[] { field, "Id" }, from, to };
@@ -80,6 +95,14 @@ public sealed class ExportApiTests
             oneSided.EnsureSuccessStatusCode();
             var oneSidedBody = await oneSided.Content.ReadFromJsonAsync<JsonElement>();
             Assert.Equal($"{entity}::2026-11-30", oneSidedBody.GetProperty("rows")[0].GetProperty("DocNumber").GetString());
+        }
+        if (payment)
+        {
+            using var oneSided = await client.PostAsJsonAsync("/api/exports/preview",
+                request with { fields = ["TxnDate"], to = null });
+            oneSided.EnsureSuccessStatusCode();
+            var oneSidedBody = await oneSided.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("2026-11-01", oneSidedBody.GetProperty("rows")[0].GetProperty("TxnDate").GetString());
         }
         using var response = await client.PostAsJsonAsync("/api/exports", request);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
@@ -142,6 +165,11 @@ public sealed class ExportApiTests
     [Theory]
     [InlineData("SalesReceipt", "CreditMemo", null)]
     [InlineData("Estimate", "PurchaseOrder", 5)]
+    [InlineData("Payment", "BillPayment", 7)]
+    [InlineData("BillPayment", "Payment", 30)]
+    [InlineData("JournalEntry", "Deposit", 4)]
+    [InlineData("RefundReceipt", "VendorCredit", null)]
+    [InlineData("Transfer", "JournalEntry", 6)]
     public async Task ScheduledTransactionExportsUseDateRangesAndExposeScopedRunHistory(
         string recurringEntity, string oneTimeEntity, int? lookbackDays)
     {
@@ -167,7 +195,7 @@ public sealed class ExportApiTests
         var from = new DateOnly(2026, 12, 1);
         var to = new DateOnly(2026, 12, 31);
         var now = DateTimeOffset.UtcNow;
-        var recurringRequest = new CreateExportScheduleRequest(realm, recurringEntity, ["DocNumber", "Id"],
+        var recurringRequest = new CreateExportScheduleRequest(realm, recurringEntity, [ReferenceColumn(recurringEntity), "Id"],
             "Daily", zoneId, now.AddHours(1), From: from, To: to);
         using var reversed = await client.PostAsJsonAsync("/api/schedules", recurringRequest with { From = to, To = from });
         Assert.Equal(HttpStatusCode.BadRequest, reversed.StatusCode);
@@ -179,7 +207,8 @@ public sealed class ExportApiTests
         var recurring = await CreateScheduleAsync(recurringRequest);
         var oneTime = await CreateScheduleAsync(recurringRequest with
         {
-            Entity = oneTimeEntity, Frequency = "OneTime", From = null, To = lookbackDays is null ? to : null, LookbackDays = lookbackDays
+            Entity = oneTimeEntity, Fields = [ReferenceColumn(oneTimeEntity), "Id"], Frequency = "OneTime",
+            From = null, To = lookbackDays is null ? to : null, LookbackDays = lookbackDays
         });
         var recurringPath = $"/api/schedules/{recurring}/runs";
         var oneTimePath = $"/api/schedules/{oneTime}/runs";
@@ -238,12 +267,20 @@ public sealed class ExportApiTests
         using var deniedDownload = await client.GetAsync(oneTimeRun.GetProperty("downloadUrl").GetString());
         Assert.Equal(HttpStatusCode.NotFound, deniedDownload.StatusCode);
 
+        static string ReferenceColumn(string entity) => entity switch
+        {
+            "Payment" => "PaymentRefNum",
+            "Deposit" or "Transfer" => "TxnDate",
+            _ => "DocNumber"
+        };
+
         async Task AssertExportAsync(JsonElement run, string entity, DateOnly? effectiveFrom, DateOnly effectiveTo)
         {
             Assert.Equal(entity, run.GetProperty("entity").GetString());
             Assert.Equal(effectiveFrom, run.GetProperty("from").Deserialize<DateOnly?>());
             Assert.Equal(effectiveTo, run.GetProperty("to").Deserialize<DateOnly>());
-            var expected = FormattableString.Invariant($"DocNumber,Id\r\n{entity}:{effectiveFrom:yyyy-MM-dd}:{effectiveTo:yyyy-MM-dd},7\r\n");
+            var expected = FormattableString.Invariant(
+                $"{ReferenceColumn(entity)},Id\r\n{entity}:{effectiveFrom:yyyy-MM-dd}:{effectiveTo:yyyy-MM-dd},7\r\n");
             Assert.Equal(expected, await client.GetStringAsync(run.GetProperty("downloadUrl").GetString()));
         }
 
@@ -319,8 +356,10 @@ public sealed class ExportApiTests
         Assert.True(failed);
     }
 
-    [Fact]
-    public async Task QueuedScheduleDoesNotExportAfterCreatorLosesAccess()
+    [Theory]
+    [InlineData(false, "company_access_removed")]
+    [InlineData(true, "trial_expired")]
+    public async Task QueuedLegacyScheduleRequiresAnActiveTrialAndCreatorAccess(bool trialExpired, string expectedError)
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
         await postgres.StartAsync();
@@ -332,10 +371,14 @@ public sealed class ExportApiTests
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            await db.OrganizationSubscriptions.Where(x => x.OrganizationId == TenantIds.Legacy && x.PlanKey == "trial")
+                .ExecuteUpdateAsync(x => x.SetProperty(y => y.StartedAt, now.AddDays(trialExpired ? -31 : -1))
+                    .SetProperty(y => y.EndsAt, now.AddDays(trialExpired ? -1 : 29)));
             db.RealmConnections.Add(new RealmConnection { RealmId = "revoked", OperatorId = "admin" });
             var schedule = new ExportSchedule
             {
-                OrganizationId = TenantIds.Legacy, CreatedByUserId = Guid.NewGuid(),
+                OrganizationId = TenantIds.Legacy, CreatedByUserId = trialExpired ? null : Guid.NewGuid(),
                 RealmId = "revoked", Entity = "Customer", FieldsJson = "[\"Id\"]",
                 Active = false, NextRunAt = DateTimeOffset.UtcNow.AddHours(1)
             };
@@ -357,9 +400,9 @@ public sealed class ExportApiTests
             using var scope = factory.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
             var job = await db.ExportJobs.FindAsync(jobId);
-            if (job?.Status == "Failed") { error = job.Error; break; }
+            if (job?.Status is "Failed" or "Completed") { error = job.Error; break; }
         }
-        Assert.Equal("company_access_removed", error);
+        Assert.Equal(expectedError, error);
     }
 
     private sealed class FakeExportGateway : IExportGateway
@@ -369,15 +412,31 @@ public sealed class ExportApiTests
             Task.FromResult<IReadOnlyList<IReadOnlyDictionary<string, string>>>([
                 new Dictionary<string, string> { ["Id"] = "7", ["DisplayName"] = "Acme, Inc",
                     ["CompanyName"] = "Supply Co", ["Sku"] = "A-100", ["AccountNumber"] = "1100", ["VendorId"] = "42",
-                    ["DepositToAccountId"] = spec.Entity == "SalesReceipt" &&
+                    ["DepositToAccountId"] = spec.Entity is ("SalesReceipt" or "Deposit" or "RefundReceipt") &&
                         from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "12" : "",
+                    ["PaymentType"] = spec.Entity == "Expense" &&
+                        from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "Check" : "",
+                    ["Credit"] = spec.Entity == "CreditCardCredit" &&
+                        from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "True" : "",
+                    ["TotalAmt"] = "125.50", ["FromAccountId"] = "40", ["Name"] = "Example",
+                    ["ParentId"] = "15", ["DueDays"] = "30",
                     ["Balance"] = spec.Entity == "CreditMemo" &&
                         from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "8.25" : "",
                     ["ExpirationDate"] = spec.Entity == "Estimate" &&
                         from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "2026-12-01" : "",
                     ["POStatus"] = spec.Entity == "PurchaseOrder" &&
                         from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "Open" : "",
-                    ["DocNumber"] = spec.Entity is "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder"
+                    ["PaymentRefNum"] = spec.Entity == "Payment"
+                        ? from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30)
+                            ? "REC-12" : FormattableString.Invariant($"Payment:{from:yyyy-MM-dd}:{to:yyyy-MM-dd}")
+                        : "",
+                    ["BankAccountId"] = spec.Entity == "BillPayment" &&
+                        from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "15" : "",
+                    ["TxnDate"] = spec.Entity is "Deposit" or "Transfer"
+                        ? FormattableString.Invariant($"{spec.Entity}:{from:yyyy-MM-dd}:{to:yyyy-MM-dd}")
+                        : to is null ? FormattableString.Invariant($"{from:yyyy-MM-dd}") : "",
+                    ["DocNumber"] = spec.Entity is "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder" or "BillPayment"
+                        or "JournalEntry" or "RefundReceipt" or "VendorCredit"
                         ? FormattableString.Invariant($"{spec.Entity}:{from:yyyy-MM-dd}:{to:yyyy-MM-dd}")
                         : from is DateOnly start && to is DateOnly end && end.DayNumber - start.DayNumber == 5
                             ? "scheduled-bill-window" : "no-window" }

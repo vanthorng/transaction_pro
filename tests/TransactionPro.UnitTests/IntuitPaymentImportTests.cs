@@ -8,6 +8,29 @@ namespace TransactionPro.UnitTests;
 
 public sealed class IntuitPaymentImportTests
 {
+    [Fact]
+    public void GroupedPaymentSerializesAndConfirmsEachInvoiceApplication()
+    {
+        var date = new DateOnly(2026, 12, 14);
+        var payment = new PreparedPayment("REC-12", "", "31", "41", date, 45.50m, "", null, [2, 3], [],
+            [new("21", 25.50m, new("31", "0", 100m, null), 2),
+             new("22", 20m, new("31", "2", 40m, null), 3)]);
+        var request = Assert.IsType<Payment>(IntuitQboGateway.BuildRecordedPayment(PaymentImportEntity.Payment, payment));
+        using var json = JsonDocument.Parse(new JsonObjectSerializer().Serialize(request));
+        Assert.Equal(45.50m, json.RootElement.GetProperty("TotalAmt").GetDecimal());
+        Assert.False(json.RootElement.GetProperty("ProcessPayment").GetBoolean());
+        var lines = json.RootElement.GetProperty("Line").EnumerateArray().ToArray();
+        Assert.Equal(new[] { 25.50m, 20m }, lines.Select(line => line.GetProperty("Amount").GetDecimal()));
+        Assert.Equal(new[] { "21", "22" }, lines.Select(line => line.GetProperty("LinkedTxn")[0].GetProperty("TxnId").GetString()));
+        Assert.All(lines, line => Assert.Equal("Invoice", line.GetProperty("LinkedTxn")[0].GetProperty("TxnType").GetString()));
+
+        Array.Reverse(request.Line);
+        Assert.True(IntuitQboGateway.MatchesPaymentAllocations(request.Line, PaymentImportEntity.Payment, payment));
+        request.Line[0].Amount = 25.50m;
+        request.Line[1].Amount = 20m;
+        Assert.False(IntuitQboGateway.MatchesPaymentAllocations(request.Line, PaymentImportEntity.Payment, payment));
+    }
+
     [Theory]
     [InlineData(PaymentImportEntity.Payment, "Invoice")]
     [InlineData(PaymentImportEntity.BillPayment, "Bill")]
@@ -15,7 +38,10 @@ public sealed class IntuitPaymentImportTests
     {
         var payment = new PreparedPayment("REC-12", "21", "31", "41", new DateOnly(2026, 12, 14), 25.50m,
             "Recorded previously", new("31", "0", 100m, "51"), [2], []);
-        var request = IntuitQboGateway.BuildRecordedPayment(entity, payment);
+        // Old preview payloads omitted allocations for both transaction types.
+        var snapshot = JsonSerializer.Serialize(payment);
+        Assert.DoesNotContain("Allocations", snapshot);
+        var request = IntuitQboGateway.BuildRecordedPayment(entity, JsonSerializer.Deserialize<PreparedPayment>(snapshot)!);
         Assert.Equal(entity.ToString(), request.GetType().Name);
         using var json = JsonDocument.Parse(new JsonObjectSerializer().Serialize(request));
         var data = json.RootElement;

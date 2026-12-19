@@ -55,9 +55,16 @@ public static partial class ApiRoutes
         MapSalesDocumentImport(app, SalesDocumentEntity.SalesReceipt, "sales-receipts", "Sales Receipt");
         MapSalesDocumentImport(app, SalesDocumentEntity.CreditMemo, "credit-memos", "Credit Memo");
         MapSalesDocumentImport(app, SalesDocumentEntity.Estimate, "estimates", "Estimate");
-        MapPurchaseOrderImport(app);
+        MapSalesDocumentImport(app, SalesDocumentEntity.RefundReceipt, "refund-receipts", "Refund Receipt");
+        MapPurchaseDocumentImport(app, PurchaseDocumentEntity.PurchaseOrder, "purchase-orders", "Purchase Order");
+        MapPurchaseDocumentImport(app, PurchaseDocumentEntity.VendorCredit, "vendor-credits", "Vendor Credit");
         MapPaymentImport(app, PaymentImportEntity.Payment, "payments", "Payment");
         MapPaymentImport(app, PaymentImportEntity.BillPayment, "bill-payments", "Bill Payment");
+        MapLedgerImport(app, LedgerImportEntity.JournalEntry, "journal-entries", "Journal Entry");
+        MapLedgerImport(app, LedgerImportEntity.Deposit, "deposits", "Deposit");
+        MapLedgerImport(app, LedgerImportEntity.Transfer, "transfers", "Transfer");
+        MapLedgerImport(app, LedgerImportEntity.Expense, "expenses", "Expense");
+        MapLedgerImport(app, LedgerImportEntity.CreditCardCredit, "credit-card-credits", "Credit Card Credit");
         app.MapPost("/api/imports/bills/preview",
             (HttpRequest request, PreviewBills preview, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
                 BillPreview(request, preview, db, tenant, ct))
@@ -104,12 +111,12 @@ public static partial class ApiRoutes
             if (!await tenant.CanUseCompanyAsync(db, body.RealmId, ct)) return Results.NotFound();
             var entity = ImportScheduleMapping.NormalizeEntity(body.Entity ?? "Invoice");
             if (entity is null || string.IsNullOrWhiteSpace(body.Name) || body.Fields is null)
-                return Results.BadRequest(new { error = "Provide a name, mapping fields, and Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, Payment, BillPayment, Customer, Vendor, Item, or Account entity" });
+                return Results.BadRequest(new { error = "Provide a name, mapping fields, and a supported import entity" });
             var region = ImportScheduleMapping.RequiresRegion(entity)
                 ? body.Region?.ToUpperInvariant() switch { "US" => "US", "NONUS" => "NonUS", _ => null }
                 : body.Region?.ToUpperInvariant() switch { null or "ANY" => ImportScheduleMapping.AnyRegion, _ => null };
             if (region is null)
-                return Results.BadRequest(new { error = "Use US or NonUS for Invoice, Bill, SalesReceipt, CreditMemo, Estimate, and PurchaseOrder mappings. Omit the region or use Any for payments and list mappings." });
+                return Results.BadRequest(new { error = "Use US or NonUS for Invoice, Bill, SalesReceipt, CreditMemo, Estimate, PurchaseOrder, RefundReceipt, and VendorCredit mappings. Omit the region or use Any for other entities." });
             try
             {
                 if (entity != "Invoice") _ = ImportScheduleMapping.Parse(entity, JsonSerializer.Serialize(body.Fields));
@@ -272,7 +279,7 @@ public static partial class ApiRoutes
     }
 
     private static async Task<IResult> BillPreview(HttpRequest request, PreviewBills preview, ImportDbContext db,
-        RequestTenant tenant, CancellationToken ct, bool purchaseOrder = false)
+        RequestTenant tenant, CancellationToken ct, PurchaseDocumentEntity entity = PurchaseDocumentEntity.Bill)
     {
         if (!request.HasFormContentType) return Results.BadRequest(new { error = "Use multipart form data" });
         try
@@ -285,21 +292,26 @@ public static partial class ApiRoutes
                 !regionText.Equals("NonUS", StringComparison.OrdinalIgnoreCase))
                 return Results.BadRequest(new { error = "region must be US or NonUS" });
             var file = form.Files.GetFile("file");
-            if (file is null || file.Length == 0 || file.Length > 10 * 1024 * 1024 || (purchaseOrder && form.Files.Count != 1))
+            if (file is null || file.Length == 0 || file.Length > 10 * 1024 * 1024 ||
+                (entity != PurchaseDocumentEntity.Bill && form.Files.Count != 1))
                 return Results.BadRequest(new { error = "File must be 1 byte to 10 MB" });
             await using var stream = file.OpenReadStream();
             var sheet = form["sheetName"].ToString();
             var result = await preview.ExecuteAsync(tenant.OperatorId, realmId, Enum.Parse<Region>(regionText, true),
-                file.FileName, stream, sheet.Length == 0 ? null : sheet, ct, purchaseOrder: purchaseOrder);
-            return purchaseOrder
-                ? Results.Ok(new PurchaseOrderPreviewResult(result.JobId, result.PreviewVersion, result.SheetNames,
-                    result.Headers, result.IgnoredHeaders, result.Bills))
-                : Results.Ok(result);
+                file.FileName, stream, sheet.Length == 0 ? null : sheet, ct, entity: entity);
+            return entity switch
+            {
+                PurchaseDocumentEntity.PurchaseOrder => Results.Ok(new PurchaseOrderPreviewResult(result.JobId, result.PreviewVersion,
+                    result.SheetNames, result.Headers, result.IgnoredHeaders, result.Bills)),
+                PurchaseDocumentEntity.VendorCredit => Results.Ok(new VendorCreditPreviewResult(result.JobId, result.PreviewVersion,
+                    result.SheetNames, result.Headers, result.IgnoredHeaders, result.Bills)),
+                _ => Results.Ok(result)
+            };
         }
         catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
         catch (Microsoft.VisualBasic.FileIO.MalformedLineException)
         { return Results.BadRequest(new { error = "Malformed CSV row" }); }
-        catch (Exception ex) when (purchaseOrder && ex is
+        catch (Exception ex) when (entity != PurchaseDocumentEntity.Bill && ex is
             (DocumentFormat.OpenXml.Packaging.OpenXmlPackageException or System.Xml.XmlException or FormatException))
         { return Results.BadRequest(new { error = "Malformed XLSX file." }); }
         catch (Exception ex) when (ex is HttpRequestException or Intuit.Ipp.Exception.IdsException)
@@ -327,8 +339,9 @@ public static partial class ApiRoutes
         var references = job.Entity switch
         {
             "Payment" or "BillPayment" => (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
-            "Bill" or "PurchaseOrder" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
-            "SalesReceipt" or "CreditMemo" or "Estimate" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
+            "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit" => (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
+            "Bill" or "PurchaseOrder" or "VendorCredit" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
+            "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.SourceRows)),
             "Item" or "Account" => (JsonSerializer.Deserialize<PreparedCatalogEntry[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.Name, x.SourceRows)),
             _ => (JsonSerializer.Deserialize<PreparedInvoice[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows))

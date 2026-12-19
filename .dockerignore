@@ -3,6 +3,7 @@
 .dotnet
 .superpowers
 .env
+.samples
 **/bin
 **/obj
 tests
