@@ -8,8 +8,13 @@ public static partial class ApiRoutes
     {
         var group = app.MapGroup($"/api/imports/{path}").WithTags($"{label} imports");
         var (supported, required) = PreviewLedgerImports.MappingSchema(entity);
-        var layout = entity == LedgerImportEntity.Transfer ? "Use one row per transfer and a unique RefNumber."
-            : "Lines with the same RefNumber form one document.";
+        var layout = entity switch
+        {
+            LedgerImportEntity.Transfer => "Use one row per transfer and a unique RefNumber.",
+            LedgerImportEntity.Expense => "Group lines by RefNumber. Use positive amounts and Cash, Check, or CreditCard for PaymentType.",
+            LedgerImportEntity.CreditCardCredit => "Group lines by RefNumber. Use positive amounts and an active credit card payment account.",
+            _ => "Lines with the same RefNumber form one document."
+        };
         group.MapPost("/preview", (HttpRequest request, PreviewLedgerImports preview, ImportDbContext db,
             RequestTenant tenant, CancellationToken ct) => PreviewImportUploadAsync(request, db, tenant,
                 (realm, name, stream, sheet) => preview.ExecuteAsync(tenant.OperatorId, realm, entity, name, stream, sheet, ct),

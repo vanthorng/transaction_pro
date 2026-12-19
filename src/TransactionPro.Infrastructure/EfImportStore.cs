@@ -107,7 +107,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             {
                 "Customer" or "Vendor" => "ContactDisplayName",
                 "Item" or "Account" or "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" or "PurchaseOrder" or "VendorCredit"
-                    or "Payment" or "BillPayment" or "JournalEntry" or "Deposit" or "Transfer" => job.Entity,
+                    or "Payment" or "BillPayment" or "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit" => job.Entity,
                 _ => ""
             };
             var accountNumbers = job.Entity == "Account"
@@ -128,7 +128,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                     "SalesReceipt" or "CreditMemo" or "RefundReceipt" => PendingSales,
                     "Estimate" or "PurchaseOrder" or "VendorCredit" => PendingOrder,
                     "Payment" or "BillPayment" => PendingPayment,
-                    "JournalEntry" or "Deposit" or "Transfer" => PendingLedger,
+                    "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit" => PendingLedger,
                     _ => "Pending"
                 }
             }));
@@ -145,7 +145,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                     "Account" => "This account name or number is already reserved by an Account import in this QBO company",
                     "Item" => "This item name is already reserved by an Item import in this QBO company",
                     "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" or "PurchaseOrder" or "VendorCredit"
-                        or "JournalEntry" or "Deposit" or "Transfer" => "This document number is already reserved for this document type in this QBO company",
+                        or "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit" => "This document number is already reserved for this document type in this QBO company",
                     _ => "Invoice document number is already queued in this QBO company"
                 };
                 throw new InvalidOperationException(message, ex);
@@ -230,7 +230,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             return null;
         }
         if (job.Entity is "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" or "PurchaseOrder" or "VendorCredit"
-            or "Payment" or "BillPayment" or "JournalEntry" or "Deposit" or "Transfer")
+            or "Payment" or "BillPayment" or "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit")
         {
             if (!await RealmAllowedAsync(job.OperatorId, job.RealmId, ct) ||
                 !await SubscriptionStore.ActiveTrials(db, DateTimeOffset.UtcNow).AnyAsync(x => x.OrganizationId == job.OrganizationId, ct))
@@ -245,7 +245,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 return new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null,
                     Payment: payment, PaymentType: Enum.Parse<PaymentImportEntity>(job.Entity));
             }
-            if (job.Entity is "JournalEntry" or "Deposit" or "Transfer")
+            if (job.Entity is "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit")
             {
                 var ledgerDocument = (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Single(x => x.RefNumber == next.RefNumber);
                 return new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null,

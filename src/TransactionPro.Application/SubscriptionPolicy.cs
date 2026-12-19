@@ -8,8 +8,8 @@ public static class PlanCatalog
     public const int TrialCompanyLimit = 1;
     private static readonly IReadOnlyList<string> Features =
         ["InvoiceImport", "BillImport", "EstimateImport", "PurchaseOrderImport", "PaymentImport", "BillPaymentImport", "JournalEntryImport", "DepositImport", "SalesReceiptImport", "CreditMemoImport", "CustomerImport", "VendorImport", "ItemImport", "AccountImport", "InvoiceExport", "CustomerExport", "BillExport", "SalesReceiptExport", "CreditMemoExport", "EstimateExport", "PurchaseOrderExport", "PaymentExport", "BillPaymentExport", "VendorExport",
-            "RefundReceiptImport", "VendorCreditImport", "TransferImport",
-            "ItemExport", "AccountExport", "JournalEntryExport", "DepositExport", "RefundReceiptExport", "VendorCreditExport", "TransferExport",
+            "RefundReceiptImport", "VendorCreditImport", "TransferImport", "ExpenseImport", "CreditCardCreditImport",
+            "ItemExport", "AccountExport", "JournalEntryExport", "DepositExport", "RefundReceiptExport", "VendorCreditExport", "TransferExport", "ExpenseExport", "CreditCardCreditExport",
             "ClassExport", "DepartmentExport", "EmployeeExport", "TermExport", "InvoiceDelete", "BillDelete", "SalesReceiptDelete", "CreditMemoDelete", "EstimateDelete", "PurchaseOrderDelete", "PaymentDelete", "BillPaymentDelete",
             "RefundReceiptDelete", "VendorCreditDelete", "TransferDelete", "CustomerDeactivate", "VendorDeactivate", "ItemDeactivate",
             "AccountDeactivate", "CustomerReactivate", "VendorReactivate", "ItemReactivate", "AccountReactivate",

@@ -60,6 +60,8 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
                 ("Id", credit.Id), ("DocNumber", credit.DocNumber), ("TxnDate", TransactionDate(credit)),
                 ("VendorId", credit.VendorRef?.Value), ("TotalAmt", credit.TotalAmtSpecified ? Number(credit.TotalAmt) : null),
                 ("Currency", credit.CurrencyRef?.Value)), ct),
+            "Expense" or "CreditCardCredit" => ReadAsync<Purchase>(context, "Purchase", TransactionDateFilter(from, to),
+                PurchaseRow, ct, purchase => IntuitQboGateway.IsPurchaseDirection(purchase, spec.Entity == "CreditCardCredit")),
             "Transfer" => ReadAsync<Transfer>(context, "Transfer", TransactionDateFilter(from, to), TransferRow, ct),
             "Vendor" => ReadAsync<Vendor>(context, "Vendor", AllActiveStatuses, vendor => Row(
                 ("Id", vendor.Id), ("DisplayName", vendor.DisplayName), ("CompanyName", vendor.CompanyName),
@@ -91,7 +93,7 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
 
     private static async Task<IReadOnlyList<IReadOnlyDictionary<string, string>>> ReadAsync<T>(
         ServiceContext context, string entity, string where, Func<T, IReadOnlyDictionary<string, string>> map,
-        CancellationToken ct) where T : IEntity
+        CancellationToken ct, Func<T, bool>? include = null) where T : IEntity
     {
         var rows = new List<IReadOnlyDictionary<string, string>>();
         var service = new QueryService<T>(context);
@@ -101,9 +103,9 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
             var pageSize = start > RowLimit ? 1 : PageSize;
             var query = FormattableString.Invariant($"select * from {entity}{where} startposition {start} maxresults {pageSize}");
             var page = await Task.Run(() => service.ExecuteIdsQuery(query), ct);
-            if (rows.Count + page.Count > RowLimit)
+            if (start > RowLimit && page.Count > 0)
                 throw new ExportRowLimitException(RowLimit);
-            rows.AddRange(page.Select(map));
+            rows.AddRange((include is null ? page : page.Where(include)).Select(map));
             if (page.Count < pageSize) return rows;
         }
     }
@@ -144,6 +146,13 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
     internal static IReadOnlyDictionary<string, string> DepositRow(Deposit deposit) =>
         Row(("Id", deposit.Id), ("TxnDate", TransactionDate(deposit)), ("DepositToAccountId", deposit.DepositToAccountRef?.Value),
             ("TotalAmt", deposit.TotalAmtSpecified ? Number(deposit.TotalAmt) : null), ("Currency", deposit.CurrencyRef?.Value));
+
+    internal static IReadOnlyDictionary<string, string> PurchaseRow(Purchase purchase) =>
+        Row(("Id", purchase.Id), ("DocNumber", purchase.DocNumber), ("TxnDate", TransactionDate(purchase)),
+            ("PaymentAccountId", purchase.AccountRef?.Value), ("PaymentType", purchase.PaymentTypeSpecified ? purchase.PaymentType.ToString() : null),
+            ("PayeeId", purchase.EntityRef?.Value), ("PayeeType", purchase.EntityRef?.type),
+            ("TotalAmt", purchase.TotalAmtSpecified ? Number(purchase.TotalAmt) : null), ("Currency", purchase.CurrencyRef?.Value),
+            ("Credit", IntuitQboGateway.IsPurchaseDirection(purchase, true).ToString()), ("PrivateNote", purchase.PrivateNote));
 
     internal static IReadOnlyDictionary<string, string> TransferRow(Transfer transfer) =>
         Row(("Id", transfer.Id), ("TxnDate", TransactionDate(transfer)), ("FromAccountId", transfer.FromAccountRef?.Value),

@@ -237,7 +237,7 @@ public sealed class LedgerImportApiTests
             Task.FromResult<IReadOnlySet<string>>(documents.Select(x => x.RefNumber)
                 .Where(reference => reference == "DUP" || (Changed && reference == "LATE-DUP")).ToHashSet());
 
-        public Task<string> CreateLedgerDocumentAsync(string realmId, LedgerImportEntity entity, PreparedLedgerDocument document, CancellationToken ct)
+        public Task<string> CreateLedgerDocumentAsync(string realmId, LedgerImportEntity entity, PreparedLedgerDocument document, bool purchaseUsesGlobalTax, CancellationToken ct)
         {
             Created.Add((entity, document));
             return Task.FromResult("444");

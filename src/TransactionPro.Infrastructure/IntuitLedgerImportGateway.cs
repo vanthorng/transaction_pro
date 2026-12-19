@@ -54,14 +54,20 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
             return found;
         }
 
-        // Deposits and transfers use a stable reference in the memo.
+        // Some Purchase payment types do not retain DocNumber. Use the same date and memo key as deposits and transfers.
         foreach (var day in documents.GroupBy(x => x.Date))
         {
             var date = day.Key.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var filter = $"where TxnDate = '{date}'";
-            var notes = entity == LedgerImportEntity.Transfer
-                ? (await ReadCatalogAsync<Transfer>(context, "Transfer", filter, ct)).Select(row => row.PrivateNote).ToArray()
-                : (await ReadCatalogAsync<Deposit>(context, "Deposit", filter, ct)).Select(row => row.PrivateNote).ToArray();
+            var notes = entity switch
+            {
+                LedgerImportEntity.Transfer => (await ReadCatalogAsync<Transfer>(context, "Transfer", filter, ct)).Select(row => row.PrivateNote).ToArray(),
+                LedgerImportEntity.Expense or LedgerImportEntity.CreditCardCredit =>
+                    (await ReadCatalogAsync<Purchase>(context, "Purchase", filter, ct))
+                    .Where(row => IsPurchaseDirection(row, entity == LedgerImportEntity.CreditCardCredit))
+                    .Select(row => row.PrivateNote).ToArray(),
+                _ => (await ReadCatalogAsync<Deposit>(context, "Deposit", filter, ct)).Select(row => row.PrivateNote).ToArray()
+            };
             foreach (var document in day)
             {
                 if (notes.Any(note => MatchesReferenceNote(note, document.RefNumber)))
@@ -79,10 +85,10 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
     }
 
     public async Task<string> CreateLedgerDocumentAsync(string realmId, LedgerImportEntity entity,
-        PreparedLedgerDocument document, CancellationToken ct)
+        PreparedLedgerDocument document, bool purchaseUsesGlobalTax, CancellationToken ct)
     {
         var context = await Context(realmId, ct);
-        var useGlobalTax = false;
+        var useGlobalTax = purchaseUsesGlobalTax;
         if (entity == LedgerImportEntity.JournalEntry)
         {
             var country = (await GetCountryAsync(realmId, ct))?.Trim().ToUpperInvariant();
@@ -99,6 +105,7 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
                 JournalEntry journal => service.Add(journal),
                 Deposit deposit => service.Add(deposit),
                 Transfer transfer => service.Add(transfer),
+                Purchase purchase => service.Add(purchase),
                 _ => throw new ArgumentOutOfRangeException(nameof(entity))
             }, ct);
             if (created?.Id is not { Length: > 0 } id || !MatchesLedgerDocument(created, document))
@@ -144,12 +151,51 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
                 AmountSpecified = true,
                 PrivateNote = ReferenceNote(document)
             },
+            LedgerImportEntity.Expense or LedgerImportEntity.CreditCardCredit => BuildPurchase(entity, document, useGlobalTax),
             _ => throw new ArgumentOutOfRangeException(nameof(entity))
         };
         request.TxnDate = document.Date.ToDateTime(TimeOnly.MinValue);
         request.TxnDateSpecified = true;
         return request;
     }
+
+    private static Purchase BuildPurchase(LedgerImportEntity entity, PreparedLedgerDocument document, bool useGlobalTax)
+    {
+        var funding = document.Purchase ?? throw new ArgumentException("Purchase funding is required.", nameof(document));
+        if (funding.Credit != (entity == LedgerImportEntity.CreditCardCredit) ||
+            (funding.Credit && funding.PaymentType != ExpensePaymentType.CreditCard))
+            throw new ArgumentException("Purchase funding does not match the transaction type.", nameof(document));
+        return new Purchase
+        {
+            GlobalTaxCalculation = GlobalTaxCalculationEnum.NotApplicable,
+            GlobalTaxCalculationSpecified = useGlobalTax,
+            AccountRef = new ReferenceType { Value = funding.PaymentAccountId },
+            PaymentType = ToQboPaymentType(funding.PaymentType),
+            PaymentTypeSpecified = true,
+            Credit = funding.Credit,
+            CreditSpecified = funding.PaymentType == ExpensePaymentType.CreditCard,
+            EntityRef = funding.VendorId.Length == 0 ? null : new ReferenceType { Value = funding.VendorId, type = "Vendor" },
+            PrivateNote = ReferenceNote(document),
+            Line = document.Lines.Select(line => new Line
+            {
+                Amount = line.Amount, AmountSpecified = true,
+                Description = line.Description.Length == 0 ? null : line.Description,
+                DetailType = LineDetailTypeEnum.AccountBasedExpenseLineDetail, DetailTypeSpecified = true,
+                AnyIntuitObject = new AccountBasedExpenseLineDetail { AccountRef = new ReferenceType { Value = line.AccountId } }
+            }).ToArray()
+        };
+    }
+
+    private static PaymentTypeEnum ToQboPaymentType(ExpensePaymentType paymentType) => paymentType switch
+    {
+        ExpensePaymentType.Cash => PaymentTypeEnum.Cash,
+        ExpensePaymentType.Check => PaymentTypeEnum.Check,
+        ExpensePaymentType.CreditCard => PaymentTypeEnum.CreditCard,
+        _ => throw new ArgumentOutOfRangeException(nameof(paymentType))
+    };
+
+    internal static bool IsPurchaseDirection(Purchase purchase, bool credit) =>
+        credit ? purchase.CreditSpecified && purchase.Credit : !purchase.CreditSpecified || !purchase.Credit;
 
     private static string ReferenceNote(PreparedLedgerDocument document) =>
         PreviewLedgerImports.ReferenceNotePrefix(document.RefNumber) +
@@ -174,7 +220,7 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
         }
     };
 
-    private static bool MatchesLedgerDocument(Transaction result, PreparedLedgerDocument document)
+    internal static bool MatchesLedgerDocument(Transaction result, PreparedLedgerDocument document)
     {
         if (!result.TxnDateSpecified || DateOnly.FromDateTime(result.TxnDate) != document.Date)
             return false;
@@ -189,6 +235,18 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
         {
             JournalEntry journal => string.Equals(journal.DocNumber, document.RefNumber, StringComparison.OrdinalIgnoreCase) &&
                 lines.Zip(document.Lines).All(pair => MatchesJournalLine(pair.First, pair.Second)),
+            Purchase purchase => document.Purchase is { } funding &&
+                IsPurchaseDirection(purchase, funding.Credit) &&
+                purchase.TotalAmtSpecified && purchase.TotalAmt == document.Total &&
+                purchase.PaymentTypeSpecified && purchase.PaymentType == ToQboPaymentType(funding.PaymentType) &&
+                purchase.AccountRef?.Value == funding.PaymentAccountId &&
+                (funding.VendorId.Length == 0 ||
+                    (purchase.EntityRef?.Value == funding.VendorId &&
+                        (string.IsNullOrEmpty(purchase.EntityRef.type) ||
+                            purchase.EntityRef.type.Equals("Vendor", StringComparison.OrdinalIgnoreCase)))) &&
+                MatchesReferenceNote(purchase.PrivateNote, document.RefNumber) &&
+                lines.Zip(document.Lines).All(pair => pair.First.AmountSpecified && pair.First.Amount == pair.Second.Amount &&
+                    pair.First.AnyIntuitObject is AccountBasedExpenseLineDetail detail && detail.AccountRef?.Value == pair.Second.AccountId),
             Deposit deposit => deposit.DepositToAccountRef?.Value == document.DepositToAccountId &&
                 MatchesReferenceNote(deposit.PrivateNote, document.RefNumber) &&
                 lines.Zip(document.Lines).All(pair => pair.First.AmountSpecified && pair.First.Amount == pair.Second.Amount &&

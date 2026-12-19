@@ -33,6 +33,8 @@ public sealed class ExportApiTests
     [InlineData("RefundReceipt", "DepositToAccountId", "12")]
     [InlineData("VendorCredit", "VendorId", "42")]
     [InlineData("Transfer", "FromAccountId", "40")]
+    [InlineData("Expense", "PaymentType", "Check")]
+    [InlineData("CreditCardCredit", "Credit", "True")]
     [InlineData("Class", "Name", "Example")]
     [InlineData("Department", "ParentId", "15")]
     [InlineData("Employee", "DisplayName", "\"Acme, Inc\"")]
@@ -60,7 +62,7 @@ public sealed class ExportApiTests
         using (var trial = await client.PostAsync("/api/subscriptions/trial", null)) trial.EnsureSuccessStatusCode();
         var payment = entity is "Payment" or "BillPayment";
         var dateFilters = payment || entity is "Bill" or "SalesReceipt" or "CreditMemo" or "Estimate" or "PurchaseOrder"
-            or "JournalEntry" or "Deposit" or "RefundReceipt" or "VendorCredit" or "Transfer";
+            or "JournalEntry" or "Deposit" or "RefundReceipt" or "VendorCredit" or "Transfer" or "Expense" or "CreditCardCredit";
         var from = dateFilters ? "2026-11-01" : null;
         var to = dateFilters ? "2026-11-30" : null;
         var request = new { realmId = "export-realm", entity, fields = new[] { field, "Id" }, from, to };
@@ -412,6 +414,10 @@ public sealed class ExportApiTests
                     ["CompanyName"] = "Supply Co", ["Sku"] = "A-100", ["AccountNumber"] = "1100", ["VendorId"] = "42",
                     ["DepositToAccountId"] = spec.Entity is ("SalesReceipt" or "Deposit" or "RefundReceipt") &&
                         from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "12" : "",
+                    ["PaymentType"] = spec.Entity == "Expense" &&
+                        from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "Check" : "",
+                    ["Credit"] = spec.Entity == "CreditCardCredit" &&
+                        from == new DateOnly(2026, 11, 1) && to == new DateOnly(2026, 11, 30) ? "True" : "",
                     ["TotalAmt"] = "125.50", ["FromAccountId"] = "40", ["Name"] = "Example",
                     ["ParentId"] = "15", ["DueDays"] = "30",
                     ["Balance"] = spec.Entity == "CreditMemo" &&

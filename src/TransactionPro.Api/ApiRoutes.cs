@@ -63,6 +63,8 @@ public static partial class ApiRoutes
         MapLedgerImport(app, LedgerImportEntity.JournalEntry, "journal-entries", "Journal Entry");
         MapLedgerImport(app, LedgerImportEntity.Deposit, "deposits", "Deposit");
         MapLedgerImport(app, LedgerImportEntity.Transfer, "transfers", "Transfer");
+        MapLedgerImport(app, LedgerImportEntity.Expense, "expenses", "Expense");
+        MapLedgerImport(app, LedgerImportEntity.CreditCardCredit, "credit-card-credits", "Credit Card Credit");
         app.MapPost("/api/imports/bills/preview",
             (HttpRequest request, PreviewBills preview, ImportDbContext db, RequestTenant tenant, CancellationToken ct) =>
                 BillPreview(request, preview, db, tenant, ct))
@@ -337,7 +339,7 @@ public static partial class ApiRoutes
         var references = job.Entity switch
         {
             "Payment" or "BillPayment" => (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
-            "JournalEntry" or "Deposit" or "Transfer" => (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
+            "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit" => (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
             "Bill" or "PurchaseOrder" or "VendorCredit" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
             "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.SourceRows)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.SourceRows)),

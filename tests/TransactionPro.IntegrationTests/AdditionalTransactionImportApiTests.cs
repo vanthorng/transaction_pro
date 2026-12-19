@@ -22,6 +22,10 @@ public sealed class AdditionalTransactionImportApiTests
     [InlineData("VendorCredit", "vendor-credits", true, "REFERENCE_NOT_FOUND")]
     [InlineData("Transfer", "transfers", false, "SAME_TRANSFER_ACCOUNT")]
     [InlineData("Transfer", "transfers", true, "SAME_TRANSFER_ACCOUNT")]
+    [InlineData("Expense", "expenses", false, "INVALID_PAYMENT_ACCOUNT")]
+    [InlineData("Expense", "expenses", true, "INVALID_PAYMENT_ACCOUNT")]
+    [InlineData("CreditCardCredit", "credit-card-credits", false, "INVALID_PAYMENT_ACCOUNT")]
+    [InlineData("CreditCardCredit", "credit-card-credits", true, "INVALID_PAYMENT_ACCOUNT")]
     public async Task PreviewAndSubmitValidateSelectedRecordsAndProtectAgainstLateDuplicates(
         string entity, string route, bool workbook, string invalidCode)
     {
@@ -39,6 +43,17 @@ public sealed class AdditionalTransactionImportApiTests
             ["SKIP", .. fixture.Good.Skip(1)], ["LATE", .. fixture.Good.Skip(1)]]);
         var documents = preview.GetProperty(fixture.Collection).EnumerateArray().ToDictionary(row => Text(row, "refNumber")!);
         Assert.Empty(documents["GOOD"].GetProperty("issues").EnumerateArray());
+        if (entity is "Expense" or "CreditCardCredit")
+        {
+            var credit = entity == "CreditCardCredit";
+            var purchase = documents["GOOD"].GetProperty("purchase");
+            Assert.Equal(credit, purchase.GetProperty("credit").GetBoolean());
+            Assert.Equal(credit ? "CreditCard" : "Check", Text(purchase, "paymentType"));
+            Assert.Equal(credit ? "42" : "40", Text(purchase, "paymentAccountId"));
+            var line = Assert.Single(documents["GOOD"].GetProperty("lines").EnumerateArray());
+            Assert.Equal("51", Text(line, "accountId"));
+            Assert.Equal(25.50m, line.GetProperty("amount").GetDecimal());
+        }
         Assert.Contains(documents["INVALID"].GetProperty("issues").EnumerateArray(), issue => Text(issue, "code") == invalidCode);
         Assert.Empty(qbo.Created);
         var jobId = preview.GetProperty("jobId").GetGuid();
@@ -62,6 +77,20 @@ public sealed class AdditionalTransactionImportApiTests
         using var repeated = await client.PostAsJsonAsync($"{root}/{jobId}/submit", submit with { RefNumbers = ["GOOD"] });
         Assert.Equal(HttpStatusCode.Accepted, repeated.StatusCode);
         Assert.Single(qbo.Created);
+        if (entity is "Expense" or "CreditCardCredit")
+        {
+            var next = await PreviewAsync([fixture.Headers, ["SETTINGS", .. fixture.Good.Skip(1)]]);
+            var nextId = next.GetProperty("jobId").GetGuid();
+            qbo.FailCompanyRead = true;
+            var nextSubmit = new SubmitRequest(realm, next.GetProperty("previewVersion").GetInt32(), ["SETTINGS"]);
+            using var nextAccepted = await client.PostAsJsonAsync($"{root}/{nextId}/submit", nextSubmit);
+            Assert.Equal(HttpStatusCode.Accepted, nextAccepted.StatusCode);
+            var nextResult = await WaitForCompletionAsync(nextAccepted.Headers.Location!);
+            var failed = Assert.Single(nextResult.GetProperty("attempts").EnumerateArray());
+            Assert.Equal("Failed", Text(failed, "state"));
+            Assert.Equal("QBO_READ_FAILED", Text(failed, "errorCode"));
+            Assert.Single(qbo.Created);
+        }
 
         async Task<JsonElement> PreviewAsync(string[][] rows)
         {
@@ -192,6 +221,12 @@ public sealed class AdditionalTransactionImportApiTests
         "VendorCredit" => (["RefNumber", "Vendor", "TxnDate", "ExpenseAccount", "ExpenseAmount", "APAccount"],
             ["GOOD", "Acme", "2026-12-12", "Office", "25.50", "Payables"],
             ["INVALID", "Acme", "2026-12-12", "Unknown", "25.50", "Payables"], "vendorCredits"),
+        "Expense" => (["RefNumber", "PaymentAccountId", "TxnDate", "PaymentType", "ExpenseAccountId", "Amount"],
+            ["GOOD", "40", "2026-12-12", "Check", "51", "25.50"],
+            ["INVALID", "42", "2026-12-12", "Check", "51", "25.50"], "documents"),
+        "CreditCardCredit" => (["RefNumber", "PaymentAccountId", "TxnDate", "ExpenseAccountId", "Amount"],
+            ["GOOD", "42", "2026-12-12", "51", "25.50"],
+            ["INVALID", "40", "2026-12-12", "51", "25.50"], "documents"),
         _ => (["RefNumber", "FromAccountId", "TxnDate", "ToAccountId", "Amount"],
             ["GOOD", "40", "2026-12-12", "41", "25.50"],
             ["INVALID", "40", "2026-12-12", "40", "25.50"], "documents")
@@ -202,9 +237,11 @@ public sealed class AdditionalTransactionImportApiTests
     private sealed class FakeQuickBooks(string country = "US") : IQboGateway, IBillGateway, ISalesDocumentGateway, IVendorCreditGateway, ILedgerImportGateway
     {
         public volatile string? Existing;
+        public volatile bool FailCompanyRead;
         public ConcurrentBag<(string Entity, string RefNumber)> Created { get; } = [];
 
-        public Task<string> GetCountryAsync(string realmId, CancellationToken ct) => Task.FromResult(country);
+        public Task<string> GetCountryAsync(string realmId, CancellationToken ct) =>
+            FailCompanyRead ? throw new HttpRequestException("Company lookup failed.") : Task.FromResult(country);
         public Task<string?> FindCustomerIdAsync(string realmId, string name, CancellationToken ct) => Task.FromResult<string?>("101");
         public Task<string?> FindItemIdAsync(string realmId, string name, CancellationToken ct) => Task.FromResult<string?>("12");
         public Task<string?> FindTaxCodeIdAsync(string realmId, string name, CancellationToken ct) => Task.FromResult<string?>("13");
@@ -227,14 +264,14 @@ public sealed class AdditionalTransactionImportApiTests
         public Task<bool> IsSingleCurrencyAsync(string realmId, CancellationToken ct) => Task.FromResult(true);
         public Task<IReadOnlyDictionary<string, CatalogAccount>> ReadLedgerAccountsAsync(string realmId, string[] ids, CancellationToken ct) =>
             Task.FromResult<IReadOnlyDictionary<string, CatalogAccount>>(ids.ToDictionary(
-                id => id, id => new CatalogAccount(id, id, id, "Bank", null)));
+                id => id, id => new CatalogAccount(id, id, id, id switch { "42" => "CreditCard", "51" => "Expense", _ => "Bank" }, null)));
         public Task<IReadOnlySet<string>> ReadActiveLedgerContactsAsync(string realmId, ContactEntity entity, string[] ids, CancellationToken ct) =>
             throw new NotSupportedException();
         public Task<IReadOnlySet<string>> FindLedgerReferencesAsync(string realmId, LedgerImportEntity entity,
             IReadOnlyList<PreparedLedgerDocument> documents, CancellationToken ct) =>
             Task.FromResult<IReadOnlySet<string>>(documents.Where(document => document.RefNumber == Existing)
                 .Select(document => document.RefNumber).ToHashSet());
-        public Task<string> CreateLedgerDocumentAsync(string realmId, LedgerImportEntity entity, PreparedLedgerDocument document, CancellationToken ct) =>
+        public Task<string> CreateLedgerDocumentAsync(string realmId, LedgerImportEntity entity, PreparedLedgerDocument document, bool purchaseUsesGlobalTax, CancellationToken ct) =>
             RecordAsync(entity.ToString(), document.RefNumber);
 
         private Task<string?> FindAsync(string reference) => Task.FromResult(reference == Existing ? "789" : null);

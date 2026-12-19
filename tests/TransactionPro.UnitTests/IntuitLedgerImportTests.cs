@@ -34,6 +34,57 @@ public sealed class IntuitLedgerImportTests
         Assert.Equal("Credit", lines[1].GetProperty("JournalEntryLineDetail").GetProperty("PostingType").GetString());
     }
 
+    [Theory]
+    [InlineData(LedgerImportEntity.Expense, ExpensePaymentType.Cash, false, false)]
+    [InlineData(LedgerImportEntity.Expense, ExpensePaymentType.Check, false, false)]
+    [InlineData(LedgerImportEntity.Expense, ExpensePaymentType.CreditCard, false, true)]
+    [InlineData(LedgerImportEntity.CreditCardCredit, ExpensePaymentType.CreditCard, true, true)]
+    public void SerializesPurchaseAndConfirmsAmountAndDirection(LedgerImportEntity entity,
+        ExpensePaymentType paymentType, bool credit, bool nonUs)
+    {
+        var document = new PreparedLedgerDocument("PUR-42", new DateOnly(2026, 12, 14), "", "Office",
+            [new(2, "15", 20m, null, "Paper", null, ""), new(3, "18", 5.50m, null, "Pens", null, "")],
+            25.50m, [2, 3], [], Purchase: new("42", paymentType, credit, "201"));
+        var request = Assert.IsType<Purchase>(IntuitQboGateway.BuildLedgerDocument(entity, document, nonUs));
+        using var json = JsonDocument.Parse(new JsonObjectSerializer().Serialize(request));
+        var body = json.RootElement;
+        Assert.Equal(paymentType == ExpensePaymentType.CreditCard, body.TryGetProperty("Credit", out var creditProperty));
+        if (paymentType == ExpensePaymentType.CreditCard) Assert.Equal(credit, creditProperty.GetBoolean());
+        Assert.Equal(paymentType.ToString(), body.GetProperty("PaymentType").GetString());
+        Assert.Equal("42", body.GetProperty("AccountRef").GetProperty("value").GetString());
+        Assert.Equal("201", body.GetProperty("EntityRef").GetProperty("value").GetString());
+        Assert.Equal("Vendor", body.GetProperty("EntityRef").GetProperty("type").GetString());
+        Assert.Equal("[Ref PUR-42] Office", body.GetProperty("PrivateNote").GetString());
+        Assert.Equal(nonUs, body.TryGetProperty("GlobalTaxCalculation", out var tax));
+        if (nonUs) Assert.Equal("NotApplicable", tax.GetString());
+        var lines = body.GetProperty("Line");
+        Assert.Equal(20m, lines[0].GetProperty("Amount").GetDecimal());
+        Assert.Equal("18", lines[1].GetProperty("AccountBasedExpenseLineDetail").GetProperty("AccountRef").GetProperty("value").GetString());
+        Assert.False(body.TryGetProperty("LinkedTxn", out _));
+        Assert.False(body.TryGetProperty("TotalAmt", out _));
+
+        request.TotalAmt = 25.50m;
+        request.TotalAmtSpecified = true;
+        Assert.True(IntuitQboGateway.MatchesLedgerDocument(request, document));
+        Assert.True(IntuitQboGateway.IsPurchaseDirection(request, credit));
+        Assert.False(IntuitQboGateway.IsPurchaseDirection(request, !credit));
+        var row = IntuitExportGateway.PurchaseRow(request);
+        Assert.Equal("25.50", row["TotalAmt"]);
+        Assert.Equal(credit.ToString(), row["Credit"]);
+        Assert.Equal("42", row["PaymentAccountId"]);
+        Assert.Equal("201", row["PayeeId"]);
+
+        request.EntityRef.type = "Customer";
+        Assert.False(IntuitQboGateway.MatchesLedgerDocument(request, document));
+        request.EntityRef.type = "Vendor";
+        request.CreditSpecified = true;
+        request.Credit = !credit;
+        Assert.False(IntuitQboGateway.MatchesLedgerDocument(request, document));
+        request.Credit = credit;
+        request.TotalAmt++;
+        Assert.False(IntuitQboGateway.MatchesLedgerDocument(request, document));
+    }
+
     [Fact]
     public void SendsDirectDepositWithBankDestinationAndNoPaymentLinks()
     {

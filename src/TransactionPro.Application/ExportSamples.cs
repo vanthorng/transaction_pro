@@ -28,6 +28,12 @@ public static class ExportSamples
             ["FromAccountId"] = "40",
             ["ToAccountId"] = "41",
             ["PaymentMethodId"] = "3",
+            ["PaymentAccountId"] = spec.Entity == "CreditCardCredit" ? "42" : "40",
+            ["PaymentType"] = spec.Entity == "CreditCardCredit" ? "CreditCard" : "Check",
+            ["PayeeId"] = "201",
+            ["PayeeType"] = "Vendor",
+            ["Credit"] = (spec.Entity == "CreditCardCredit").ToString(),
+            ["PrivateNote"] = "Example purchase",
             ["DisplayName"] = spec.Entity switch
             {
                 "Vendor" => "Example Vendor",

@@ -44,6 +44,24 @@ public sealed class IntuitAdditionalImportTests
         Assert.Equal(new[] { 25.50m, 15m }, credit.Line.Select(line => line.Amount));
     }
 
+    [Theory]
+    [InlineData("Expense", "Check")]
+    [InlineData("CreditCardCredit", "CreditCard")]
+    public void PurchaseSamplesExposePaymentAccountAndDirection(string entity, string paymentType)
+    {
+        var workbook = Assert.Single(ImportSamples.All, sample => sample.Entity == entity);
+        Assert.Equal("any", workbook.Region);
+        Assert.Contains("PaymentAccountId", workbook.Headers);
+        Assert.Contains("ExpenseAccountId", workbook.Headers);
+        Assert.True(ExportSpec.TryCreate(entity, null, out var spec));
+        Assert.True(spec!.SupportsTransactionDate);
+        Assert.Contains("PaymentAccountId", spec.Fields);
+        using var csv = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(ExportSamples.Write(spec)));
+        var row = Assert.Single(new TabularReader().Read(csv, "export.csv", null).Rows);
+        Assert.Equal(paymentType, row.Get("PaymentType"));
+        Assert.Equal((entity == "CreditCardCredit").ToString(), row.Get("Credit"));
+    }
+
     [Fact]
     public void TransferUsesDistinctAccountsAndKeepsTheImportReferenceInTheMemo()
     {

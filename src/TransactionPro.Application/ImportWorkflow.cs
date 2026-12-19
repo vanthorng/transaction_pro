@@ -19,7 +19,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         var candidates = entity switch
         {
             "Payment" or "BillPayment" => (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
-            "JournalEntry" or "Deposit" or "Transfer" => (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
+            "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit" => (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Bill" or "PurchaseOrder" or "VendorCredit" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.Issues)),
@@ -185,15 +185,23 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         PreparedLedgerDocument document, CancellationToken ct)
     {
         var gateway = ledger ?? throw new InvalidOperationException("Ledger gateway is unavailable");
+        var purchaseUsesGlobalTax = false;
         Dictionary<string, IReadOnlyList<InvoiceIssue>> issues;
         try
         {
             issues = await PreviewLedgerImports.ValidateReferencesAsync(gateway, claim.RealmId, entity, [document], ct);
+            if (issues.Count == 0 && PreviewLedgerImports.IsPurchase(entity))
+            {
+                var country = (await qbo.GetCountryAsync(claim.RealmId, ct))?.Trim().ToUpperInvariant();
+                if (string.IsNullOrEmpty(country))
+                    throw new InvalidOperationException("QuickBooks did not return a company country.");
+                purchaseUsesGlobalTax = country is not ("US" or "USA");
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
-                "Could not revalidate the ledger accounts and contacts. No create was attempted.", ct);
+                "Could not revalidate the ledger references and company settings. No create was attempted.", ct);
             return;
         }
         if (issues.TryGetValue(document.RefNumber, out var errors))
@@ -203,7 +211,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         }
         await RunNamedAsync(claim,
             async () => (await gateway.FindLedgerReferencesAsync(claim.RealmId, entity, [document], ct)).Contains(document.RefNumber),
-            () => gateway.CreateLedgerDocumentAsync(claim.RealmId, entity, document, ct),
+            () => gateway.CreateLedgerDocumentAsync(claim.RealmId, entity, document, purchaseUsesGlobalTax, ct),
             "DUPLICATE_REFERENCE_IN_QBO", "This transaction reference already exists in QuickBooks. No create was attempted.", ct);
     }
 

@@ -64,8 +64,8 @@ To enable the original downloads in Docker, place `Transaction_Pro_Importer_Onli
 
 | Operation | Supported now |
 | --- | --- |
-| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
-| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, and Transfer CSV with transaction date filters. Customer, Vendor, Item, Account, Class, Location, Employee, and Term CSV with selected fields. |
+| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, Credit Card Credit, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
+| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, and Credit Card Credit CSV with transaction date filters. Customer, Vendor, Item, Account, Class, Location, Employee, and Term CSV with selected fields. |
 | Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Refund Receipt, Vendor Credit, and Transfer by QuickBooks ID, with preview, confirmation, and run history. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
@@ -334,6 +334,16 @@ Send a multipart `file` and `realmId` to these preview endpoints. For XLSX files
 All three imports require a single-currency company and accept `PrivateNote`. Refund Receipts and Vendor Credits also require custom transaction numbers for the corresponding sales or purchase settings. Group their lines by `RefNumber`. The preview reports populated unsupported fields, including links, currency overrides, and payment instructions. Transfers accept up to 100 rows. Refund Receipts and Vendor Credits accept up to 5,000 rows and 500 documents. The file limit is 10 MB.
 
 After preview, post `realmId`, `previewVersion`, and the selected `refNumbers` to `/api/imports/{entity-path}/{jobId}/submit`, using the same path segment as the preview. Review the import status and CSV results through the shared `/api/imports/{jobId}` and `/api/imports/{jobId}/results.csv` endpoints with `realmId` in the query. Resolve `NeedsReview` in QuickBooks first if the write outcome is uncertain.
+
+### Import and export recorded expenses and credit card credits
+
+1. In Scalar, open **Expense imports** or **Credit Card Credit imports**. Send a CSV or XLSX file to `POST /api/imports/expenses/preview` or `POST /api/imports/credit-card-credits/preview`. Include `realmId`, `file`, and optionally `sheetName`. Use your bearer token and `X-Organization-Id`.
+2. Review the funding account, charge or credit direction, expense category, amounts, and row issues. Submit selected references to `POST /api/imports/<route>/{jobId}/submit` with `realmId`, `previewVersion`, and `refNumbers`. Use the returned status URL and the standard import results CSV.
+3. To export, use `Expense` or `CreditCardCredit` with `POST /api/exports`. You can select columns and pass inclusive `from` and `to` transaction dates. Download the CSV from the completed export job. Each export scans at most 50,000 Purchase records in the selected date range.
+
+Both import templates use `RefNumber`, `TxnDate` (YYYY-MM-DD or an XLSX date cell), `PaymentAccountId`, `ExpenseAccountId`, and positive `Amount` values. Rows sharing a reference form one transaction. Repeat or leave shared fields blank after the first row. Expenses also require `PaymentType` (`Cash`, `Check`, or `CreditCard`). Use a bank account for cash and checks, or a credit card account for card expenses and credits. `VendorId`, `Description`, and `PrivateNote` are optional.
+
+This import handles up to 100 account-based lines per file in a single-currency company. Use it for recorded amounts without separate tax codes. QuickBooks stores the import reference in the transaction's private note. Scalar's **Sample downloads** has XLSX templates at `/api/samples/imports/Expense/any` and `/api/samples/imports/CreditCardCredit/any` and CSV export examples at `/api/samples/exports/Expense` and `/api/samples/exports/CreditCardCredit`.
 
 ### Bulk delete QBO transactions
 

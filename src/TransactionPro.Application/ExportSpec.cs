@@ -2,6 +2,9 @@ namespace TransactionPro.Application;
 
 public sealed record ExportSpec(string Entity, IReadOnlyList<string> Fields)
 {
+    private static readonly string[] PurchaseFields =
+        ["Id", "DocNumber", "TxnDate", "PaymentAccountId", "PaymentType", "PayeeId", "PayeeType", "TotalAmt", "Currency", "Credit", "PrivateNote"];
+
     private static readonly Dictionary<string, string[]> Allowed = new(StringComparer.OrdinalIgnoreCase)
     {
         ["Invoice"] = ["Id", "DocNumber", "TxnDate", "CustomerId", "TotalAmt"],
@@ -19,6 +22,8 @@ public sealed record ExportSpec(string Entity, IReadOnlyList<string> Fields)
         ["Deposit"] = ["Id", "TxnDate", "DepositToAccountId", "TotalAmt", "Currency"],
         ["RefundReceipt"] = ["Id", "DocNumber", "TxnDate", "CustomerId", "TotalAmt", "Currency", "DepositToAccountId"],
         ["VendorCredit"] = ["Id", "DocNumber", "TxnDate", "VendorId", "TotalAmt", "Currency"],
+        ["Expense"] = PurchaseFields,
+        ["CreditCardCredit"] = PurchaseFields,
         ["Transfer"] = ["Id", "TxnDate", "FromAccountId", "ToAccountId", "Amount", "Currency"],
         ["Vendor"] = ["Id", "DisplayName", "CompanyName", "PrimaryEmail", "Active"],
         ["Item"] = ["Id", "Name", "Sku", "Type", "UnitPrice", "IncomeAccountId", "Active"],
