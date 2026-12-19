@@ -17,6 +17,7 @@ public sealed class PaymentImportApiTests
 {
     [Theory]
     [InlineData(PaymentImportEntity.Payment, false)]
+    [InlineData(PaymentImportEntity.Payment, true)]
     [InlineData(PaymentImportEntity.BillPayment, true)]
     public async Task ValidatesPaymentPreviewsAndRecordsOnlySelectedEligibleRows(PaymentImportEntity entity, bool workbook)
     {
@@ -55,29 +56,55 @@ public sealed class PaymentImportApiTests
         using var rejectedFile = await client.PostAsync(root + "/preview", invalid);
         Assert.Equal(HttpStatusCode.BadRequest, rejectedFile.StatusCode);
 
-        var preview = await PreviewAsync([headers, Row("GOOD", "12"), Row("STALE", "13"), Row("DUP", "14"),
+        var preview = await PreviewAsync([headers, Row("GOOD", "12"),
+            ..(receipt ? new[] { new[] { "good", "24", "", "", "", "25.50", "" } } : []),
+            Row("STALE", receipt ? "23" : "13"), ..(receipt ? new[] { Row("STALE", "13") } : []),
+            Row("DUP", "14"),
             Row("OTHER-PAYEE", "15", party: "6"), Row("OVER", "16", amount: "101"), Row("ACCOUNT", "17", account: "9"),
-            Row("TARGET1", "18"), Row("TARGET2", "18"), Row("REPEAT", "19"), Row("repeat", "20"),
-            Row("MISSING", "99"), Row("PRECISION", "21", amount: "0.005"), Row("LATE-DUP", "22")]);
+            Row("TARGET1", "18"), Row("TARGET2", "18"), Row("REPEAT", "19"), Row("repeat", "20", party: "6"),
+            Row("MISSING", "99"), Row("PRECISION", "21", amount: "0.005"), Row("LATE-DUP", "22"),
+            ..(receipt ? new[] { Row("ALLOC-OVER", "25", amount: "10"), Row("ALLOC-OVER", "26", amount: "101"),
+                Row("BAD-AMOUNT", "27", amount: "0"), Row("BAD-AMOUNT", "28", amount: "10") } : [])]);
         Assert.Equal(entity.ToString(), Text(preview, "entity"));
         Assert.DoesNotContain("syncToken", preview.GetRawText(), StringComparison.OrdinalIgnoreCase);
         Assert.Empty(Document(preview, "GOOD").GetProperty("issues").EnumerateArray());
-        Assert.Equal(100m, Document(preview, "GOOD").GetProperty("openBalance").GetDecimal());
+        if (receipt)
+        {
+            var payment = Document(preview, "GOOD");
+            Assert.Equal(51m, payment.GetProperty("amount").GetDecimal());
+            var allocations = payment.GetProperty("allocations").EnumerateArray().ToArray();
+            Assert.Equal(new[] { "12", "24" }, allocations.Select(row => Text(row, "invoiceId")));
+            Assert.All(allocations, row =>
+            {
+                Assert.Equal(25.50m, row.GetProperty("amount").GetDecimal());
+                Assert.Equal(100m, row.GetProperty("openBalance").GetDecimal());
+            });
+            Assert.Equal(new[] { 2, 3 }, allocations.Select(row => row.GetProperty("sourceRow").GetInt32()));
+            var over = Document(preview, "ALLOC-OVER");
+            var overIssue = Assert.Single(over.GetProperty("issues").EnumerateArray());
+            Assert.Equal("AMOUNT_EXCEEDS_BALANCE", Text(overIssue, "code"));
+            Assert.Equal(over.GetProperty("allocations")[1].GetProperty("sourceRow").GetInt32(),
+                Assert.Single(overIssue.GetProperty("rows").EnumerateArray()).GetInt32());
+            var badAmount = Document(preview, "BAD-AMOUNT");
+            AssertIssue(preview, "BAD-AMOUNT", "INVALID_AMOUNT");
+            Assert.Equal(100m, badAmount.GetProperty("allocations")[1].GetProperty("openBalance").GetDecimal());
+        }
+        else Assert.Equal(100m, Document(preview, "GOOD").GetProperty("openBalance").GetDecimal());
         AssertIssue(preview, "DUP", "DUPLICATE_PAYMENT");
         AssertIssue(preview, "OTHER-PAYEE", "PAYEE_MISMATCH");
         AssertIssue(preview, "OVER", "AMOUNT_EXCEEDS_BALANCE");
         AssertIssue(preview, "ACCOUNT", "INVALID_ACCOUNT");
         AssertIssue(preview, "TARGET1", "DUPLICATE_TARGET");
         AssertIssue(preview, "TARGET2", "DUPLICATE_TARGET");
-        AssertIssue(preview, "REPEAT", "DUPLICATE_REFERENCE");
+        AssertIssue(preview, "REPEAT", receipt ? "CONFLICTING_HEADER" : "DUPLICATE_REFERENCE");
         AssertIssue(preview, "MISSING", "DOCUMENT_NOT_FOUND");
         AssertIssue(preview, "PRECISION", "INVALID_AMOUNT");
         Assert.Empty(gateway.Created);
 
-        var competing = await PreviewAsync([headers, Row("COMPETING", "12")]);
+        var competing = await PreviewAsync([headers, Row("COMPETING", receipt ? "24" : "12")]);
         var id = preview.GetProperty("jobId").GetGuid();
         var version = preview.GetProperty("previewVersion").GetInt32();
-        var submit = new SubmitRequest(realm, version, ["GOOD", "OVER"]);
+        var submit = new SubmitRequest(realm, version, ["GOOD", receipt ? "ALLOC-OVER" : "OVER"]);
         using var wrongType = await client.PostAsJsonAsync($"{other}/{id}/submit", submit);
         Assert.Equal(HttpStatusCode.NotFound, wrongType.StatusCode);
         using var blocked = await client.PostAsJsonAsync($"{root}/{id}/submit", submit);
@@ -108,12 +135,16 @@ public sealed class PaymentImportApiTests
         Assert.Equal("DUPLICATE_PAYMENT", Text(attempts["LATE-DUP"], "errorCode"));
         var first = Assert.Single(gateway.Created);
         Assert.Equal(entity, first.Entity);
-        Assert.Equal("12", first.Payment.DocumentId);
-        Assert.Equal(25.50m, first.Payment.Amount);
-        Assert.Equal(receipt ? null : "10", first.Payment.Target!.PayableAccountId);
-        Assert.Contains("\"GOOD\",\"2\",\"Succeeded\"", await client.GetStringAsync($"/api/imports/{id}/results.csv?realmId={realm}"));
+        if (!receipt)
+        {
+            Assert.Equal("12", first.Payment.DocumentId);
+            Assert.Equal("10", first.Payment.Target!.PayableAccountId);
+        }
+        Assert.Equal(receipt ? 51m : 25.50m, first.Payment.Amount);
+        Assert.Contains(receipt ? "\"GOOD\",\"2;3\",\"Succeeded\"" : "\"GOOD\",\"2\",\"Succeeded\"",
+            await client.GetStringAsync($"/api/imports/{id}/results.csv?realmId={realm}"));
 
-        var later = await PreviewAsync([headers, Row("NEXT", "12")]);
+        var later = await PreviewAsync([headers, Row("NEXT", receipt ? "24" : "12")]);
         Assert.Equal(74.50m, Document(later, "NEXT").GetProperty("openBalance").GetDecimal());
         using var second = await client.PostAsJsonAsync($"{root}/{later.GetProperty("jobId").GetGuid()}/submit",
             new SubmitRequest(realm, later.GetProperty("previewVersion").GetInt32(), ["NEXT"]));
@@ -226,7 +257,9 @@ public sealed class PaymentImportApiTests
             new SubmitRequest(realm, 1, ["READY"]));
         Assert.Equal(HttpStatusCode.BadRequest, manualSubmit.StatusCode);
 
-        using var ready = await UploadAsync([headers, Row("READY", "12"), Row("LATE-DUP", "15")]);
+        using var ready = await UploadAsync([headers, Row("READY", "12"),
+            ..(receipt ? new[] { new[] { "READY", "16", "", "", "", "20.00" } } : []),
+            Row("LATE-DUP", "15")]);
         ready.EnsureSuccessStatusCode();
         await MakeDueAsync(now.AddMinutes(-2));
         var completed = await AwaitRunAsync("CompletedWithIssues");
@@ -235,12 +268,13 @@ public sealed class PaymentImportApiTests
         var job = await client.GetFromJsonAsync<JsonElement>(Text(completed, "jobUrl"));
         Assert.Equal(entity.ToString(), Text(job, "entity"));
         var result = await client.GetStringAsync(Text(completed, "resultsUrl"));
-        Assert.Contains("\"READY\",\"2\",\"Succeeded\"", result);
-        Assert.Contains("\"LATE-DUP\",\"3\",\"NeedsReview\"", result);
+        Assert.Contains(receipt ? "\"READY\",\"2;3\",\"Succeeded\"" : "\"READY\",\"2\",\"Succeeded\"", result);
+        Assert.Contains(receipt ? "\"LATE-DUP\",\"4\",\"NeedsReview\"" : "\"LATE-DUP\",\"3\",\"NeedsReview\"", result);
         var written = Assert.Single(gateway.Created);
         Assert.Equal(entity, written.Entity);
         Assert.Equal("READY", written.Payment.RefNumber);
-        Assert.Equal(25.50m, written.Payment.Amount);
+        Assert.Equal(receipt ? 45.50m : 25.50m, written.Payment.Amount);
+        Assert.Equal(receipt ? 2 : 1, written.Payment.GetAllocations().Count);
 
         await MakeDueAsync(now.AddMinutes(-1));
         await AwaitRunAsync("NoSource");
@@ -276,6 +310,53 @@ public sealed class PaymentImportApiTests
         }
     }
 
+    [Fact]
+    public async Task MigrationReservesLegacyInvoicesAndRecoveryDistinguishesInterruptedWrites()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        await using var db = new ImportDbContext(new DbContextOptionsBuilder<ImportDbContext>()
+            .UseNpgsql(postgres.GetConnectionString()).Options);
+        await db.Database.MigrateAsync("20261219034955_LinkedDepositSourceReservations");
+        var job = new ImportJob { RealmId = "migration-payment-realm", Entity = "Payment" };
+        var queued = Attempt("Payment", "31", "PendingPaymentImport");
+        var working = Attempt("Payment", "32", "WorkingPaymentImport");
+        working.ClaimedAt = DateTimeOffset.UtcNow;
+        var expired = Attempt("Payment", "35", "WorkingPaymentImport");
+        expired.ClaimedAt = DateTimeOffset.UtcNow.AddMinutes(-6);
+        db.ImportJobs.Add(job);
+        db.InvoiceAttempts.AddRange(queued, working, expired, Attempt("Payment", "33", "Succeeded"),
+            Attempt("BillPayment", "34", "PendingPaymentImport"));
+        await db.SaveChangesAsync();
+
+        await db.Database.MigrateAsync();
+        var claims = await db.PaymentInvoiceReservations.OrderBy(x => x.InvoiceId).ToArrayAsync();
+        Assert.Equal(new[] { "31", "32", "35" }, claims.Select(x => x.InvoiceId));
+        Assert.Equal(new[] { queued.Id, working.Id, expired.Id }, claims.Select(x => x.AttemptId));
+        Assert.All(claims, x => Assert.Equal(job.RealmId, x.RealmId));
+
+        var store = new EfImportStore(db);
+        var staleClaim = await ClaimAsync(expired.Id);
+        Assert.Null(await store.TryBeginCustomerPaymentWriteAsync(staleClaim, default));
+        Assert.True(await store.ReconcileExpiredWorkingAsync(default));
+        Assert.False(await db.PaymentInvoiceReservations.AnyAsync(x => x.AttemptId == expired.Id));
+        Assert.Null(await store.TryBeginCustomerPaymentWriteAsync(staleClaim, default));
+
+        Assert.NotNull(await store.TryBeginCustomerPaymentWriteAsync(await ClaimAsync(working.Id), default));
+        await db.InvoiceAttempts.Where(x => x.Id == working.Id)
+            .ExecuteUpdateAsync(x => x.SetProperty(attempt => attempt.ClaimedAt, DateTimeOffset.UtcNow.AddMinutes(-6)));
+        Assert.True(await store.ReconcileExpiredWorkingAsync(default));
+        Assert.True(await db.PaymentInvoiceReservations.AnyAsync(x => x.AttemptId == working.Id));
+        Assert.Equal("NeedsReview", await db.InvoiceAttempts.Where(x => x.Id == working.Id).Select(x => x.State).SingleAsync());
+
+        async Task<ClaimedInvoice> ClaimAsync(Guid id) => new(id, job.Id, job.RealmId,
+            (await db.InvoiceAttempts.Where(x => x.Id == id).Select(x => x.ClaimedAt).SingleAsync())!.Value, null);
+
+        InvoiceAttempt Attempt(string scope, string target, string state) =>
+            new() { JobId = job.Id, RealmId = job.RealmId, ReferenceScope = scope,
+                RefNumber = "REF-" + target, SecondaryKey = target, State = state };
+    }
+
     private static string? Text(JsonElement row, string field) => row.GetProperty(field).GetString();
     private static JsonElement Document(JsonElement preview, string reference) =>
         preview.GetProperty("documents").EnumerateArray().Single(row => Text(row, "refNumber") == reference);
@@ -296,10 +377,10 @@ public sealed class PaymentImportApiTests
             Task.FromResult(id == "8");
         public Task<PaymentTarget?> ReadPaymentTargetAsync(string realmId, PaymentImportEntity entity, string id, CancellationToken ct)
         {
-            var applied = Created.Where(row => row.Payment.DocumentId == id).ToArray();
+            var applied = Created.SelectMany(row => row.Payment.GetAllocations()).Where(line => line.DocumentId == id).ToArray();
             var version = id == "13" && Changed ? "changed" : applied.Length.ToString();
             return Task.FromResult<PaymentTarget?>(id == "99" ? null : new("5", version,
-                100m - applied.Sum(row => row.Payment.Amount), entity == PaymentImportEntity.BillPayment ? "10" : null));
+                100m - applied.Sum(line => line.Amount), entity == PaymentImportEntity.BillPayment ? "10" : null));
         }
         public Task<bool> PaymentReferenceExistsAsync(string realmId, PaymentImportEntity entity, string payeeId, string reference, CancellationToken ct) =>
             Task.FromResult(reference == "DUP" ||

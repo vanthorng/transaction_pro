@@ -1019,6 +1019,24 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.ToTable("OrganizationSubscriptions");
                 });
 
+            modelBuilder.Entity("TransactionPro.Infrastructure.PaymentInvoiceReservation", b =>
+                {
+                    b.Property<string>("RealmId")
+                        .HasColumnType("text");
+
+                    b.Property<string>("InvoiceId")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("AttemptId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("RealmId", "InvoiceId");
+
+                    b.HasIndex("AttemptId");
+
+                    b.ToTable("PaymentInvoiceReservations");
+                });
+
             modelBuilder.Entity("TransactionPro.Infrastructure.RealmConnection", b =>
                 {
                     b.Property<string>("RealmId")
@@ -1305,6 +1323,15 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.HasOne("TransactionPro.Infrastructure.Organization", null)
                         .WithMany()
                         .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.PaymentInvoiceReservation", b =>
+                {
+                    b.HasOne("TransactionPro.Infrastructure.InvoiceAttempt", null)
+                        .WithMany()
+                        .HasForeignKey("AttemptId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

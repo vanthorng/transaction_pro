@@ -280,6 +280,7 @@ Use `POST /api/imports/payments/preview` for payments received against invoices 
 ```csv
 RefNumber,InvoiceId,CustomerId,AccountId,TxnDate,Amount,PrivateNote
 REC-104,1042,27,35,2026-12-14,25.50,Payment received
+REC-104,1043,,,,14.50,
 ```
 
 ```csv
@@ -288,10 +289,11 @@ CHK-204,3051,48,42,2026-12-14,80.00,Check already issued
 ```
 
 - Use QuickBooks IDs from the matching exports. For Payments, `AccountId` selects an active bank or Undeposited Funds account. For Bill Payments it selects an active bank account, and the importer uses the bill's A/P account.
-- Use one row per reference and per invoice or bill. An amount can cover all or part of the open balance. Enter a positive amount with up to two decimal places. Use `YYYY-MM-DD` or an XLSX date cell for `TxnDate`.
+- For customer Payments, use one row per invoice allocation. Rows with the same case-insensitive `RefNumber` become one Payment. Enter the customer, receiving account, date, and optional note once, or repeat the same values. Preview shows each allocation, its open balance and source row, and the payment total in `amount`. A Bill Payment uses one row per reference and per bill.
+- Each invoice or bill can appear once per file. Allocate all or part of its open balance with a positive amount and up to two decimal places. Use `YYYY-MM-DD` or an XLSX date cell for `TxnDate`. Download the two-invoice XLSX example in Scalar under **Sample downloads**, or at `/api/samples/imports/Payment/any`.
 - QuickBooks duplicate checks use the customer's Payment references or the Bill Payment document number. This API also reserves each submitted reference for its company and payment type.
 - Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/payments/{jobId}/submit` or `POST /api/imports/bill-payments/{jobId}/submit`. Follow the returned job URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>`.
-- The worker rechecks the open document and account before writing. Create a new preview if the balance or version changes. For `NeedsReview`, compare the reference and application in QuickBooks before submitting another payment for that document.
+- Submission reserves the target invoices while the payment is active. The worker rechecks every invoice and the receiving account before writing. Create a new preview if a balance or version changes. For `NeedsReview`, compare the reference and applications in QuickBooks before submitting another payment. When a worker is interrupted during a customer payment write, the affected invoices stay reserved for reconciliation.
 
 These endpoints enter accounting records for payments already made. Customer Payment requests explicitly disable processing. Bill Payments record a check without queuing it for printing.
 

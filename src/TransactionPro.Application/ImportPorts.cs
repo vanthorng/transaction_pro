@@ -20,6 +20,7 @@ public interface IImportStore
     Task<bool> TryRetryAsync(string operatorId, string realmId, Guid jobId, Guid attemptId, CancellationToken ct);
     Task<bool> ReconcileExpiredWorkingAsync(CancellationToken ct);
     Task<ClaimedInvoice?> ClaimNextAsync(CancellationToken ct);
+    Task<DateTimeOffset?> TryBeginCustomerPaymentWriteAsync(ClaimedInvoice claim, CancellationToken ct);
     Task CompleteAttemptAsync(ClaimedInvoice claim, string state, string? qboId, string? errorCode, string? errorMessage, CancellationToken ct);
     Task<ImportStatus?> GetStatusAsync(string operatorId, string realmId, Guid jobId, CancellationToken ct);
     Task<IReadOnlyList<MappingPresetSnapshot>?> GetMappingsAsync(string operatorId, string realmId, CancellationToken ct);

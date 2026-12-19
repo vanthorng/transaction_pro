@@ -15,6 +15,8 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
     private const string WorkingOrder = "WorkingOrderDocument";
     private const string PendingPayment = "PendingPaymentImport";
     private const string WorkingPayment = "WorkingPaymentImport";
+    private const string WritingCustomerPayment = "WritingCustomerPaymentImport";
+    private static readonly TimeSpan WorkingTimeout = TimeSpan.FromMinutes(5);
     private const string PendingLedger = "PendingLedgerImport";
     private const string WorkingLedger = "WorkingLedgerImport";
 
@@ -115,14 +117,13 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                     .Where(x => x.Account?.Number is { Length: > 0 })
                     .ToDictionary(x => x.Name, x => x.Account!.Number.ToUpperInvariant())
                 : null;
-            var paymentTargets = job.Entity is "Payment" or "BillPayment"
-                ? (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? [])
-                    .ToDictionary(x => x.RefNumber, x => x.DocumentId)
+            var payments = job.Entity is "Payment" or "BillPayment"
+                ? (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? []).ToDictionary(x => x.RefNumber)
                 : null;
             var attempts = refs.Select(r => new InvoiceAttempt
             {
                 JobId = jobId, RealmId = realmId, RefNumber = r, ReferenceScope = scopes?[r] ?? defaultScope,
-                SecondaryKey = paymentTargets?.GetValueOrDefault(r) ?? accountNumbers?.GetValueOrDefault(r),
+                SecondaryKey = job.Entity == "BillPayment" ? payments![r].DocumentId : accountNumbers?.GetValueOrDefault(r),
                 State = job.Entity switch
                 {
                     "SalesReceipt" or "CreditMemo" or "RefundReceipt" => PendingSales,
@@ -133,6 +134,12 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 }
             }).ToArray();
             db.InvoiceAttempts.AddRange(attempts);
+            if (job.Entity == "Payment")
+                db.PaymentInvoiceReservations.AddRange(attempts.SelectMany(attempt => payments![attempt.RefNumber].GetAllocations()
+                    .Select(line => new PaymentInvoiceReservation
+                    {
+                        RealmId = realmId, InvoiceId = line.DocumentId, AttemptId = attempt.Id
+                    })));
             if (job.Entity == "Deposit")
             {
                 var deposits = (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? [])
@@ -149,6 +156,8 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
             {
                 await transaction.RollbackAsync(ct);
+                if (ex.InnerException is PostgresException { ConstraintName: "PK_PaymentInvoiceReservations" })
+                    throw new InvalidOperationException("An invoice is already reserved by a customer payment import in this QBO company", ex);
                 if (ex.InnerException is PostgresException { ConstraintName: "PK_DepositSourceReservations" })
                     throw new InvalidOperationException("A Payment or Sales Receipt is already reserved by another deposit import in this QBO company", ex);
                 var message = job.Entity switch
@@ -199,16 +208,21 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
 
     public async Task<bool> ReconcileExpiredWorkingAsync(CancellationToken ct)
     {
-        var cutoff = DateTimeOffset.UtcNow.AddMinutes(-5);
-        var expired = await db.InvoiceAttempts.AsNoTracking().Where(x => (x.State == "Working" || x.State == WorkingSales || x.State == WorkingOrder || x.State == WorkingPayment || x.State == WorkingLedger) && x.ClaimedAt < cutoff).FirstOrDefaultAsync(ct);
+        var cutoff = DateTimeOffset.UtcNow - WorkingTimeout;
+        var expired = await db.InvoiceAttempts.AsNoTracking().Where(x => (x.State == "Working" || x.State == WorkingSales || x.State == WorkingOrder || x.State == WorkingPayment || x.State == WritingCustomerPayment || x.State == WorkingLedger) && x.ClaimedAt < cutoff).FirstOrDefaultAsync(ct);
         if (expired is null) return false;
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         await LockJobAsync(expired.JobId, ct);
-        var changed = await db.InvoiceAttempts.Where(x => x.Id == expired.Id && (x.State == "Working" || x.State == WorkingSales || x.State == WorkingOrder || x.State == WorkingPayment || x.State == WorkingLedger) && x.ClaimedAt < cutoff)
-            .ExecuteUpdateAsync(x => x.SetProperty(a => a.SecondaryKey, a => a.State == WorkingPayment ? null : a.SecondaryKey)
+        var changed = await db.InvoiceAttempts.Where(x => x.Id == expired.Id && x.State == expired.State && x.ClaimedAt == expired.ClaimedAt)
+            .ExecuteUpdateAsync(x => x.SetProperty(a => a.SecondaryKey, a => a.State == WorkingPayment || a.State == WritingCustomerPayment ? null : a.SecondaryKey)
                 .SetProperty(a => a.State, "NeedsReview").SetProperty(a => a.ErrorCode, "WORKER_INTERRUPTED")
                 .SetProperty(a => a.ErrorMessage, "Previous write outcome is uncertain; reconcile before retry"), ct);
-        if (changed != 0) await CompleteJobIfFinishedAsync(expired.JobId, ct);
+        if (changed != 0)
+        {
+            if (expired.ReferenceScope == "Payment" && expired.State == WorkingPayment)
+                await db.PaymentInvoiceReservations.Where(x => x.AttemptId == expired.Id).ExecuteDeleteAsync(ct);
+            await CompleteJobIfFinishedAsync(expired.JobId, ct);
+        }
         await transaction.CommitAsync(ct);
         return true;
     }
@@ -298,18 +312,32 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
         return new(next.Id, job.Id, job.RealmId, persistedClaimedAt, invoice);
     }
 
+    public async Task<DateTimeOffset?> TryBeginCustomerPaymentWriteAsync(ClaimedInvoice claim, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var cutoff = now - WorkingTimeout;
+        var changed = await db.InvoiceAttempts.Where(x => x.Id == claim.AttemptId && x.ReferenceScope == "Payment" &&
+                x.State == WorkingPayment && x.ClaimedAt == claim.ClaimedAt && x.ClaimedAt >= cutoff)
+            .ExecuteUpdateAsync(x => x.SetProperty(a => a.State, WritingCustomerPayment).SetProperty(a => a.ClaimedAt, now), ct);
+        return changed == 1
+            ? await db.InvoiceAttempts.Where(x => x.Id == claim.AttemptId).Select(x => x.ClaimedAt).SingleAsync(ct)
+            : null;
+    }
+
     public async Task CompleteAttemptAsync(ClaimedInvoice claim, string state, string? qboId, string? errorCode, string? errorMessage, CancellationToken ct)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         await LockJobAsync(claim.JobId, ct);
-        var saved = await db.InvoiceAttempts.Where(x => x.Id == claim.AttemptId && (x.State == "Working" || x.State == WorkingSales || x.State == WorkingOrder || x.State == WorkingPayment || x.State == WorkingLedger) && x.ClaimedAt == claim.ClaimedAt)
-            .ExecuteUpdateAsync(x => x.SetProperty(a => a.SecondaryKey, a => a.State == WorkingPayment ? null : a.SecondaryKey)
+        var saved = await db.InvoiceAttempts.Where(x => x.Id == claim.AttemptId && (x.State == "Working" || x.State == WorkingSales || x.State == WorkingOrder || x.State == WorkingPayment || x.State == WritingCustomerPayment || x.State == WorkingLedger) && x.ClaimedAt == claim.ClaimedAt)
+            .ExecuteUpdateAsync(x => x.SetProperty(a => a.SecondaryKey, a => a.State == WorkingPayment || a.State == WritingCustomerPayment ? null : a.SecondaryKey)
                 .SetProperty(a => a.State, state).SetProperty(a => a.QboId, qboId)
                 .SetProperty(a => a.ErrorCode, errorCode).SetProperty(a => a.ErrorMessage, errorMessage), ct);
         if (saved != 0)
         {
             if (state == "Failed")
                 await db.DepositSourceReservations.Where(x => x.AttemptId == claim.AttemptId).ExecuteDeleteAsync(ct);
+            if (state == "Failed" || claim.PaymentType == PaymentImportEntity.Payment)
+                await db.PaymentInvoiceReservations.Where(x => x.AttemptId == claim.AttemptId).ExecuteDeleteAsync(ct);
             await CompleteJobIfFinishedAsync(claim.JobId, ct);
         }
         await transaction.CommitAsync(ct);
@@ -321,7 +349,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
 
     private async Task CompleteJobIfFinishedAsync(Guid jobId, CancellationToken ct)
     {
-        var unfinished = await db.InvoiceAttempts.AnyAsync(x => x.JobId == jobId && (x.State == "Pending" || x.State == "Working" || x.State == PendingSales || x.State == PendingOrder || x.State == PendingPayment || x.State == WorkingSales || x.State == WorkingOrder || x.State == WorkingPayment || x.State == PendingLedger || x.State == WorkingLedger), ct);
+        var unfinished = await db.InvoiceAttempts.AnyAsync(x => x.JobId == jobId && (x.State == "Pending" || x.State == "Working" || x.State == PendingSales || x.State == PendingOrder || x.State == PendingPayment || x.State == WorkingSales || x.State == WorkingOrder || x.State == WorkingPayment || x.State == WritingCustomerPayment || x.State == PendingLedger || x.State == WorkingLedger), ct);
         if (!unfinished) await db.ImportJobs.Where(x => x.Id == jobId).ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Completed"), ct);
     }
 
@@ -336,7 +364,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
     private static string DisplayAttemptState(string state) => state switch
     {
         PendingSales or PendingOrder or PendingPayment or PendingLedger => "Pending",
-        WorkingSales or WorkingOrder or WorkingPayment or WorkingLedger => "Working",
+        WorkingSales or WorkingOrder or WorkingPayment or WritingCustomerPayment or WorkingLedger => "Working",
         _ => state
     };
 

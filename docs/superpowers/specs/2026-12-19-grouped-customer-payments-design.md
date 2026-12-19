@@ -1,0 +1,7 @@
+# Customer payments across multiple invoices
+
+Use the existing Payment CSV/XLSX routes and columns. Case-insensitive RefNumber groups produce one recorded customer Payment. Each row gives an InvoiceId and a positive allocated Amount. CustomerId, AccountId, TxnDate, and optional PrivateNote may be given once per group or repeated with matching values. Reject repeated invoice IDs in the file and reject the whole group if any allocation is invalid. Preserve Bill Payment's single-row behavior.
+
+Preview shows each allocation's invoice ID, amount, open balance and source row, plus the payment total. Preserve legacy single-row preview fields and read existing saved single-invoice snapshots. Submit still selects references. The worker rereads all previewed invoices, the company settings and receiving account, then creates one QuickBooks Payment with one Invoice link per allocation. Confirm the customer, account, reference, total and all returned allocations. Record uncertain writes as NeedsReview.
+
+Reserve every selected customer-payment invoice by realm and invoice ID atomically. Backfill reservations for active legacy attempts and release them on completion or when validation is interrupted. Verify the worker claim immediately before the write. An interrupted write keeps the invoice reservations for reconciliation. An active reservation covers the complete payment, including single-invoice imports. Scheduled payments reuse their existing mapping and worker. Scalar's Payment template demonstrates two invoice allocations under one reference.

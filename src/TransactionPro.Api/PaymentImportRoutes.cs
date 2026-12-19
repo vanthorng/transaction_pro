@@ -13,7 +13,9 @@ public static partial class ApiRoutes
             .WithMetadata(new RequestSizeLimitAttribute(PreviewPaymentImports.MaxBytes + 64 * 1024))
             .Produces<PaymentImportPreview>()
             .WithSummary($"Preview a CSV or XLSX of already-made {label} records")
-            .WithDescription("Send realmId, file, and optionally sheetName. Each row applies one payment to one open document.");
+            .WithDescription(entity == PaymentImportEntity.Payment
+                ? "Send realmId, file, and optionally sheetName. Rows sharing RefNumber form one customer Payment. Use one invoice and allocated amount per row. Preview returns the allocations and the total."
+                : "Send realmId, file, and optionally sheetName. Each row applies one bill payment to one open bill.");
         group.MapPost("/{jobId:guid}/submit", (Guid jobId, SubmitRequest body, ImportWorkflow service,
             ImportDbContext db, RequestTenant tenant, CancellationToken ct) => Queue(jobId, body, service, db, tenant, entity.ToString(), ct))
             .WithSummary($"Submit selected validated {label} records");

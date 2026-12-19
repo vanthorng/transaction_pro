@@ -99,6 +99,13 @@ public sealed class SampleApiTests
                     Assert.All(required, field => Assert.Contains(field, document.Headers));
                     Assert.All(document.Headers, field => Assert.Contains(field, supported));
                 }
+                if (sample.Entity is "Payment")
+                {
+                    Assert.Equal(2, document.Rows.Count);
+                    Assert.Single(document.Rows.Select(row => row.Get("RefNumber")).Distinct());
+                    Assert.Equal(new[] { "310", "311" }, document.Rows.Select(row => row.Get("InvoiceId")));
+                    Assert.Equal(new[] { "75.00", "25.00" }, document.Rows.Select(row => row.Get("Amount")));
+                }
                 if (sample.Entity is "LinkedDeposit")
                 {
                     Assert.All(LinkedDeposits.MappingSchema().Required, name => Assert.Contains(name, document.Headers));

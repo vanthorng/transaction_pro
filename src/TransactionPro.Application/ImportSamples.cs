@@ -15,7 +15,10 @@ public static class ImportSamples
     public static IReadOnlyList<ImportSample> All { get; } =
     [
         .. Regional("us"), .. Regional("non-us"),
-        Payment(PaymentImportEntity.Payment, ["SAMPLE-PAY-01", "310", "101", "40", TransactionDate, "100.00"]),
+        new("Payment", "any", PreviewPaymentImports.MappingSchema(PaymentImportEntity.Payment).Required,
+            [["SAMPLE-PAY-01", "310", "101", "40", TransactionDate, "75.00"],
+             ["SAMPLE-PAY-01", "311", "", "", "", "25.00"]],
+            PaymentGuidance + " Rows with the same RefNumber form one customer payment."),
         Payment(PaymentImportEntity.BillPayment, ["SAMPLE-BPAY-01", "410", "201", "40", TransactionDate, "100.00"]),
         new("JournalEntry", "any", ["RefNumber", "TxnDate", "AccountId", "Amount", "PostingType", "Description"],
             [["SAMPLE-JE-01", TransactionDate, "40", "100.00", "Debit", "Example debit"],

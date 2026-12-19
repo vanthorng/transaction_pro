@@ -158,9 +158,13 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         try
         {
             valid = await gateway.IsSingleCurrencyAsync(realm, ct) &&
-                await gateway.ReadPaymentTargetAsync(realm, entity, payment.DocumentId, ct) is { } current &&
-                current == payment.Target &&
                 await gateway.IsPaymentAccountEligibleAsync(realm, entity, payment.AccountId, ct);
+            foreach (var allocation in payment.GetAllocations())
+            {
+                if (!valid) break;
+                var current = await gateway.ReadPaymentTargetAsync(realm, entity, allocation.DocumentId, ct);
+                valid = current is not null && current == allocation.Target;
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -178,7 +182,8 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         await RunNamedAsync(claim,
             () => gateway.PaymentReferenceExistsAsync(realm, entity, payment.PayeeId, payment.RefNumber, ct),
             () => gateway.CreateRecordedPaymentAsync(realm, entity, payment, ct),
-            "DUPLICATE_PAYMENT", "The reference already exists in QuickBooks. No create was attempted.", ct);
+            "DUPLICATE_PAYMENT", "The reference already exists in QuickBooks. No create was attempted.", ct,
+            beginCustomerPaymentWrite: entity == PaymentImportEntity.Payment);
     }
 
     private async Task RunLedgerImportAsync(ClaimedInvoice claim, LedgerImportEntity entity,
@@ -324,7 +329,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
     }
 
     private async Task RunNamedAsync(ClaimedInvoice claim, Func<Task<bool>>? conflictCheck, Func<Task<string>> create,
-        string duplicateCode, string duplicateMessage, CancellationToken ct)
+        string duplicateCode, string duplicateMessage, CancellationToken ct, bool beginCustomerPaymentWrite = false)
     {
         bool duplicate;
         try { duplicate = conflictCheck is not null && await conflictCheck(); }
@@ -339,6 +344,13 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             await store.CompleteAttemptAsync(claim, "NeedsReview", null, duplicateCode,
                 duplicateMessage, ct);
             return;
+        }
+
+        if (beginCustomerPaymentWrite)
+        {
+            var claimedAt = await store.TryBeginCustomerPaymentWriteAsync(claim, ct);
+            if (claimedAt is null) return;
+            claim = claim with { ClaimedAt = claimedAt.Value };
         }
 
         string id;
