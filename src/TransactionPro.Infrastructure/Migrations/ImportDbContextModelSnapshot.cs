@@ -350,6 +350,27 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.ToTable("CompanyGrants");
                 });
 
+            modelBuilder.Entity("TransactionPro.Infrastructure.DepositSourceReservation", b =>
+                {
+                    b.Property<string>("RealmId")
+                        .HasColumnType("text");
+
+                    b.Property<string>("SourceType")
+                        .HasColumnType("text");
+
+                    b.Property<string>("SourceId")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("AttemptId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("RealmId", "SourceType", "SourceId");
+
+                    b.HasIndex("AttemptId");
+
+                    b.ToTable("DepositSourceReservations");
+                });
+
             modelBuilder.Entity("TransactionPro.Infrastructure.ExportJob", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1144,6 +1165,15 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.HasOne("TransactionPro.Infrastructure.AppUser", null)
                         .WithMany()
                         .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.DepositSourceReservation", b =>
+                {
+                    b.HasOne("TransactionPro.Infrastructure.InvoiceAttempt", null)
+                        .WithMany()
+                        .HasForeignKey("AttemptId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

@@ -119,7 +119,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 ? (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? [])
                     .ToDictionary(x => x.RefNumber, x => x.DocumentId)
                 : null;
-            db.InvoiceAttempts.AddRange(refs.Select(r => new InvoiceAttempt
+            var attempts = refs.Select(r => new InvoiceAttempt
             {
                 JobId = jobId, RealmId = realmId, RefNumber = r, ReferenceScope = scopes?[r] ?? defaultScope,
                 SecondaryKey = paymentTargets?.GetValueOrDefault(r) ?? accountNumbers?.GetValueOrDefault(r),
@@ -131,12 +131,26 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                     "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit" => PendingLedger,
                     _ => "Pending"
                 }
-            }));
+            }).ToArray();
+            db.InvoiceAttempts.AddRange(attempts);
+            if (job.Entity == "Deposit")
+            {
+                var deposits = (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? [])
+                    .ToDictionary(document => document.RefNumber, StringComparer.Ordinal);
+                db.DepositSourceReservations.AddRange(attempts.SelectMany(attempt => deposits[attempt.RefNumber].Lines
+                    .Select(line => line.LinkedTxn).OfType<DepositSourceLink>()
+                    .Select(link => new DepositSourceReservation
+                    {
+                        RealmId = realmId, SourceType = link.Type.ToString(), SourceId = link.Id, AttemptId = attempt.Id
+                    })));
+            }
             db.AuditEvents.Add(new AuditEvent { OrganizationId = OrganizationFor(operatorId), RealmId = realmId, OperatorId = operatorId, JobId = jobId, Action = "ImportSubmitted" });
             try { await db.SaveChangesAsync(ct); }
             catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
             {
                 await transaction.RollbackAsync(ct);
+                if (ex.InnerException is PostgresException { ConstraintName: "PK_DepositSourceReservations" })
+                    throw new InvalidOperationException("A Payment or Sales Receipt is already reserved by another deposit import in this QBO company", ex);
                 var message = job.Entity switch
                 {
                     "Payment" or "BillPayment" => "This reference or target document is already reserved by a payment import",
@@ -292,7 +306,12 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             .ExecuteUpdateAsync(x => x.SetProperty(a => a.SecondaryKey, a => a.State == WorkingPayment ? null : a.SecondaryKey)
                 .SetProperty(a => a.State, state).SetProperty(a => a.QboId, qboId)
                 .SetProperty(a => a.ErrorCode, errorCode).SetProperty(a => a.ErrorMessage, errorMessage), ct);
-        if (saved != 0) await CompleteJobIfFinishedAsync(claim.JobId, ct);
+        if (saved != 0)
+        {
+            if (state == "Failed")
+                await db.DepositSourceReservations.Where(x => x.AttemptId == claim.AttemptId).ExecuteDeleteAsync(ct);
+            await CompleteJobIfFinishedAsync(claim.JobId, ct);
+        }
         await transaction.CommitAsync(ct);
     }
 

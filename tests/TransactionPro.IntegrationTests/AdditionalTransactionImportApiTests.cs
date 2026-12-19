@@ -267,11 +267,14 @@ public sealed class AdditionalTransactionImportApiTests
                 id => id, id => new CatalogAccount(id, id, id, id switch { "42" => "CreditCard", "51" => "Expense", _ => "Bank" }, null)));
         public Task<IReadOnlySet<string>> ReadActiveLedgerContactsAsync(string realmId, ContactEntity entity, string[] ids, CancellationToken ct) =>
             throw new NotSupportedException();
+        public Task<IReadOnlyDictionary<DepositSourceLink, DepositSourceState>> ReadDepositSourcesAsync(string realmId,
+            IReadOnlySet<DepositSourceLink> links, CancellationToken ct) => throw new NotSupportedException();
+
         public Task<IReadOnlySet<string>> FindLedgerReferencesAsync(string realmId, LedgerImportEntity entity,
             IReadOnlyList<PreparedLedgerDocument> documents, CancellationToken ct) =>
             Task.FromResult<IReadOnlySet<string>>(documents.Where(document => document.RefNumber == Existing)
                 .Select(document => document.RefNumber).ToHashSet());
-        public Task<string> CreateLedgerDocumentAsync(string realmId, LedgerImportEntity entity, PreparedLedgerDocument document, bool purchaseUsesGlobalTax, CancellationToken ct) =>
+        public Task<string> CreateLedgerDocumentAsync(string realmId, LedgerImportEntity entity, PreparedLedgerDocument document, bool useGlobalTax, CancellationToken ct) =>
             RecordAsync(entity.ToString(), document.RefNumber);
 
         private Task<string?> FindAsync(string reference) => Task.FromResult(reference == Existing ? "789" : null);

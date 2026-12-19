@@ -131,16 +131,19 @@ public sealed partial class IntuitQboGateway : IBulkDeleteGateway
         if (candidates.Count == 0) return rows;
 
         // A bank deposit can hold the link even when the payment or receipt does not report it.
-        var deposited = await FindDepositedTransactionsAsync(context, entity.ToString(), candidates, ct);
-        return rows.Select(row => deposited.Contains(row.Id) ? row with { ProtectionCode = "linked_deposit" } : row).ToArray();
+        var transactionType = entity.ToString();
+        var deposited = await FindDepositedTransactionsAsync(context, candidates.Select(id => (transactionType, id)).ToHashSet(), ct);
+        return rows.Select(row => deposited.Contains((transactionType, row.Id)) ? row with { ProtectionCode = "linked_deposit" } : row).ToArray();
     }
 
-    private static async Task<HashSet<string>> FindDepositedTransactionsAsync(ServiceContext context,
-        string transactionType, HashSet<string> candidates, CancellationToken ct)
+    private static async Task<HashSet<(string Type, string Id)>> FindDepositedTransactionsAsync(ServiceContext context,
+        HashSet<(string Type, string Id)> candidates, CancellationToken ct)
     {
         const int pageSize = 1_000;
         const int limit = 50_000;
-        var deposited = new HashSet<string>(StringComparer.Ordinal);
+        var deposited = new HashSet<(string Type, string Id)>();
+        if (candidates.Count == 0) return deposited;
+        var byId = candidates.ToLookup(x => x.Id, StringComparer.Ordinal);
         var service = new QueryService<Deposit>(context);
         for (var start = 1; start <= limit + 1; start += pageSize)
         {
@@ -151,9 +154,10 @@ public sealed partial class IntuitQboGateway : IBulkDeleteGateway
             {
                 foreach (var link in (deposit.LinkedTxn ?? []).Concat(LineLinks(deposit.Line)))
                 {
-                    if ((string.IsNullOrEmpty(link.TxnType) || link.TxnType.Equals(transactionType, StringComparison.OrdinalIgnoreCase)) &&
-                        link.TxnId is { } id && candidates.Contains(id))
-                        deposited.Add(id);
+                    if (link.TxnId is not { } id) continue;
+                    foreach (var candidate in byId[id])
+                        if (string.IsNullOrEmpty(link.TxnType) || link.TxnType.Equals(candidate.Type, StringComparison.OrdinalIgnoreCase))
+                            deposited.Add(candidate);
                 }
             }
             if (deposited.Count == candidates.Count || page.Count < count) return deposited;

@@ -58,7 +58,7 @@ public sealed class SampleApiTests
 
             var templates = samples.Where(sample => sample.Kind == "import").ToArray();
             var regionalRecords = new[] { "Invoice", "Bill", "SalesReceipt", "CreditMemo", "Estimate", "PurchaseOrder", "RefundReceipt", "VendorCredit" };
-            var commonRecords = new[] { "Payment", "BillPayment", "JournalEntry", "Deposit", "Transfer", "Expense", "CreditCardCredit", "Customer", "Vendor", "Item", "Account" };
+            var commonRecords = new[] { "Payment", "BillPayment", "JournalEntry", "Deposit", "LinkedDeposit", "Transfer", "Expense", "CreditCardCredit", "Customer", "Vendor", "Item", "Account" };
             var expectedTemplates = regionalRecords.SelectMany(entity => new[] { (entity, "us"), (entity, "non-us") })
                 .Concat(commonRecords.Select(entity => (entity, "any")));
             Assert.Equal(expectedTemplates.Order(), templates.Select(sample => (sample.Entity!, sample.Region!)).Order());
@@ -98,6 +98,12 @@ public sealed class SampleApiTests
                     var (supported, required) = PreviewLedgerImports.MappingSchema(Enum.Parse<LedgerImportEntity>(sample.Entity));
                     Assert.All(required, field => Assert.Contains(field, document.Headers));
                     Assert.All(document.Headers, field => Assert.Contains(field, supported));
+                }
+                if (sample.Entity is "LinkedDeposit")
+                {
+                    Assert.All(LinkedDeposits.MappingSchema().Required, name => Assert.Contains(name, document.Headers));
+                    Assert.Single(document.Rows.Select(row => row.Get("RefNumber")).Distinct());
+                    Assert.Equal(new[] { "Payment", "SalesReceipt" }, document.Rows.Select(row => row.Get("LinkedTxnType")));
                 }
                 if (sample.Entity is "Deposit")
                     Assert.All(new[] { "DepositToAccountId", "AccountId", "Amount" }, name => Assert.Contains(name, document.Headers));

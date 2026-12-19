@@ -13,7 +13,8 @@ public sealed record PurchaseFunding(string PaymentAccountId, ExpensePaymentType
 public enum JournalPosting { Debit, Credit }
 
 public sealed record LedgerLine(int SourceRow, string AccountId, decimal Amount, JournalPosting? PostingType,
-    string Description, ContactEntity? EntityType, string EntityId);
+    string Description, ContactEntity? EntityType, string EntityId,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DepositSourceLink? LinkedTxn = null);
 
 public sealed record PreparedLedgerDocument(string RefNumber, DateOnly Date, string DepositToAccountId,
     string PrivateNote, LedgerLine[] Lines, decimal Total, int[] SourceRows, IReadOnlyList<InvoiceIssue> Issues,
@@ -25,13 +26,16 @@ public sealed record LedgerImportPreview(Guid JobId, int PreviewVersion, string 
 
 public interface ILedgerImportGateway
 {
+    Task<string> GetCountryAsync(string realmId, CancellationToken ct);
     Task<bool> IsSingleCurrencyAsync(string realmId, CancellationToken ct);
     Task<IReadOnlyDictionary<string, CatalogAccount>> ReadLedgerAccountsAsync(string realmId, string[] ids, CancellationToken ct);
     Task<IReadOnlySet<string>> ReadActiveLedgerContactsAsync(string realmId, ContactEntity entity, string[] ids, CancellationToken ct);
+    Task<IReadOnlyDictionary<DepositSourceLink, DepositSourceState>> ReadDepositSourcesAsync(string realmId,
+        IReadOnlySet<DepositSourceLink> links, CancellationToken ct);
     Task<IReadOnlySet<string>> FindLedgerReferencesAsync(string realmId, LedgerImportEntity entity,
         IReadOnlyList<PreparedLedgerDocument> documents, CancellationToken ct);
     Task<string> CreateLedgerDocumentAsync(string realmId, LedgerImportEntity entity, PreparedLedgerDocument document,
-        bool purchaseUsesGlobalTax, CancellationToken ct);
+        bool useGlobalTax, CancellationToken ct);
 }
 
 public interface ILedgerPreviewStore
@@ -58,13 +62,15 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
             tabular = ImportScheduleMapping.Apply(entity.ToString(), tabular, mappingJson);
         if (tabular.Rows.Count == 0) throw new InvalidDataException("The file contains no transaction lines.");
 
-        var (supported, required) = MappingSchema(entity);
         var headers = tabular.Headers.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var linked = entity == LedgerImportEntity.Deposit && (headers.Contains("LinkedTxnType") || headers.Contains("LinkedTxnId"));
+        var (supported, required) = linked ? LinkedDeposits.MappingSchema() : MappingSchema(entity);
         if (!headers.IsSupersetOf(required) || !headers.IsSubsetOf(supported))
             throw new InvalidDataException($"Use {string.Join(", ", required)} and optionally {string.Join(", ", supported.Except(required))}. Remove other columns.");
 
         var documents = tabular.Rows.GroupBy(row => row.Get("RefNumber"), StringComparer.OrdinalIgnoreCase)
-            .Select(rows => ParseDocument(entity, rows.Key, rows.ToArray())).ToArray();
+            .Select(rows => ParseDocument(entity, rows.Key, rows.ToArray(), linked)).ToArray();
+        if (linked) documents = LinkedDeposits.MarkRepeatedSources(documents);
         var candidates = documents.Where(x => x.Issues.Count == 0).ToArray();
         if (candidates.Length != 0)
         {
@@ -103,7 +109,7 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
         return (new HashSet<string>(required.Concat(optional), StringComparer.OrdinalIgnoreCase), required);
     }
 
-    private static PreparedLedgerDocument ParseDocument(LedgerImportEntity entity, string reference, SourceRow[] rows)
+    private static PreparedLedgerDocument ParseDocument(LedgerImportEntity entity, string reference, SourceRow[] rows, bool linked)
     {
         var journal = entity == LedgerImportEntity.JournalEntry;
         var transfer = entity == LedgerImportEntity.Transfer;
@@ -150,7 +156,7 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
         if (transfer && rows.Length != 1)
             Error("TRANSFER_SINGLE_ROW_REQUIRED", "Each transfer must have one row and a unique RefNumber.");
 
-        var lines = rows.Select(row => ParseLine(entity, destination, row, issues)).ToArray();
+        var lines = rows.Select(row => ParseLine(entity, destination, row, issues, linked)).ToArray();
         var total = lines.Sum(x => x.Amount);
         if (journal)
         {
@@ -162,13 +168,16 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
             transfer ? destination : null, purchase);
     }
 
-    private static LedgerLine ParseLine(LedgerImportEntity entity, string destination, SourceRow row, List<InvoiceIssue> issues)
+    private static LedgerLine ParseLine(LedgerImportEntity entity, string destination, SourceRow row, List<InvoiceIssue> issues, bool linked)
     {
         void Error(string code, string message) => issues.Add(new(code, message, [row.Number]));
         var journal = entity == LedgerImportEntity.JournalEntry;
         var transfer = entity == LedgerImportEntity.Transfer;
-        var accountId = row.Get(IsPurchase(entity) ? "ExpenseAccountId" : transfer ? "FromAccountId" : "AccountId");
-        if (!IsId(accountId)) Error("INVALID_ACCOUNT_ID", "Use a numeric QuickBooks account ID for the source.");
+        var accountId = linked ? "" : row.Get(IsPurchase(entity) ? "ExpenseAccountId" : transfer ? "FromAccountId" : "AccountId");
+        var link = linked ? LinkedDeposits.ParseLink(row) : null;
+        if (linked && link is null) Error("INVALID_LINKED_TRANSACTION",
+            "Use Payment or SalesReceipt and its numeric QuickBooks transaction ID.");
+        if (!linked && !IsId(accountId)) Error("INVALID_ACCOUNT_ID", "Use a numeric QuickBooks account ID for the source.");
         if (!journal && destination.Length != 0 && accountId == destination)
             Error(transfer ? "SAME_TRANSFER_ACCOUNT" : "SAME_DEPOSIT_ACCOUNT", "The source account must differ from the destination bank account.");
 
@@ -182,7 +191,7 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
 
         var description = row.Get("Description");
         if (description.Length > 4000) Error("DESCRIPTION_TOO_LONG", "Description may contain up to 4000 characters.");
-        if (!journal) return new(row.Number, accountId, amount, null, description, null, "");
+        if (!journal) return new(row.Number, accountId, amount, null, description, null, "", link);
 
         JournalPosting? posting = row.Get("PostingType").ToUpperInvariant() switch
         {
@@ -212,7 +221,7 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
                 [new("MULTICURRENCY_UNSUPPORTED", "This import requires a single-currency company.", x.SourceRows)]);
 
         var allLines = documents.SelectMany(x => x.Lines).ToArray();
-        var ids = allLines.Select(x => x.AccountId)
+        var ids = allLines.Where(x => x.LinkedTxn is null).Select(x => x.AccountId)
             .Concat(documents.Select(x => x.Purchase?.PaymentAccountId ?? x.TransferToAccountId ?? x.DepositToAccountId)
                 .Where(x => x.Length > 0));
         var accounts = await qbo.ReadLedgerAccountsAsync(realmId, ids.Distinct().ToArray(), ct);
@@ -224,6 +233,8 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
             .OfType<string>().Where(id => id.Length > 0).Distinct().ToArray();
         var vendors = vendorIds.Length == 0 ? null
             : await qbo.ReadActiveLedgerContactsAsync(realmId, ContactEntity.Vendor, vendorIds, ct);
+        var links = allLines.Select(x => x.LinkedTxn).OfType<DepositSourceLink>().ToHashSet();
+        var sources = links.Count == 0 ? null : await qbo.ReadDepositSourcesAsync(realmId, links, ct);
         var results = new Dictionary<string, IReadOnlyList<InvoiceIssue>>();
         foreach (var document in documents)
         {
@@ -247,7 +258,9 @@ public sealed class PreviewLedgerImports(ITabularReader reader, ILedgerImportGat
                 issues.Add(new("INVALID_DESTINATION", "The transfer destination must be an active bank account.", document.SourceRows));
             foreach (var line in document.Lines)
             {
-                var issue = ValidateLineReference(entity, line, accounts.GetValueOrDefault(line.AccountId), contacts);
+                var issue = line.LinkedTxn is { } link
+                    ? LinkedDeposits.ValidateLine(line, document.Date, sources?.GetValueOrDefault(link))
+                    : ValidateLineReference(entity, line, accounts.GetValueOrDefault(line.AccountId), contacts);
                 if (issue is not null) issues.Add(issue);
             }
             if (issues.Count > 0) results.Add(document.RefNumber, issues);

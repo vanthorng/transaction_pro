@@ -307,13 +307,23 @@ JE-1042,2026-12-14,51,Debit,120.00,December expense
 JE-1042,,62,Credit,120.00,December offset
 ```
 
-**Deposits** record direct deposits with positive lines, an active bank destination, and active source accounts that differ from the destination. Use direct account lines for funds already received. Deposits that link existing payments or draw from Undeposited Funds, A/R, or A/P are outside this import format. The worker uses the import reference at the start of the QuickBooks memo to detect an earlier deposit with the same reference and date. `PrivateNote` and line `Description` are optional. [Intuit Deposit API](https://developer.intuit.com/docs/api/accounting/deposit)
+**Direct deposits** use positive lines, an active bank destination, and active source accounts that differ from the destination. Direct lines exclude Undeposited Funds, A/R, and A/P. The worker uses the import reference at the start of the QuickBooks memo to detect an earlier deposit with the same reference and date. `PrivateNote` and line `Description` are optional. [Intuit Deposit API](https://developer.intuit.com/docs/api/accounting/deposit)
 
 ```csv
 RefNumber,TxnDate,DepositToAccountId,AccountId,Amount,PrivateNote
 DP-1042,2026-12-14,35,74,120.00,December cash receipt
 DP-1042,,,75,45.00,
 ```
+
+**Linked bank deposits** group existing QuickBooks Payments and Sales Receipts that are in Undeposited Funds. Use one row per source transaction and its full positive QuickBooks amount. Enter the QuickBooks record ID in `LinkedTxnId`, and use `Payment` or `SalesReceipt` in `LinkedTxnType`. The deposit date must be on or after both source dates. Use a linked-only file and omit `AccountId` and `Description`.
+
+```csv
+RefNumber,TxnDate,DepositToAccountId,LinkedTxnType,LinkedTxnId,Amount,PrivateNote
+DP-1043,2026-12-14,35,Payment,310,75.00,December bank deposit
+DP-1043,,,SalesReceipt,311,25.00,
+```
+
+In Scalar, download the **LinkedDeposit** template from **Sample downloads**, or use `GET /api/samples/imports/LinkedDeposit/any`. Submit through **Deposit imports**. Linked files use manual submission. To detect deposits created outside the importer, both preview and the worker check QuickBooks deposit history. If more than 50,000 deposits must be scanned, validation stops before writing. A source reserved by a successful or uncertain import stays reserved. If a deposit is marked `NeedsReview`, check the QuickBooks deposit and its links before acting on the source transactions. [Intuit linked transaction guide](https://static.developer.intuit.com/output_html/qbo/docs/workflows/manage-linked-transactions.html)
 
 Preview returns transaction totals, source rows, and validation issues. Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/journal-entries/{jobId}/submit` or `POST /api/imports/deposits/{jobId}/submit`. The worker checks active references and duplicates again before writing. Follow the returned job URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>` for outcomes.
 

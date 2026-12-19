@@ -85,6 +85,44 @@ public sealed class IntuitLedgerImportTests
         Assert.False(IntuitQboGateway.MatchesLedgerDocument(request, document));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LinkedDepositUsesWholeTransactionLinksAndConfirmsEverySource(bool nonUs)
+    {
+        var date = new DateOnly(2026, 12, 14);
+        var document = new PreparedLedgerDocument("BANK-1", date, "1", "",
+            [new(2, "", 25.50m, null, "", null, "", new(DepositSourceType.Payment, "71")),
+             new(3, "", 10m, null, "", null, "", new(DepositSourceType.SalesReceipt, "71"))],
+            35.50m, [2, 3], []);
+        var request = Assert.IsType<Deposit>(IntuitQboGateway.BuildLedgerDocument(LedgerImportEntity.Deposit, document, nonUs));
+        using var posted = JsonDocument.Parse(new JsonObjectSerializer().Serialize(request));
+        Assert.Equal("1", posted.RootElement.GetProperty("DepositToAccountRef").GetProperty("value").GetString());
+        Assert.Equal(nonUs, posted.RootElement.TryGetProperty("GlobalTaxCalculation", out var tax));
+        if (nonUs) Assert.Equal("NotApplicable", tax.GetString());
+        var postedLines = posted.RootElement.GetProperty("Line");
+        Assert.All(postedLines.EnumerateArray(), line =>
+        {
+            Assert.False(line.TryGetProperty("Amount", out _));
+            Assert.False(line.TryGetProperty("DetailType", out _));
+            Assert.False(line.TryGetProperty("DepositLineDetail", out _));
+            Assert.Equal("0", line.GetProperty("LinkedTxn")[0].GetProperty("TxnLineId").GetString());
+        });
+        Assert.Equal("Payment", postedLines[0].GetProperty("LinkedTxn")[0].GetProperty("TxnType").GetString());
+        Assert.Equal("SalesReceipt", postedLines[1].GetProperty("LinkedTxn")[0].GetProperty("TxnType").GetString());
+        Assert.False(IntuitQboGateway.MatchesLedgerDocument(request, document));
+
+        request.TotalAmt = 35.50m;
+        request.TotalAmtSpecified = true;
+        request.Line[0].Amount = 25.50m;
+        request.Line[1].Amount = 10m;
+        foreach (var line in request.Line) line.AmountSpecified = true;
+        Array.Reverse(request.Line);
+        Assert.True(IntuitQboGateway.MatchesLedgerDocument(request, document));
+        request.Line[0].LinkedTxn[0].TxnId = "72";
+        Assert.False(IntuitQboGateway.MatchesLedgerDocument(request, document));
+    }
+
     [Fact]
     public void SendsDirectDepositWithBankDestinationAndNoPaymentLinks()
     {

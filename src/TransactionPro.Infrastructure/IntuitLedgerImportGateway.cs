@@ -37,6 +37,46 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
         return result;
     }
 
+    public async Task<IReadOnlyDictionary<DepositSourceLink, DepositSourceState>> ReadDepositSourcesAsync(string realmId,
+        IReadOnlySet<DepositSourceLink> links, CancellationToken ct)
+    {
+        var context = await Context(realmId, ct);
+        var deposited = await FindDepositedTransactionsAsync(context,
+            links.Select(link => (link.Type.ToString(), link.Id)).ToHashSet(), ct);
+        var records = new Dictionary<DepositSourceLink, (Transaction Transaction, string? AccountId, decimal? Amount, bool Protected)>();
+        foreach (var group in links.GroupBy(x => x.Type))
+        {
+            foreach (var chunk in group.Select(x => x.Id).Chunk(25))
+            {
+                var filter = $"where Id IN ({IdList(chunk)})";
+                if (group.Key == DepositSourceType.Payment)
+                    foreach (var payment in await ReadCatalogAsync<Payment>(context, "Payment", filter, ct))
+                        records[new(group.Key, payment.Id)] = (payment, payment.DepositToAccountRef?.Value,
+                            payment.TotalAmtSpecified ? payment.TotalAmt : null, payment.ProcessPayment || payment.AnyIntuitObject is CreditCardPayment);
+                else
+                    foreach (var receipt in await ReadCatalogAsync<SalesReceipt>(context, "SalesReceipt", filter, ct))
+                        records[new(group.Key, receipt.Id)] = (receipt, receipt.DepositToAccountRef?.Value,
+                            receipt.TotalAmtSpecified ? receipt.TotalAmt : null, receipt.AnyIntuitObject is CreditCardPayment);
+            }
+        }
+
+        var accountIds = records.Values.Select(x => x.AccountId).OfType<string>().Where(id => id.Length > 0).Distinct().ToArray();
+        var funding = await ReadActiveLedgerRecordsAsync<Account>(context, "Account", accountIds, ct);
+        var undeposited = funding.Where(account => account.AccountSubType == "UndepositedFunds").Select(account => account.Id).ToHashSet();
+        return records.ToDictionary(x => x.Key, x =>
+        {
+            var (transaction, accountId, amount, protectedPayment) = x.Value;
+            var hasDepositLink = (transaction.LinkedTxn ?? []).Concat(LineLinks(transaction.Line))
+                .Any(link => string.Equals(link.TxnType, "Deposit", StringComparison.OrdinalIgnoreCase));
+            return new DepositSourceState(
+                transaction.TxnDateSpecified ? DateOnly.FromDateTime(transaction.TxnDate) : null,
+                amount,
+                accountId is not null && undeposited.Contains(accountId),
+                hasDepositLink || deposited.Contains((x.Key.Type.ToString(), x.Key.Id)),
+                protectedPayment || IsIntuitPayment(transaction) || IsVoided(transaction) || transaction.status == EntityStatusEnum.Deleted);
+        });
+    }
+
     public async Task<IReadOnlySet<string>> FindLedgerReferencesAsync(string realmId, LedgerImportEntity entity,
         IReadOnlyList<PreparedLedgerDocument> documents, CancellationToken ct)
     {
@@ -85,10 +125,9 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
     }
 
     public async Task<string> CreateLedgerDocumentAsync(string realmId, LedgerImportEntity entity,
-        PreparedLedgerDocument document, bool purchaseUsesGlobalTax, CancellationToken ct)
+        PreparedLedgerDocument document, bool useGlobalTax, CancellationToken ct)
     {
         var context = await Context(realmId, ct);
-        var useGlobalTax = purchaseUsesGlobalTax;
         if (entity == LedgerImportEntity.JournalEntry)
         {
             var country = (await GetCountryAsync(realmId, ct))?.Trim().ToUpperInvariant();
@@ -133,14 +172,10 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
             LedgerImportEntity.Deposit => new Deposit
             {
                 DepositToAccountRef = new ReferenceType { Value = document.DepositToAccountId },
+                GlobalTaxCalculation = GlobalTaxCalculationEnum.NotApplicable,
+                GlobalTaxCalculationSpecified = useGlobalTax,
                 PrivateNote = ReferenceNote(document),
-                Line = document.Lines.Select(line => new Line
-                {
-                    Amount = line.Amount, AmountSpecified = true,
-                    Description = line.Description.Length == 0 ? null : line.Description,
-                    DetailType = LineDetailTypeEnum.DepositLineDetail, DetailTypeSpecified = true,
-                    AnyIntuitObject = new DepositLineDetail { AccountRef = new ReferenceType { Value = line.AccountId } }
-                }).ToArray()
+                Line = document.Lines.Select(BuildDepositLine).ToArray()
             },
             LedgerImportEntity.Transfer => new Transfer
             {
@@ -158,6 +193,16 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
         request.TxnDateSpecified = true;
         return request;
     }
+
+    private static Line BuildDepositLine(LedgerLine line) => line.LinkedTxn is { } link
+        ? new Line { LinkedTxn = [new LinkedTxn { TxnType = link.Type.ToString(), TxnId = link.Id, TxnLineId = "0" }] }
+        : new Line
+        {
+            Amount = line.Amount, AmountSpecified = true,
+            Description = line.Description.Length == 0 ? null : line.Description,
+            DetailType = LineDetailTypeEnum.DepositLineDetail, DetailTypeSpecified = true,
+            AnyIntuitObject = new DepositLineDetail { AccountRef = new ReferenceType { Value = line.AccountId } }
+        };
 
     private static Purchase BuildPurchase(LedgerImportEntity entity, PreparedLedgerDocument document, bool useGlobalTax)
     {
@@ -247,12 +292,33 @@ public sealed partial class IntuitQboGateway : ILedgerImportGateway
                 MatchesReferenceNote(purchase.PrivateNote, document.RefNumber) &&
                 lines.Zip(document.Lines).All(pair => pair.First.AmountSpecified && pair.First.Amount == pair.Second.Amount &&
                     pair.First.AnyIntuitObject is AccountBasedExpenseLineDetail detail && detail.AccountRef?.Value == pair.Second.AccountId),
+            Deposit deposit when document.Lines.Any(line => line.LinkedTxn is not null) =>
+                MatchesLinkedDeposit(deposit, document, lines),
             Deposit deposit => deposit.DepositToAccountRef?.Value == document.DepositToAccountId &&
                 MatchesReferenceNote(deposit.PrivateNote, document.RefNumber) &&
                 lines.Zip(document.Lines).All(pair => pair.First.AmountSpecified && pair.First.Amount == pair.Second.Amount &&
                     pair.First.AnyIntuitObject is DepositLineDetail detail && detail.AccountRef?.Value == pair.Second.AccountId),
             _ => false
         };
+    }
+
+    private static bool MatchesLinkedDeposit(Deposit deposit, PreparedLedgerDocument document, Line[] actual)
+    {
+        if (deposit.DepositToAccountRef?.Value != document.DepositToAccountId ||
+            !MatchesReferenceNote(deposit.PrivateNote, document.RefNumber) ||
+            !deposit.TotalAmtSpecified || deposit.TotalAmt != document.Total)
+            return false;
+
+        var remaining = document.Lines.ToDictionary(line => (line.LinkedTxn!.Type.ToString(), line.LinkedTxn.Id),
+            line => line.Amount);
+        foreach (var line in actual)
+        {
+            if (!line.AmountSpecified || line.LinkedTxn is not [var link] ||
+                link.TxnType is null || link.TxnId is null || !remaining.Remove((link.TxnType, link.TxnId), out var amount) ||
+                line.Amount != amount)
+                return false;
+        }
+        return remaining.Count == 0;
     }
 
     private static bool MatchesJournalLine(Line actual, LedgerLine expected) =>

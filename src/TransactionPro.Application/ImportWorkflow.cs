@@ -185,23 +185,31 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         PreparedLedgerDocument document, CancellationToken ct)
     {
         var gateway = ledger ?? throw new InvalidOperationException("Ledger gateway is unavailable");
-        var purchaseUsesGlobalTax = false;
+        var useGlobalTax = false;
+        var linkedDeposit = entity == LedgerImportEntity.Deposit && document.Lines.Any(line => line.LinkedTxn is not null);
         Dictionary<string, IReadOnlyList<InvoiceIssue>> issues;
+        bool duplicateLinkedDeposit;
+        Task<IReadOnlySet<string>> FindReferencesAsync() => gateway.FindLedgerReferencesAsync(claim.RealmId, entity, [document], ct);
         try
         {
-            issues = await PreviewLedgerImports.ValidateReferencesAsync(gateway, claim.RealmId, entity, [document], ct);
+            duplicateLinkedDeposit = linkedDeposit && (await FindReferencesAsync()).Contains(document.RefNumber);
+            if (linkedDeposit && !duplicateLinkedDeposit) useGlobalTax = await UsesGlobalTaxAsync();
+            issues = duplicateLinkedDeposit ? [] :
+                await PreviewLedgerImports.ValidateReferencesAsync(gateway, claim.RealmId, entity, [document], ct);
             if (issues.Count == 0 && PreviewLedgerImports.IsPurchase(entity))
-            {
-                var country = (await qbo.GetCountryAsync(claim.RealmId, ct))?.Trim().ToUpperInvariant();
-                if (string.IsNullOrEmpty(country))
-                    throw new InvalidOperationException("QuickBooks did not return a company country.");
-                purchaseUsesGlobalTax = country is not ("US" or "USA");
-            }
+                useGlobalTax = await UsesGlobalTaxAsync();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
                 "Could not revalidate the ledger references and company settings. No create was attempted.", ct);
+            return;
+        }
+        const string duplicateCode = "DUPLICATE_REFERENCE_IN_QBO";
+        const string duplicateMessage = "This transaction reference already exists in QuickBooks. No create was attempted.";
+        if (duplicateLinkedDeposit)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, duplicateCode, duplicateMessage, ct);
             return;
         }
         if (issues.TryGetValue(document.RefNumber, out var errors))
@@ -210,9 +218,17 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             return;
         }
         await RunNamedAsync(claim,
-            async () => (await gateway.FindLedgerReferencesAsync(claim.RealmId, entity, [document], ct)).Contains(document.RefNumber),
-            () => gateway.CreateLedgerDocumentAsync(claim.RealmId, entity, document, purchaseUsesGlobalTax, ct),
-            "DUPLICATE_REFERENCE_IN_QBO", "This transaction reference already exists in QuickBooks. No create was attempted.", ct);
+            linkedDeposit ? null : async () => (await FindReferencesAsync()).Contains(document.RefNumber),
+            () => gateway.CreateLedgerDocumentAsync(claim.RealmId, entity, document, useGlobalTax, ct),
+            duplicateCode, duplicateMessage, ct);
+
+        async Task<bool> UsesGlobalTaxAsync()
+        {
+            var country = (await gateway.GetCountryAsync(claim.RealmId, ct))?.Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(country))
+                throw new InvalidOperationException("QuickBooks did not return a company country.");
+            return country is not ("US" or "USA");
+        }
     }
 
     private async Task RunPurchaseOrderAsync(ClaimedInvoice claim, PreparedBill order, CancellationToken ct)
@@ -307,11 +323,11 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             "DUPLICATE_NAME_IN_QBO", "This display name is already used in QBO. No create was attempted.", ct);
     }
 
-    private async Task RunNamedAsync(ClaimedInvoice claim, Func<Task<bool>> conflictCheck, Func<Task<string>> create,
+    private async Task RunNamedAsync(ClaimedInvoice claim, Func<Task<bool>>? conflictCheck, Func<Task<string>> create,
         string duplicateCode, string duplicateMessage, CancellationToken ct)
     {
         bool duplicate;
-        try { duplicate = await conflictCheck(); }
+        try { duplicate = conflictCheck is not null && await conflictCheck(); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",

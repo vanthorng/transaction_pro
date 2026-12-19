@@ -208,6 +208,122 @@ public sealed class LedgerImportApiTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LinkedDepositPreviewsGroupsAndReservesSourcesAcrossSubmissions(bool workbook)
+    {
+        const string realm = "linked-deposit-realm";
+        const string root = "/api/imports/deposits";
+        var gateway = new FakeLedger();
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host.ConfigureServices(services =>
+            services.RemoveAll<ILedgerImportGateway>().AddSingleton<ILedgerImportGateway>(gateway))
+            .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        using var client = factory.CreateClient();
+        await IntuitTestSession.UseImportOrganizationAsync(factory, client);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            db.RealmConnections.Add(new RealmConnection { RealmId = realm, OperatorId = TenantIds.Legacy.ToString() });
+            await db.SaveChangesAsync();
+        }
+
+        var preview = await PreviewAsync(
+            ["BATCH", "Payment", "2026-12-14", "1", "71", "25.50"],
+            ["BATCH", "SalesReceipt", "", "", "71", "10.00"],
+            ["STALE", "Payment", "2026-12-14", "1", "72", "25.50"],
+            ["LATE-DUP", "Payment", "2026-12-14", "1", "78", "25.50"],
+            ["USED", "Payment", "2026-12-14", "1", "73", "25.50"],
+            ["AMOUNT", "Payment", "2026-12-14", "1", "74", "11.00"],
+            ["DUP-1", "Payment", "2026-12-14", "1", "75", "25.50"],
+            ["DUP-2", "Payment", "2026-12-14", "1", "75", "25.50"]);
+        var batch = Document(preview, "BATCH");
+        Assert.Empty(batch.GetProperty("issues").EnumerateArray());
+        Assert.Equal(35.50m, batch.GetProperty("total").GetDecimal());
+        Assert.Equal(new[] { "Payment", "SalesReceipt" }, batch.GetProperty("lines").EnumerateArray()
+            .Select(line => Text(line.GetProperty("linkedTxn"), "type")));
+        AssertIssue(preview, "USED", "ALREADY_DEPOSITED");
+        AssertIssue(preview, "AMOUNT", "LINKED_AMOUNT_CHANGED");
+        AssertIssue(preview, "DUP-1", "DUPLICATE_LINKED_TRANSACTION");
+        AssertIssue(preview, "DUP-2", "DUPLICATE_LINKED_TRANSACTION");
+        Assert.Empty(gateway.Created);
+
+        var competing = await PreviewAsync(["OTHER", "Payment", "2026-12-14", "1", "71", "25.50"]);
+        gateway.Changed = true;
+        using var first = await SubmitAsync(preview, "BATCH", "STALE", "LATE-DUP");
+        Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
+        using var conflict = await SubmitAsync(competing, "OTHER");
+        Assert.Equal(HttpStatusCode.BadRequest, conflict.StatusCode);
+        Assert.Contains("already reserved", await conflict.Content.ReadAsStringAsync());
+        var status = await CompletedAsync(first.Headers.Location!);
+        var results = status.GetProperty("attempts").EnumerateArray().ToDictionary(row => Text(row, "refNumber")!);
+        Assert.Equal("Succeeded", Text(results["BATCH"], "state"));
+        Assert.Equal("ALREADY_DEPOSITED", Text(results["STALE"], "errorCode"));
+        Assert.Equal("Failed", Text(results["LATE-DUP"], "state"));
+        Assert.Equal("DUPLICATE_REFERENCE_IN_QBO", Text(results["LATE-DUP"], "errorCode"));
+        Assert.Single(gateway.Created);
+
+        gateway.Changed = false;
+        var retry = await PreviewAsync(["RETRY", "Payment", "2026-12-14", "1", "72", "25.50"],
+            ["RETRY", "Payment", "", "", "78", "25.50"]);
+        using var accepted = await SubmitAsync(retry, "RETRY");
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+        await CompletedAsync(accepted.Headers.Location!);
+        Assert.Equal(2, gateway.Created.Count);
+
+        var raceA = await PreviewAsync(["RACE-A", "Payment", "2026-12-14", "1", "76", "25.50"]);
+        var raceB = await PreviewAsync(["RACE-B", "Payment", "2026-12-14", "1", "76", "25.50"]);
+        var race = await Task.WhenAll(SubmitAsync(raceA, "RACE-A"), SubmitAsync(raceB, "RACE-B"));
+        try
+        {
+            var winner = Assert.Single(race, response => response.StatusCode == HttpStatusCode.Accepted);
+            Assert.Single(race, response => response.StatusCode == HttpStatusCode.BadRequest);
+            await CompletedAsync(winner.Headers.Location!);
+            Assert.Equal(3, gateway.Created.Count);
+        }
+        finally
+        {
+            foreach (var response in race) response.Dispose();
+        }
+
+        var uncertain = await PreviewAsync(["UNCERTAIN", "Payment", "2026-12-14", "1", "77", "25.50"]);
+        using var uncertainSubmit = await SubmitAsync(uncertain, "UNCERTAIN");
+        Assert.Equal(HttpStatusCode.Accepted, uncertainSubmit.StatusCode);
+        var uncertainStatus = await CompletedAsync(uncertainSubmit.Headers.Location!);
+        Assert.Equal("NeedsReview", Text(Assert.Single(uncertainStatus.GetProperty("attempts").EnumerateArray()), "state"));
+        var uncertainRetry = await PreviewAsync(["UNCERTAIN-RETRY", "Payment", "2026-12-14", "1", "77", "25.50"]);
+        using var uncertainConflict = await SubmitAsync(uncertainRetry, "UNCERTAIN-RETRY");
+        Assert.Equal(HttpStatusCode.BadRequest, uncertainConflict.StatusCode);
+        Assert.Equal(4, gateway.Created.Count);
+
+        async Task<JsonElement> PreviewAsync(params string[][] rows)
+        {
+            string[] headers = ["RefNumber", "LinkedTxnType", "TxnDate", "DepositToAccountId", "LinkedTxnId", "Amount"];
+            using var form = SalesDocumentImportApiTests.MakeUpload(realm, "US", workbook, [headers, .. rows]);
+            using var result = await client.PostAsync(root + "/preview", form);
+            Assert.True(result.IsSuccessStatusCode, await result.Content.ReadAsStringAsync());
+            return await result.Content.ReadFromJsonAsync<JsonElement>();
+        }
+
+        Task<HttpResponseMessage> SubmitAsync(JsonElement job, params string[] references) =>
+            client.PostAsJsonAsync($"{root}/{job.GetProperty("jobId").GetGuid()}/submit",
+                new SubmitRequest(realm, job.GetProperty("previewVersion").GetInt32(), references));
+
+        async Task<JsonElement> CompletedAsync(Uri location)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+            while (true)
+            {
+                var status = await client.GetFromJsonAsync<JsonElement>(location, timeout.Token);
+                if (Text(status, "status") == "Completed") return status;
+                await Task.Delay(250, timeout.Token);
+            }
+        }
+    }
+
     private static string? Text(JsonElement value, string key) => value.GetProperty(key).GetString();
 
     private static JsonElement Document(JsonElement preview, string reference) =>
@@ -221,6 +337,8 @@ public sealed class LedgerImportApiTests
         public volatile bool Changed;
         public ConcurrentBag<(LedgerImportEntity Entity, PreparedLedgerDocument Document)> Created { get; } = [];
 
+        public Task<string> GetCountryAsync(string realmId, CancellationToken ct) => Task.FromResult("US");
+
         public Task<bool> IsSingleCurrencyAsync(string realmId, CancellationToken ct) => Task.FromResult(true);
 
         public Task<IReadOnlyDictionary<string, CatalogAccount>> ReadLedgerAccountsAsync(string realmId, string[] ids, CancellationToken ct) =>
@@ -232,14 +350,22 @@ public sealed class LedgerImportApiTests
         public Task<IReadOnlySet<string>> ReadActiveLedgerContactsAsync(string realmId, ContactEntity entity, string[] ids, CancellationToken ct) =>
             Task.FromResult<IReadOnlySet<string>>(ids.Where(id => entity == ContactEntity.Customer && id == "5").ToHashSet());
 
+        public Task<IReadOnlyDictionary<DepositSourceLink, DepositSourceState>> ReadDepositSourcesAsync(string realmId,
+            IReadOnlySet<DepositSourceLink> links, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyDictionary<DepositSourceLink, DepositSourceState>>(links.ToDictionary(link => link,
+                link => new DepositSourceState(new(2026, 12, 12), link.Type == DepositSourceType.Payment ? 25.50m : 10m,
+                    true, link.Id == "73" || (Changed && link.Id == "72"), false)));
+
         public Task<IReadOnlySet<string>> FindLedgerReferencesAsync(string realmId, LedgerImportEntity entity,
             IReadOnlyList<PreparedLedgerDocument> documents, CancellationToken ct) =>
             Task.FromResult<IReadOnlySet<string>>(documents.Select(x => x.RefNumber)
                 .Where(reference => reference == "DUP" || (Changed && reference == "LATE-DUP")).ToHashSet());
 
-        public Task<string> CreateLedgerDocumentAsync(string realmId, LedgerImportEntity entity, PreparedLedgerDocument document, bool purchaseUsesGlobalTax, CancellationToken ct)
+        public Task<string> CreateLedgerDocumentAsync(string realmId, LedgerImportEntity entity, PreparedLedgerDocument document, bool useGlobalTax, CancellationToken ct)
         {
             Created.Add((entity, document));
+            if (document.Lines.Any(line => line.LinkedTxn?.Id == "77"))
+                throw new TimeoutException("QuickBooks did not confirm the create.");
             return Task.FromResult("444");
         }
     }
