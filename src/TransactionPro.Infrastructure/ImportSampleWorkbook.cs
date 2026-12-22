@@ -10,7 +10,11 @@ public static class ImportSampleWorkbook
         using var workbook = new XLWorkbook();
         var sheet = workbook.AddWorksheet(sample.Entity);
         for (var column = 0; column < sample.Headers.Length; column++)
+        {
+            if (sample.Headers[column] == "ParentId")
+                sheet.Column(column + 1).Style.NumberFormat.Format = "@";
             sheet.Cell(1, column + 1).Value = sample.Headers[column];
+        }
 
         for (var row = 0; row < sample.Rows.Length; row++)
         {

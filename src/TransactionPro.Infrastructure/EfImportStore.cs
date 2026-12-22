@@ -6,7 +6,7 @@ using TransactionPro.Domain;
 
 namespace TransactionPro.Infrastructure;
 
-public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPreviewStore, IContactPreviewStore, ICatalogPreviewStore, ISalesDocumentPreviewStore, IPurchaseOrderPreviewStore, IPaymentPreviewStore, ILedgerPreviewStore, IVendorCreditPreviewStore, ITimeActivityPreviewStore
+public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPreviewStore, IContactPreviewStore, ICatalogPreviewStore, ISalesDocumentPreviewStore, IPurchaseOrderPreviewStore, IPaymentPreviewStore, ILedgerPreviewStore, IVendorCreditPreviewStore, ITimeActivityPreviewStore, IClassificationPreviewStore
 {
     // Separate states keep older workers from interpreting sales documents as invoices.
     private const string PendingSales = "PendingSalesDocument";
@@ -19,6 +19,8 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
     private static readonly TimeSpan WorkingTimeout = TimeSpan.FromMinutes(5);
     private const string PendingLedger = "PendingLedgerImport";
     private const string WorkingLedger = "WorkingLedgerImport";
+    private const string PendingClassification = "PendingClassificationImport";
+    private const string WorkingClassification = "WorkingClassificationImport";
 
     private static Guid OrganizationFor(string operatorId) => operatorId == "admin" ? TenantIds.Legacy : Guid.Parse(operatorId);
     private static ImportJobSnapshot Snapshot(ImportJob job) => new(job.Id, job.RealmId, job.Status, job.PreviewVersion, job.PayloadJson, job.Entity);
@@ -69,6 +71,10 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
         string fileSha256, IReadOnlyList<PreparedTimeActivity> activities, CancellationToken ct) =>
         SaveAsync(operatorId, realmId, null, fileName, fileSha256, PreviewTimeActivities.Entity, JsonSerializer.Serialize(activities), ct);
 
+    public Task<(Guid JobId, int PreviewVersion)> SaveClassificationPreviewAsync(string operatorId, string realmId, ClassificationEntity entity,
+        string fileName, string fileSha256, IReadOnlyList<PreparedClassification> entries, CancellationToken ct) =>
+        SaveAsync(operatorId, realmId, null, fileName, fileSha256, entity.ToString(), JsonSerializer.Serialize(entries), ct);
+
     private async Task<(Guid JobId, int PreviewVersion)> SaveAsync(string operatorId, string realmId, Region? region,
         string fileName, string fileSha256, string entity, string payload, CancellationToken ct)
     {
@@ -114,7 +120,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 "Customer" or "Vendor" => "ContactDisplayName",
                 "Item" or "Account" or "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" or "PurchaseOrder" or "VendorCredit"
                     or "Payment" or "BillPayment" or "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit"
-                    or PreviewTimeActivities.Entity => job.Entity,
+                    or PreviewTimeActivities.Entity or "Class" or "Location" => job.Entity,
                 _ => ""
             };
             var accountNumbers = job.Entity == "Account"
@@ -135,6 +141,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                     "Estimate" or "PurchaseOrder" or "VendorCredit" => PendingOrder,
                     "Payment" or "BillPayment" => PendingPayment,
                     "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit" or PreviewTimeActivities.Entity => PendingLedger,
+                    "Class" or "Location" => PendingClassification,
                     _ => "Pending"
                 }
             }).ToArray();
@@ -177,6 +184,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 {
                     "Payment" or "BillPayment" => "This reference or target document is already reserved by a payment import",
                     PreviewTimeActivities.Entity => "This time activity reference is already reserved in this QBO company",
+                    "Class" or "Location" => "This name and parent are already reserved for this record type in this QBO company",
                     "Bill" => "This vendor's bill reference is already reserved in this QBO company",
                     "Customer" or "Vendor" => "This display name is already reserved by a Customer or Vendor import in this QBO company",
                     "Account" => "This account name or number is already reserved by an Account import in this QBO company",
@@ -223,7 +231,9 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
     public async Task<bool> ReconcileExpiredWorkingAsync(CancellationToken ct)
     {
         var cutoff = DateTimeOffset.UtcNow - WorkingTimeout;
-        var expired = await db.InvoiceAttempts.AsNoTracking().Where(x => (x.State == "Working" || x.State == WorkingSales || x.State == WorkingOrder || x.State == WorkingPayment || x.State == WritingGuardedPayment || x.State == WorkingLedger) && x.ClaimedAt < cutoff).FirstOrDefaultAsync(ct);
+        var expired = await db.InvoiceAttempts.AsNoTracking().Where(x => (x.State == "Working" || x.State == WorkingSales ||
+            x.State == WorkingOrder || x.State == WorkingPayment || x.State == WritingGuardedPayment || x.State == WorkingLedger ||
+            x.State == WorkingClassification) && x.ClaimedAt < cutoff).FirstOrDefaultAsync(ct);
         if (expired is null) return false;
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         await LockJobAsync(expired.JobId, ct);
@@ -245,8 +255,10 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
 
     public async Task<ClaimedInvoice?> ClaimNextAsync(CancellationToken ct)
     {
-        var next = await db.InvoiceAttempts.AsNoTracking().Where(x => (x.State == "Pending" || x.State == PendingSales || x.State == PendingOrder || x.State == PendingPayment || x.State == PendingLedger) &&
-            (x.State == PendingSales || x.State == PendingOrder || x.State == PendingPayment || x.State == PendingLedger || db.RealmConnections.Any(c => c.RealmId == x.RealmId && c.IsConnected) || db.ImportScheduleRuns.Any(r => r.ImportJobId == x.JobId)))
+        var next = await db.InvoiceAttempts.AsNoTracking().Where(x => (x.State == "Pending" || x.State == PendingSales ||
+            x.State == PendingOrder || x.State == PendingPayment || x.State == PendingLedger || x.State == PendingClassification) &&
+            (x.State != "Pending" || db.RealmConnections.Any(c => c.RealmId == x.RealmId && c.IsConnected) ||
+                db.ImportScheduleRuns.Any(r => r.ImportJobId == x.JobId)))
             .OrderBy(x => x.Job!.CreatedAt).FirstOrDefaultAsync(ct);
         if (next is null) return null;
         var claimedAt = DateTimeOffset.UtcNow;
@@ -256,6 +268,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             PendingOrder => WorkingOrder,
             PendingPayment => WorkingPayment,
             PendingLedger => WorkingLedger,
+            PendingClassification => WorkingClassification,
             _ => "Working"
         };
         var claimed = await db.InvoiceAttempts.Where(x => x.Id == next.Id && x.State == next.State)
@@ -275,7 +288,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
         }
         if (job.Entity is "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" or "PurchaseOrder" or "VendorCredit"
             or "Payment" or "BillPayment" or "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit"
-            or PreviewTimeActivities.Entity)
+            or PreviewTimeActivities.Entity or "Class" or "Location")
         {
             if (!await RealmAllowedAsync(job.OperatorId, job.RealmId, ct) ||
                 !await SubscriptionStore.ActiveTrials(db, DateTimeOffset.UtcNow).AnyAsync(x => x.OrganizationId == job.OrganizationId, ct))
@@ -283,6 +296,12 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 await CompleteAttemptAsync(new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null), "Failed", null,
                     "IMPORT_ACCESS_CHANGED", "The company connection or active trial changed before import.", ct);
                 return null;
+            }
+            if (job.Entity is "Class" or "Location")
+            {
+                var entry = (JsonSerializer.Deserialize<PreparedClassification[]>(job.PayloadJson) ?? []).Single(x => x.RefNumber == next.RefNumber);
+                return new(next.Id, job.Id, job.RealmId, persistedClaimedAt, null,
+                    Classification: entry, ClassificationType: Enum.Parse<ClassificationEntity>(job.Entity));
             }
             if (job.Entity == PreviewTimeActivities.Entity)
             {
@@ -347,12 +366,13 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             : null;
     }
 
-    public async Task<DateTimeOffset?> TryBeginTimeActivityWriteAsync(ClaimedInvoice claim, CancellationToken ct)
+    public async Task<DateTimeOffset?> TryBeginReferenceWriteAsync(ClaimedInvoice claim, string referenceScope, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
         var cutoff = now - WorkingTimeout;
+        var state = referenceScope == PreviewTimeActivities.Entity ? WorkingLedger : WorkingClassification;
         var changed = await db.InvoiceAttempts.Where(x => x.Id == claim.AttemptId &&
-                x.ReferenceScope == PreviewTimeActivities.Entity && x.State == WorkingLedger &&
+                x.ReferenceScope == referenceScope && x.State == state &&
                 x.ClaimedAt == claim.ClaimedAt && x.ClaimedAt >= cutoff)
             .ExecuteUpdateAsync(x => x.SetProperty(a => a.ClaimedAt, now), ct);
         return changed == 1
@@ -364,7 +384,9 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         await LockJobAsync(claim.JobId, ct);
-        var saved = await db.InvoiceAttempts.Where(x => x.Id == claim.AttemptId && (x.State == "Working" || x.State == WorkingSales || x.State == WorkingOrder || x.State == WorkingPayment || x.State == WritingGuardedPayment || x.State == WorkingLedger) && x.ClaimedAt == claim.ClaimedAt)
+        var saved = await db.InvoiceAttempts.Where(x => x.Id == claim.AttemptId && (x.State == "Working" || x.State == WorkingSales ||
+                x.State == WorkingOrder || x.State == WorkingPayment || x.State == WritingGuardedPayment || x.State == WorkingLedger ||
+                x.State == WorkingClassification) && x.ClaimedAt == claim.ClaimedAt)
             .ExecuteUpdateAsync(x => x.SetProperty(a => a.SecondaryKey, a => a.State == WorkingPayment || (a.State == WritingGuardedPayment && state != "NeedsReview") ? null : a.SecondaryKey)
                 .SetProperty(a => a.State, state).SetProperty(a => a.QboId, qboId)
                 .SetProperty(a => a.ErrorCode, errorCode).SetProperty(a => a.ErrorMessage, errorMessage), ct);
@@ -387,7 +409,10 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
 
     private async Task CompleteJobIfFinishedAsync(Guid jobId, CancellationToken ct)
     {
-        var unfinished = await db.InvoiceAttempts.AnyAsync(x => x.JobId == jobId && (x.State == "Pending" || x.State == "Working" || x.State == PendingSales || x.State == PendingOrder || x.State == PendingPayment || x.State == WorkingSales || x.State == WorkingOrder || x.State == WorkingPayment || x.State == WritingGuardedPayment || x.State == PendingLedger || x.State == WorkingLedger), ct);
+        var unfinished = await db.InvoiceAttempts.AnyAsync(x => x.JobId == jobId && (x.State == "Pending" || x.State == "Working" ||
+            x.State == PendingSales || x.State == PendingOrder || x.State == PendingPayment || x.State == WorkingSales ||
+            x.State == WorkingOrder || x.State == WorkingPayment || x.State == WritingGuardedPayment || x.State == PendingLedger ||
+            x.State == WorkingLedger || x.State == PendingClassification || x.State == WorkingClassification), ct);
         if (!unfinished) await db.ImportJobs.Where(x => x.Id == jobId).ExecuteUpdateAsync(x => x.SetProperty(j => j.Status, "Completed"), ct);
     }
 
@@ -401,8 +426,8 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
 
     private static string DisplayAttemptState(string state) => state switch
     {
-        PendingSales or PendingOrder or PendingPayment or PendingLedger => "Pending",
-        WorkingSales or WorkingOrder or WorkingPayment or WritingGuardedPayment or WorkingLedger => "Working",
+        PendingSales or PendingOrder or PendingPayment or PendingLedger or PendingClassification => "Pending",
+        WorkingSales or WorkingOrder or WorkingPayment or WritingGuardedPayment or WorkingLedger or WorkingClassification => "Working",
         _ => state
     };
 

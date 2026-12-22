@@ -58,7 +58,7 @@ public sealed class SampleApiTests
 
             var templates = samples.Where(sample => sample.Kind == "import").ToArray();
             var regionalRecords = new[] { "Invoice", "Bill", "SalesReceipt", "CreditMemo", "Estimate", "PurchaseOrder", "RefundReceipt", "VendorCredit" };
-            var commonRecords = new[] { "Payment", "BillPayment", "BillPaymentWithVendorCredit", "JournalEntry", "Deposit", "LinkedDeposit", "Transfer", "Expense", "CreditCardCredit", "TimeActivity", "Customer", "Vendor", "Item", "Account" };
+            var commonRecords = new[] { "Payment", "BillPayment", "BillPaymentWithVendorCredit", "JournalEntry", "Deposit", "LinkedDeposit", "Transfer", "Expense", "CreditCardCredit", "TimeActivity", "Customer", "Vendor", "Item", "Account", "Class", "Location" };
             var expectedTemplates = regionalRecords.SelectMany(entity => new[] { (entity, "us"), (entity, "non-us") })
                 .Concat(commonRecords.Select(entity => (entity, "any")));
             Assert.Equal(expectedTemplates.Order(), templates.Select(sample => (sample.Entity!, sample.Region!)).Order());
@@ -109,6 +109,15 @@ public sealed class SampleApiTests
                     Assert.Contains("TxnDate", document.Headers);
                     Assert.Equal(new[] { "Employee", "Vendor" }, document.Rows.Select(row => row.Get("NameOf")));
                     Assert.Equal(new[] { "35", "0" }, document.Rows.Select(row => row.Get("Minutes")));
+                }
+                if (sample.Entity is "Class" or "Location")
+                {
+                    Assert.Equal(new[] { "Name", "ParentId" }, document.Headers);
+                    Assert.Equal(new[] { "", "51" }, document.Rows.Select(row => row.Get("ParentId")));
+                    using var workbookBytes = new MemoryStream(await response.Content.ReadAsByteArrayAsync());
+                    using var classificationWorkbook = new ClosedXML.Excel.XLWorkbook(workbookBytes);
+                    var format = classificationWorkbook.Worksheet(1).Cell(3, 2).Style.NumberFormat;
+                    Assert.True(format.Format == "@" || format.NumberFormatId == 49);
                 }
                 if (sample.Entity is "Payment")
                 {

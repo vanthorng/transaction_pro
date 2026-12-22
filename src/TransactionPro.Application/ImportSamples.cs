@@ -58,7 +58,13 @@ public static class ImportSamples
             "Replace the example item details and use an existing QuickBooks income account."),
         new("Account", "any", ["Name", "AccountType", "AccountSubType", "AccountNumber"],
             [["Example Service Income", "Income", "ServiceFeeIncome", "4100"]],
-            "Use an account name and number suitable for your chart of accounts.")
+            "Use an account name and number suitable for your chart of accounts."),
+        new("Class", "any", PreviewClassifications.Fields,
+            [["Consulting", ""], ["Training", "51"]],
+            "Replace the sample ParentId with an existing Class ID from the destination company, or leave it blank for a top-level Class."),
+        new("Location", "any", PreviewClassifications.Fields,
+            [["Central Office", ""], ["Service Desk", "51"]],
+            "Replace the sample ParentId with an existing Location ID from the destination company, or leave it blank for a top-level Location.")
     ];
 
     private static IEnumerable<ImportSample> Regional(string region)

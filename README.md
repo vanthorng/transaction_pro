@@ -64,7 +64,7 @@ To enable the original downloads in Docker, place `Transaction_Pro_Importer_Onli
 
 | Operation | Supported now |
 | --- | --- |
-| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, Credit Card Credit, Time Activity, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
+| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, Credit Card Credit, Time Activity, Customer, Vendor, Item, Account, Class, and Location CSV/XLSX with preview and selected submission. |
 | Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, Credit Card Credit, and Time Activity CSV with transaction date filters. Customer, Vendor, Item, Account, Class, Location, Employee, and Term CSV with selected fields. |
 | Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Refund Receipt, Vendor Credit, and Transfer by QuickBooks ID, with preview, confirmation, and run history. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
@@ -233,6 +233,22 @@ Operating Checking,Bank,Checking,00100,Operating cash account,true
 ```
 
 Account imports create top-level accounts. `Name` and `AccountType` are required. QuickBooks applies company-specific account type, subtype, and number rules at creation. Store XLSX account numbers as text to preserve leading zeros. Populated unsupported accounting fields block affected rows by default. Set `ignoreUnsupportedFields=true` to omit optional settings such as `Currency` and review the warnings. Hierarchy and opening balances still block affected rows.
+
+### Import QBO classes and locations
+
+Send multipart `realmId`, `file`, and optional `sheetName` to `POST /api/imports/classes/preview` or `POST /api/imports/locations/preview`.
+
+```csv
+Name,ParentId
+North Region,
+Service Desk,51
+```
+
+Leave `ParentId` blank for a top-level record. For a child, use the ID of an active parent of the same type in the destination company. Export `Class` or `Department` to look up those IDs. To create a new parent and its children, submit the parent first and use its returned ID in a second import.
+
+Keep `ParentId` formatted as text in Excel. When opening an export CSV in Excel, import the ID column as text to preserve all its digits.
+
+Send `realmId`, `previewVersion`, and the selected preview `refNumbers` to the matching `/{jobId}/submit` endpoint. A root reference is its name. A child reference is `ParentId:Name`. Use the returned job URL for status and the standard import results CSV. Download a Class or Location workbook from **Sample downloads** in Scalar.
 
 ### Import QBO sales receipts and credit memos
 

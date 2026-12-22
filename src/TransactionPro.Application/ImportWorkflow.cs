@@ -6,7 +6,8 @@ namespace TransactionPro.Application;
 public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGateway? bills = null,
     IContactGateway? contacts = null, ICatalogGateway? catalog = null, ISalesDocumentGateway? sales = null,
     IPurchaseOrderGateway? purchaseOrders = null, IPaymentImportGateway? payments = null, ILedgerImportGateway? ledger = null,
-    IVendorCreditGateway? vendorCredits = null, ITimeActivityGateway? timeActivities = null)
+    IVendorCreditGateway? vendorCredits = null, ITimeActivityGateway? timeActivities = null,
+    IClassificationImportGateway? classifications = null)
 {
     public async Task<ImportJobSnapshot> SubmitAsync(string operatorId, string realmId, Guid jobId,
         int expectedVersion, string[] selectedRefs, CancellationToken ct, string entity = "Invoice", Guid? scheduleRunId = null)
@@ -21,6 +22,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             "Payment" or "BillPayment" => (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit" => (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             PreviewTimeActivities.Entity => (JsonSerializer.Deserialize<PreparedTimeActivity[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
+            "Class" or "Location" => (JsonSerializer.Deserialize<PreparedClassification[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Bill" or "PurchaseOrder" or "VendorCredit" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.Issues)),
@@ -110,6 +112,11 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         if (claim.TimeActivity is { } activity)
         {
             await RunTimeActivityAsync(claim, activity, ct);
+            return true;
+        }
+        if (claim.Classification is { } classification && claim.ClassificationType is { } classificationType)
+        {
+            await RunClassificationAsync(claim, classificationType, classification, ct);
             return true;
         }
         if (claim.PurchaseOrder is { } order)
@@ -361,10 +368,46 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             await store.CompleteAttemptAsync(claim, "Failed", null, issue.Code, issue.Message, ct);
             return;
         }
-        var claimedAt = await store.TryBeginTimeActivityWriteAsync(claim, ct);
+        var claimedAt = await store.TryBeginReferenceWriteAsync(claim, PreviewTimeActivities.Entity, ct);
         if (claimedAt is null) return;
         await CompleteNamedCreateAsync(claim with { ClaimedAt = claimedAt.Value },
             () => gateway.CreateTimeActivityAsync(claim.RealmId, activity, ct), ct);
+    }
+
+    private async Task RunClassificationAsync(ClaimedInvoice claim, ClassificationEntity entity, PreparedClassification entry, CancellationToken ct)
+    {
+        var gateway = classifications ?? throw new InvalidOperationException("Classification gateway is unavailable");
+        IReadOnlyList<ClassificationRecord> current;
+        try
+        {
+            current = await gateway.ReadClassificationsAsync(claim.RealmId, entity, [entry], ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
+                "Could not recheck the classification in QuickBooks. No create was attempted.", ct);
+            return;
+        }
+        var parent = entry.ParentId is { } parentId ? current.FirstOrDefault(x => x.Id == parentId) : null;
+        var (qualifiedName, parentIssue) = PreviewClassifications.CheckParent(entry, parent);
+        if (parentIssue is not null || qualifiedName != entry.QualifiedName)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, "PARENT_PREVIEW_STALE",
+                "The parent classification changed. Create a new preview.", ct);
+            return;
+        }
+        if (current.Any(x => string.IsNullOrEmpty(x.QualifiedName)
+            ? x.ParentId == entry.ParentId && x.Name.Equals(entry.Name, StringComparison.OrdinalIgnoreCase)
+            : x.QualifiedName.Equals(qualifiedName, StringComparison.OrdinalIgnoreCase)))
+        {
+            var issue = PreviewClassifications.DuplicateInQbo(entry);
+            await store.CompleteAttemptAsync(claim, "Failed", null, issue.Code, issue.Message, ct);
+            return;
+        }
+        var claimedAt = await store.TryBeginReferenceWriteAsync(claim, entity.ToString(), ct);
+        if (claimedAt is null) return;
+        await CompleteNamedCreateAsync(claim with { ClaimedAt = claimedAt.Value },
+            () => gateway.CreateClassificationAsync(claim.RealmId, entity, entry, ct), ct);
     }
 
     private async Task RunNamedAsync(ClaimedInvoice claim, Func<Task<bool>>? conflictCheck, Func<Task<string>> create,
