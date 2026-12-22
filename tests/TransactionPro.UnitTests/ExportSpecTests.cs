@@ -17,6 +17,7 @@ public sealed class ExportSpecTests
     [InlineData("refundreceipt", "RefundReceipt", "DepositToAccountId", true)]
     [InlineData("vendorcredit", "VendorCredit", "VendorId", true)]
     [InlineData("transfer", "Transfer", "FromAccountId", true)]
+    [InlineData("timeactivity", "TimeActivity", "WorkerId", true)]
     [InlineData("class", "Class", "Name", false)]
     [InlineData("department", "Department", "Name", false)]
     [InlineData("employee", "Employee", "DisplayName", false)]

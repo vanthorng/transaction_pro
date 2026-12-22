@@ -8,6 +8,42 @@ namespace TransactionPro.UnitTests;
 
 public sealed class IntuitPaymentImportTests
 {
+    [Theory]
+    [InlineData(40, 60)]
+    [InlineData(100, 0)]
+    public void VendorCreditUsesPositiveLinkedLinesAndNetCheckAmount(int creditAmount, int checkAmount)
+    {
+        var payment = new PreparedPayment("CHK-21", "21", "31", "41", new DateOnly(2026, 12, 14), 100m,
+            "", new("31", "0", 100m, "51"), [2], [], Credit: new("61", creditAmount));
+        var result = Assert.IsType<BillPayment>(IntuitQboGateway.BuildRecordedPayment(PaymentImportEntity.BillPayment, payment));
+        using var json = JsonDocument.Parse(new JsonObjectSerializer().Serialize(result));
+        var data = json.RootElement;
+        Assert.Equal(checkAmount, data.GetProperty("TotalAmt").GetDecimal());
+        Assert.Equal("NotSet", data.GetProperty("CheckPayment").GetProperty("PrintStatus").GetString());
+        Assert.Equal(new[] { 100m, (decimal)creditAmount }, data.GetProperty("Line").EnumerateArray()
+            .Select(line => line.GetProperty("Amount").GetDecimal()));
+        Assert.Equal("VendorCredit", data.GetProperty("Line")[1].GetProperty("LinkedTxn")[0].GetProperty("TxnType").GetString());
+        Assert.Equal("61", data.GetProperty("Line")[1].GetProperty("LinkedTxn")[0].GetProperty("TxnId").GetString());
+        Assert.True(IntuitQboGateway.MatchesBillPayment(result, payment));
+        Assert.True(IntuitQboGateway.MatchesPaymentAllocations(result.Line, PaymentImportEntity.BillPayment, payment));
+        result.APAccountRef = new ReferenceType { Value = "99" };
+        Assert.False(IntuitQboGateway.MatchesBillPayment(result, payment));
+        result.APAccountRef = null;
+        Assert.True(IntuitQboGateway.MatchesBillPayment(result, payment));
+        if (checkAmount == 0)
+        {
+            result.DocNumber = null;
+            result.AnyIntuitObject = new BillPaymentCheck();
+            Assert.True(IntuitQboGateway.MatchesBillPayment(result, payment));
+            result.AnyIntuitObject = null;
+            Assert.True(IntuitQboGateway.MatchesBillPayment(result, payment));
+            result.AnyIntuitObject = new BillPaymentCreditCard { CCAccountRef = new ReferenceType { Value = "99" } };
+            Assert.False(IntuitQboGateway.MatchesBillPayment(result, payment));
+        }
+        result.Line[1].LinkedTxn[0].TxnId = "62";
+        Assert.False(IntuitQboGateway.MatchesPaymentAllocations(result.Line, PaymentImportEntity.BillPayment, payment));
+    }
+
     [Fact]
     public void GroupedPaymentSerializesAndConfirmsEachInvoiceApplication()
     {

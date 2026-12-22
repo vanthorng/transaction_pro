@@ -1,0 +1,7 @@
+# Apply vendor credits to open bills
+
+Extend the existing Bill Payment CSV/XLSX import with optional VendorCreditId and CreditAmount columns. Use both values or leave both blank. Each row allocates Amount to one bill, CreditAmount specifies the positive portion covered by one existing vendor credit, and the remaining recorded check is Amount minus CreditAmount. A zero-dollar check amount records a credit-only application. Use an active bank account for the QuickBooks Check payment request. Preserve single-currency and one bill/reference per row behavior. Each vendor credit can appear once per file.
+
+Preview shows the bill amount, credit amount, available credit and recorded check amount. Require the bill and credit to share the requested vendor and the A/P account returned by QuickBooks on each source transaction. Verify the available credit, bill balance, and credit date. Recheck both source records before posting. Send positive Bill and VendorCredit line amounts, with the check amount as TotalAmt. A response with missing or different allocations requires review.
+
+Reserve the bill and vendor credit atomically at submit. Release the reservation on confirmed success or definitive failure. Retain both after an uncertain write. Guard check-only Bill Payment writes with the same worker claim and retain the bill on uncertainty so they cannot overlap with a credit application. Extend Scalar with a separate sample demonstrating credit-plus-check and credit-only rows.

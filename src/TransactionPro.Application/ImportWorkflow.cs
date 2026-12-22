@@ -6,7 +6,7 @@ namespace TransactionPro.Application;
 public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGateway? bills = null,
     IContactGateway? contacts = null, ICatalogGateway? catalog = null, ISalesDocumentGateway? sales = null,
     IPurchaseOrderGateway? purchaseOrders = null, IPaymentImportGateway? payments = null, ILedgerImportGateway? ledger = null,
-    IVendorCreditGateway? vendorCredits = null)
+    IVendorCreditGateway? vendorCredits = null, ITimeActivityGateway? timeActivities = null)
 {
     public async Task<ImportJobSnapshot> SubmitAsync(string operatorId, string realmId, Guid jobId,
         int expectedVersion, string[] selectedRefs, CancellationToken ct, string entity = "Invoice", Guid? scheduleRunId = null)
@@ -20,6 +20,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         {
             "Payment" or "BillPayment" => (JsonSerializer.Deserialize<PreparedPayment[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "JournalEntry" or "Deposit" or "Transfer" or "Expense" or "CreditCardCredit" => (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
+            PreviewTimeActivities.Entity => (JsonSerializer.Deserialize<PreparedTimeActivity[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Bill" or "PurchaseOrder" or "VendorCredit" => (JsonSerializer.Deserialize<PreparedBill[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "SalesReceipt" or "CreditMemo" or "Estimate" or "RefundReceipt" => (JsonSerializer.Deserialize<PreparedSalesDocument[]>(job.PayloadJson) ?? []).Select(x => (x.RefNumber, x.Issues)),
             "Customer" or "Vendor" => (JsonSerializer.Deserialize<PreparedContact[]>(job.PayloadJson) ?? []).Select(x => (RefNumber: x.DisplayName, x.Issues)),
@@ -106,6 +107,11 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             await RunLedgerImportAsync(claim, ledgerType, ledgerDocument, ct);
             return true;
         }
+        if (claim.TimeActivity is { } activity)
+        {
+            await RunTimeActivityAsync(claim, activity, ct);
+            return true;
+        }
         if (claim.PurchaseOrder is { } order)
         {
             await RunPurchaseOrderAsync(claim, order, ct);
@@ -162,20 +168,26 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             foreach (var allocation in payment.GetAllocations())
             {
                 if (!valid) break;
-                var current = await gateway.ReadPaymentTargetAsync(realm, entity, allocation.DocumentId, ct);
+                var current = await gateway.ReadPaymentTargetAsync(realm, entity, allocation.DocumentId,
+                    requireSourcePayableAccount: payment.Credit is not null, ct);
                 valid = current is not null && current == allocation.Target;
+            }
+            if (valid && payment.Credit is { } credit)
+            {
+                var current = await gateway.ReadVendorCreditTargetAsync(realm, credit.Id, ct);
+                valid = current is not null && current == credit.Target;
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
-                "Could not recheck the target document or payment account. No create was attempted.", ct);
+                "Could not recheck the target document, vendor credit, or payment account. No create was attempted.", ct);
             return;
         }
         if (!valid)
         {
             await store.CompleteAttemptAsync(claim, "Failed", null, "PAYMENT_PREVIEW_STALE",
-                "The document, company currency settings, or payment account changed. Create a new preview.", ct);
+                "The document, vendor credit, company currency settings, or payment account changed. Create a new preview.", ct);
             return;
         }
 
@@ -183,7 +195,8 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             () => gateway.PaymentReferenceExistsAsync(realm, entity, payment.PayeeId, payment.RefNumber, ct),
             () => gateway.CreateRecordedPaymentAsync(realm, entity, payment, ct),
             "DUPLICATE_PAYMENT", "The reference already exists in QuickBooks. No create was attempted.", ct,
-            beginCustomerPaymentWrite: entity == PaymentImportEntity.Payment);
+            beginGuardedPaymentWrite: true,
+            duplicateIsDefinitive: payment.Credit is not null);
     }
 
     private async Task RunLedgerImportAsync(ClaimedInvoice claim, LedgerImportEntity entity,
@@ -328,8 +341,34 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             "DUPLICATE_NAME_IN_QBO", "This display name is already used in QBO. No create was attempted.", ct);
     }
 
+    private async Task RunTimeActivityAsync(ClaimedInvoice claim, PreparedTimeActivity activity, CancellationToken ct)
+    {
+        var gateway = timeActivities ?? throw new InvalidOperationException("Time Activity gateway is unavailable");
+        IReadOnlySet<string> workers;
+        try
+        {
+            workers = await gateway.ReadActiveWorkersAsync(claim.RealmId, activity.NameOf!.Value, [activity.WorkerId], ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
+                "Could not recheck the time activity worker. No create was attempted.", ct);
+            return;
+        }
+        if (!workers.Contains(activity.WorkerId))
+        {
+            var issue = PreviewTimeActivities.InactiveWorker(activity.SourceRows);
+            await store.CompleteAttemptAsync(claim, "Failed", null, issue.Code, issue.Message, ct);
+            return;
+        }
+        var claimedAt = await store.TryBeginTimeActivityWriteAsync(claim, ct);
+        if (claimedAt is null) return;
+        await CompleteNamedCreateAsync(claim with { ClaimedAt = claimedAt.Value },
+            () => gateway.CreateTimeActivityAsync(claim.RealmId, activity, ct), ct);
+    }
+
     private async Task RunNamedAsync(ClaimedInvoice claim, Func<Task<bool>>? conflictCheck, Func<Task<string>> create,
-        string duplicateCode, string duplicateMessage, CancellationToken ct, bool beginCustomerPaymentWrite = false)
+        string duplicateCode, string duplicateMessage, CancellationToken ct, bool beginGuardedPaymentWrite = false, bool duplicateIsDefinitive = false)
     {
         bool duplicate;
         try { duplicate = conflictCheck is not null && await conflictCheck(); }
@@ -341,18 +380,23 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         }
         if (duplicate)
         {
-            await store.CompleteAttemptAsync(claim, "NeedsReview", null, duplicateCode,
+            await store.CompleteAttemptAsync(claim, duplicateIsDefinitive ? "Failed" : "NeedsReview", null, duplicateCode,
                 duplicateMessage, ct);
             return;
         }
 
-        if (beginCustomerPaymentWrite)
+        if (beginGuardedPaymentWrite)
         {
-            var claimedAt = await store.TryBeginCustomerPaymentWriteAsync(claim, ct);
+            var claimedAt = await store.TryBeginGuardedPaymentWriteAsync(claim, ct);
             if (claimedAt is null) return;
             claim = claim with { ClaimedAt = claimedAt.Value };
         }
 
+        await CompleteNamedCreateAsync(claim, create, ct);
+    }
+
+    private async Task CompleteNamedCreateAsync(ClaimedInvoice claim, Func<Task<string>> create, CancellationToken ct)
+    {
         string id;
         try { id = await create(); }
         catch (QboRejectedException ex)
@@ -362,7 +406,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            await store.CompleteAttemptAsync(claim, "NeedsReview", null, "QBO_WRITE_UNCERTAIN",
+            await store.CompleteAttemptAsync(claim, "NeedsReview", (ex as QboUnconfirmedCreateException)?.QboId, "QBO_WRITE_UNCERTAIN",
                 "The create outcome is uncertain. Check QBO before retrying.", ct);
             return;
         }
@@ -400,6 +444,11 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         if (!await store.TryRetryAsync(operatorId, realmId, jobId, attempt.Id, ct))
             throw new InvalidOperationException("Contact retry was already claimed");
     }
+}
+
+public sealed class QboUnconfirmedCreateException(string qboId, string message) : Exception(message)
+{
+    public string QboId { get; } = qboId;
 }
 
 public sealed class QboRejectedException(string message, Exception inner) : Exception(message, inner);

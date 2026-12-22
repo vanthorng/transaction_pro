@@ -25,6 +25,7 @@ public sealed record ExportSpec(string Entity, IReadOnlyList<string> Fields)
         ["Expense"] = PurchaseFields,
         ["CreditCardCredit"] = PurchaseFields,
         ["Transfer"] = ["Id", "TxnDate", "FromAccountId", "ToAccountId", "Amount", "Currency"],
+        ["TimeActivity"] = ["Id", "TxnDate", "NameOf", "WorkerId", "Hours", "Minutes", "Description", "BillableStatus", "CustomerId", "ItemId"],
         ["Vendor"] = ["Id", "DisplayName", "CompanyName", "PrimaryEmail", "Active"],
         ["Item"] = ["Id", "Name", "Sku", "Type", "UnitPrice", "IncomeAccountId", "Active"],
         ["Account"] = ["Id", "Name", "FullyQualifiedName", "AccountType", "AccountSubType", "AccountNumber", "Active"],

@@ -16,7 +16,8 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
         return preferences is not null && preferences.CurrencyPrefs?.MultiCurrencyEnabled != true;
     }
 
-    public async Task<PaymentTarget?> ReadPaymentTargetAsync(string realmId, PaymentImportEntity entity, string id, CancellationToken ct)
+    public async Task<PaymentTarget?> ReadPaymentTargetAsync(string realmId, PaymentImportEntity entity, string id,
+        bool requireSourcePayableAccount, CancellationToken ct)
     {
         var context = await Context(realmId, ct);
         var filter = $"where Id = '{Escape(id)}' maxresults 1";
@@ -30,15 +31,27 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
 
         var bill = await Task.Run(() => new QueryService<Bill>(context)
             .ExecuteIdsQuery($"select * from Bill {filter}").FirstOrDefault(), ct);
-        if (bill is null) return null;
+        if (bill is null || IsVoided(bill) || bill.status == EntityStatusEnum.Deleted) return null;
         var payableAccount = bill.APAccountRef?.Value;
-        if (string.IsNullOrEmpty(payableAccount))
+        if (!requireSourcePayableAccount && string.IsNullOrEmpty(payableAccount))
         {
             var accounts = await Task.Run(() => new QueryService<Account>(context)
                 .ExecuteIdsQuery("select * from Account where AccountType = 'Accounts Payable' and Active = true maxresults 2"), ct);
             if (accounts.Count == 1) payableAccount = accounts[0].Id;
         }
         return new(bill.VendorRef?.Value ?? "", bill.SyncToken, bill.BalanceSpecified ? bill.Balance : null, payableAccount);
+    }
+
+    public async Task<VendorCreditTarget?> ReadVendorCreditTargetAsync(string realmId, string id, CancellationToken ct)
+    {
+        var context = await Context(realmId, ct);
+        var credit = await Task.Run(() => new QueryService<VendorCredit>(context)
+            .ExecuteIdsQuery($"select * from VendorCredit where Id = '{Escape(id)}' maxresults 1").FirstOrDefault(), ct);
+        if (credit is null || IsVoided(credit) || credit.status == EntityStatusEnum.Deleted) return null;
+
+        decimal? balance = credit.BalanceSpecified ? credit.Balance : null;
+        return new(credit.VendorRef?.Value ?? "", credit.SyncToken, balance, credit.APAccountRef?.Value,
+            credit.TxnDateSpecified ? DateOnly.FromDateTime(credit.TxnDate) : null);
     }
 
     public async Task<bool> IsPaymentAccountEligibleAsync(string realmId, PaymentImportEntity entity, string id, CancellationToken ct)
@@ -95,15 +108,14 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
                     (!receipt.UnappliedAmtSpecified || receipt.UnappliedAmt == 0m) &&
                     receipt.CustomerRef?.Value == payment.PayeeId && receipt.DepositToAccountRef?.Value == payment.AccountId &&
                     string.Equals(receipt.PaymentRefNum, payment.RefNumber, StringComparison.OrdinalIgnoreCase),
-                BillPayment bill => bill.TotalAmtSpecified && bill.TotalAmt == payment.Amount &&
-                    bill.VendorRef?.Value == payment.PayeeId && bill.APAccountRef?.Value == payment.Target?.PayableAccountId &&
-                    bill.AnyIntuitObject is BillPaymentCheck check && check.BankAccountRef?.Value == payment.AccountId &&
-                    string.Equals(bill.DocNumber, payment.RefNumber, StringComparison.OrdinalIgnoreCase),
+                BillPayment bill => MatchesBillPayment(bill, payment),
                 _ => false
             };
-            if (!detailsMatch || created?.Id is not { Length: > 0 } id ||
-                !MatchesPaymentAllocations(created.Line, entity, payment))
-                throw new InvalidOperationException("QuickBooks did not confirm the requested payment and application.");
+            const string unconfirmed = "QuickBooks did not confirm the requested payment and application.";
+            if (created?.Id is not { Length: > 0 } id)
+                throw new InvalidOperationException(unconfirmed);
+            if (!detailsMatch || !MatchesPaymentAllocations(created.Line, entity, payment))
+                throw new QboUnconfirmedCreateException(id, unconfirmed);
             return id;
         }
         catch (Intuit.Ipp.Exception.ValidationException ex)
@@ -112,21 +124,44 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
         }
     }
 
+    internal static bool MatchesBillPayment(BillPayment bill, PreparedPayment payment)
+    {
+        var creditOnly = payment.Credit is not null && payment.GetCheckAmount() == 0m;
+        var bankId = (bill.AnyIntuitObject as BillPaymentCheck)?.BankAccountRef?.Value;
+        // Exact linked sources can confirm A/P when QuickBooks omits the optional response field.
+        // A zero-dollar application can also omit the bank account and document number.
+        return bill.TotalAmtSpecified && bill.TotalAmt == payment.GetCheckAmount() &&
+            bill.VendorRef?.Value == payment.PayeeId &&
+            (bill.APAccountRef?.Value == payment.Target?.PayableAccountId || (payment.Credit is not null && bill.APAccountRef is null)) &&
+            (bankId == payment.AccountId ||
+                (creditOnly && bankId is null && bill.AnyIntuitObject is null or BillPaymentCheck)) &&
+            (string.Equals(bill.DocNumber, payment.RefNumber, StringComparison.OrdinalIgnoreCase) ||
+                (creditOnly && string.IsNullOrEmpty(bill.DocNumber))) &&
+            (payment.Credit is null || (bill.PayTypeSpecified && bill.PayType == BillPaymentTypeEnum.Check &&
+                bill.TxnDateSpecified && DateOnly.FromDateTime(bill.TxnDate) == payment.Date));
+    }
+
     internal static bool MatchesPaymentAllocations(Line[]? lines, PaymentImportEntity entity, PreparedPayment payment)
     {
         var allocations = payment.GetAllocations();
-        if (lines is null || lines.Length != allocations.Count) return false;
+        if (lines is null || lines.Length != allocations.Count + (payment.Credit is null ? 0 : 1)) return false;
 
         var expectedType = entity == PaymentImportEntity.Payment ? "Invoice" : "Bill";
         var expected = allocations.ToDictionary(line => line.DocumentId, line => line.Amount);
+        var credit = payment.Credit;
         foreach (var line in lines)
         {
-            if (!line.AmountSpecified || line.LinkedTxn is not [{ TxnId: { } id, TxnType: var type }] ||
-                !string.Equals(type, expectedType, StringComparison.OrdinalIgnoreCase) ||
+            if (!line.AmountSpecified || line.LinkedTxn is not [{ TxnId: { } id, TxnType: var type }]) return false;
+            if (credit is not null && string.Equals(type, "VendorCredit", StringComparison.OrdinalIgnoreCase))
+            {
+                if (id != credit.Id || line.Amount != credit.Amount) return false;
+                credit = null;
+            }
+            else if (!string.Equals(type, expectedType, StringComparison.OrdinalIgnoreCase) ||
                 !expected.Remove(id, out var amount) || line.Amount != amount)
                 return false;
         }
-        return expected.Count == 0;
+        return expected.Count == 0 && credit is null;
     }
 
     internal static Transaction BuildRecordedPayment(PaymentImportEntity entity, PreparedPayment payment)
@@ -156,7 +191,7 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
                     PrintStatus = PrintStatusEnum.NotSet,
                     PrintStatusSpecified = true
                 },
-                TotalAmt = payment.Amount,
+                TotalAmt = payment.GetCheckAmount(),
                 TotalAmtSpecified = true
             };
         request.TxnDate = payment.Date.ToDateTime(TimeOnly.MinValue);
@@ -167,6 +202,12 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
             Amount = line.Amount, AmountSpecified = true,
             LinkedTxn = [new LinkedTxn { TxnId = line.DocumentId, TxnType = receipt ? "Invoice" : "Bill" }]
         }).ToArray();
+        if (!receipt && payment.Credit is { } credit)
+            request.Line = [.. request.Line, new Line
+            {
+                Amount = credit.Amount, AmountSpecified = true,
+                LinkedTxn = [new LinkedTxn { TxnId = credit.Id, TxnType = "VendorCredit" }]
+            }];
         return request;
     }
 }

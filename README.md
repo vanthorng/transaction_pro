@@ -64,8 +64,8 @@ To enable the original downloads in Docker, place `Transaction_Pro_Importer_Onli
 
 | Operation | Supported now |
 | --- | --- |
-| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, Credit Card Credit, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
-| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, and Credit Card Credit CSV with transaction date filters. Customer, Vendor, Item, Account, Class, Location, Employee, and Term CSV with selected fields. |
+| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, Credit Card Credit, Time Activity, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
+| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, Credit Card Credit, and Time Activity CSV with transaction date filters. Customer, Vendor, Item, Account, Class, Location, Employee, and Term CSV with selected fields. |
 | Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Refund Receipt, Vendor Credit, and Transfer by QuickBooks ID, with preview, confirmation, and run history. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
@@ -275,7 +275,7 @@ Repeat `RefNumber` on each line. Preview lists the source rows and validation is
 
 ### Import recorded QBO payments and bill payments
 
-Use `POST /api/imports/payments/preview` for payments received against invoices or `POST /api/imports/bill-payments/preview` for bill payments already made by check. Send multipart `realmId`, `file`, and optional `sheetName`. Use a single-currency QuickBooks company. Each file accepts up to 100 rows and 10 MB. [Intuit Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Payment) · [Intuit Bill Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment)
+Use `POST /api/imports/payments/preview` for payments received against invoices or `POST /api/imports/bill-payments/preview` for recorded bill payments by check or vendor credit. Send multipart `realmId`, `file`, and optional `sheetName`. Use a single-currency QuickBooks company. Each file accepts up to 100 rows and 10 MB. [Intuit Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Payment) · [Intuit Bill Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment)
 
 ```csv
 RefNumber,InvoiceId,CustomerId,AccountId,TxnDate,Amount,PrivateNote
@@ -291,6 +291,8 @@ CHK-204,3051,48,42,2026-12-14,80.00,Check already issued
 - Use QuickBooks IDs from the matching exports. For Payments, `AccountId` selects an active bank or Undeposited Funds account. For Bill Payments it selects an active bank account, and the importer uses the bill's A/P account.
 - For customer Payments, use one row per invoice allocation. Rows with the same case-insensitive `RefNumber` become one Payment. Enter the customer, receiving account, date, and optional note once, or repeat the same values. Preview shows each allocation, its open balance and source row, and the payment total in `amount`. A Bill Payment uses one row per reference and per bill.
 - Each invoice or bill can appear once per file. Allocate all or part of its open balance with a positive amount and up to two decimal places. Use `YYYY-MM-DD` or an XLSX date cell for `TxnDate`. Download the two-invoice XLSX example in Scalar under **Sample downloads**, or at `/api/samples/imports/Payment/any`.
+- To apply an existing Vendor Credit, fill in both `VendorCreditId` and `CreditAmount`. Leave both blank for a check-only row. For example, use `Amount=100.00` and `CreditAmount=25.00` to apply 100.00 to the bill with a recorded check of 75.00. Set both amounts equal for a credit-only application. Supply an active bank account in either case. Preview shows the available credit, applied credit, and net check. The credit must belong to the same vendor and A/P account as the bill, and each credit can appear once per file. Set `TxnDate` on or after the credit date.
+- QuickBooks must return the A/P account on both source transactions to verify a credit application. Under Scalar **Sample downloads**, choose **BillPaymentWithVendorCredit** for examples with and without a remaining check, or download `/api/samples/imports/BillPaymentWithVendorCredit/any`. Submit through **Bill Payment imports**. An uncertain Bill Payment write keeps the bill reserved for reconciliation, along with any selected credit. If QuickBooks returns a payment ID, it appears in the results.
 - QuickBooks duplicate checks use the customer's Payment references or the Bill Payment document number. This API also reserves each submitted reference for its company and payment type.
 - Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/payments/{jobId}/submit` or `POST /api/imports/bill-payments/{jobId}/submit`. Follow the returned job URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>`.
 - Submission reserves the target invoices while the payment is active. The worker rechecks every invoice and the receiving account before writing. Create a new preview if a balance or version changes. For `NeedsReview`, compare the reference and applications in QuickBooks before submitting another payment. When a worker is interrupted during a customer payment write, the affected invoices stay reserved for reconciliation.
@@ -356,6 +358,20 @@ After preview, post `realmId`, `previewVersion`, and the selected `refNumbers` t
 Both import templates use `RefNumber`, `TxnDate` (YYYY-MM-DD or an XLSX date cell), `PaymentAccountId`, `ExpenseAccountId`, and positive `Amount` values. Rows sharing a reference form one transaction. Repeat or leave shared fields blank after the first row. Expenses also require `PaymentType` (`Cash`, `Check`, or `CreditCard`). Use a bank account for cash and checks, or a credit card account for card expenses and credits. `VendorId`, `Description`, and `PrivateNote` are optional.
 
 This import handles up to 100 account-based lines per file in a single-currency company. Use it for recorded amounts without separate tax codes. QuickBooks stores the import reference in the transaction's private note. Scalar's **Sample downloads** has XLSX templates at `/api/samples/imports/Expense/any` and `/api/samples/imports/CreditCardCredit/any` and CSV export examples at `/api/samples/exports/Expense` and `/api/samples/exports/CreditCardCredit`.
+
+### Import and export Time Activity
+
+Send multipart `realmId`, `file`, and optional `sheetName` to `POST /api/imports/time-activities/preview`. Use one row per non-billable activity.
+
+```csv
+RefNumber,NameOf,TxnDate,WorkerId,Hours,Minutes,Description
+TIME-001,Employee,2026-12-14,51,0,35,Site visit
+TIME-002,Vendor,2026-12-14,201,2,0,Consultation
+```
+
+Use the IDs from the Employee or Vendor export. Enter both duration fields as whole numbers and use minutes from 0 to 59. Use an ISO date or an XLSX date cell. Review row issues, then send `realmId`, `previewVersion`, and selected `refNumbers` to `POST /api/imports/time-activities/{jobId}/submit`. Follow the returned job URL for results. References stay in Transaction Pro and are reserved per QuickBooks company after a successful or uncertain write.
+
+For CSV exports, use `entity: "TimeActivity"` with the standard export endpoints. Send optional inclusive `from` and `to` dates to filter by `TxnDate`. Find the import workbook and CSV export example under **Sample downloads** in Scalar. [Intuit TimeActivity API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/timeactivity)
 
 ### Bulk delete QBO transactions
 

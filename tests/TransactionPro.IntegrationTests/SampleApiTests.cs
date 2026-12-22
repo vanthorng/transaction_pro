@@ -58,7 +58,7 @@ public sealed class SampleApiTests
 
             var templates = samples.Where(sample => sample.Kind == "import").ToArray();
             var regionalRecords = new[] { "Invoice", "Bill", "SalesReceipt", "CreditMemo", "Estimate", "PurchaseOrder", "RefundReceipt", "VendorCredit" };
-            var commonRecords = new[] { "Payment", "BillPayment", "JournalEntry", "Deposit", "LinkedDeposit", "Transfer", "Expense", "CreditCardCredit", "Customer", "Vendor", "Item", "Account" };
+            var commonRecords = new[] { "Payment", "BillPayment", "BillPaymentWithVendorCredit", "JournalEntry", "Deposit", "LinkedDeposit", "Transfer", "Expense", "CreditCardCredit", "TimeActivity", "Customer", "Vendor", "Item", "Account" };
             var expectedTemplates = regionalRecords.SelectMany(entity => new[] { (entity, "us"), (entity, "non-us") })
                 .Concat(commonRecords.Select(entity => (entity, "any")));
             Assert.Equal(expectedTemplates.Order(), templates.Select(sample => (sample.Entity!, sample.Region!)).Order());
@@ -98,6 +98,17 @@ public sealed class SampleApiTests
                     var (supported, required) = PreviewLedgerImports.MappingSchema(Enum.Parse<LedgerImportEntity>(sample.Entity));
                     Assert.All(required, field => Assert.Contains(field, document.Headers));
                     Assert.All(document.Headers, field => Assert.Contains(field, supported));
+                }
+                if (sample.Entity is "BillPaymentWithVendorCredit")
+                {
+                    Assert.Equal(new[] { "25.00", "50.00" }, document.Rows.Select(row => row.Get("CreditAmount")));
+                    Assert.Equal(new[] { "510", "511" }, document.Rows.Select(row => row.Get("VendorCreditId")));
+                }
+                if (sample.Entity is "TimeActivity")
+                {
+                    Assert.Contains("TxnDate", document.Headers);
+                    Assert.Equal(new[] { "Employee", "Vendor" }, document.Rows.Select(row => row.Get("NameOf")));
+                    Assert.Equal(new[] { "35", "0" }, document.Rows.Select(row => row.Get("Minutes")));
                 }
                 if (sample.Entity is "Payment")
                 {
