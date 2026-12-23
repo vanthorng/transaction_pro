@@ -128,6 +128,14 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
 
     internal static bool MatchesBillPayment(BillPayment bill, PreparedPayment payment)
     {
+        if (payment.PayType == BillPaymentPayType.CreditCard)
+            return payment.Credit is null && bill.PayTypeSpecified && bill.PayType == BillPaymentTypeEnum.CreditCard &&
+                bill.AnyIntuitObject is BillPaymentCreditCard card && card.CCAccountRef?.Value == payment.AccountId &&
+                bill.TotalAmtSpecified && bill.TotalAmt == payment.Amount && bill.VendorRef?.Value == payment.PayeeId &&
+                bill.APAccountRef?.Value == payment.Target?.PayableAccountId &&
+                string.Equals(bill.DocNumber, payment.RefNumber, StringComparison.OrdinalIgnoreCase) &&
+                bill.TxnDateSpecified && DateOnly.FromDateTime(bill.TxnDate) == payment.Date;
+
         var creditOnly = payment.Credit is not null && payment.GetCheckAmount() == 0m;
         var bankId = (bill.AnyIntuitObject as BillPaymentCheck)?.BankAccountRef?.Value;
         // Exact linked sources can confirm A/P when QuickBooks omits the optional response field.
@@ -185,9 +193,11 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
                 DocNumber = payment.RefNumber,
                 VendorRef = new ReferenceType { Value = payment.PayeeId },
                 APAccountRef = new ReferenceType { Value = payment.Target!.PayableAccountId },
-                PayType = BillPaymentTypeEnum.Check,
+                PayType = payment.PayType == BillPaymentPayType.CreditCard ? BillPaymentTypeEnum.CreditCard : BillPaymentTypeEnum.Check,
                 PayTypeSpecified = true,
-                AnyIntuitObject = new BillPaymentCheck
+                AnyIntuitObject = payment.PayType == BillPaymentPayType.CreditCard
+                    ? new BillPaymentCreditCard { CCAccountRef = new ReferenceType { Value = payment.AccountId } }
+                    : new BillPaymentCheck
                 {
                     BankAccountRef = new ReferenceType { Value = payment.AccountId },
                     PrintStatus = PrintStatusEnum.NotSet,

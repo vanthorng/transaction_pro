@@ -8,6 +8,87 @@ namespace TransactionPro.UnitTests;
 
 public sealed class IntuitPaymentImportTests
 {
+    private static PreparedPayment CardPayment() => new("CARD-21", "21", "31", "41", new DateOnly(2026, 12, 14), 100m,
+        "Recorded card payment", new("31", "0", 100m, "51"), [2], [], PayType: BillPaymentPayType.CreditCard);
+
+    [Fact]
+    public void CreditCardBillPaymentSerializesOnlyTheCardFundingDetail()
+    {
+        var payment = CardPayment();
+        var result = Assert.IsType<BillPayment>(IntuitQboGateway.BuildRecordedPayment(PaymentImportEntity.BillPayment, payment));
+        using var json = JsonDocument.Parse(new JsonObjectSerializer().Serialize(result));
+        var data = json.RootElement;
+        Assert.Equal("CreditCard", data.GetProperty("PayType").GetString());
+        Assert.Equal("41", data.GetProperty("CreditCardPayment").GetProperty("CCAccountRef").GetProperty("value").GetString());
+        Assert.False(data.TryGetProperty("CheckPayment", out _));
+        Assert.False(data.TryGetProperty("ProcessPayment", out _));
+        Assert.False(data.GetProperty("CreditCardPayment").TryGetProperty("CreditChargeInfo", out _));
+        Assert.Equal(100m, data.GetProperty("TotalAmt").GetDecimal());
+        Assert.Equal("CARD-21", data.GetProperty("DocNumber").GetString());
+        Assert.Equal("2026-12-14", data.GetProperty("TxnDate").GetString());
+        Assert.Equal("31", data.GetProperty("VendorRef").GetProperty("value").GetString());
+        Assert.Equal("51", data.GetProperty("APAccountRef").GetProperty("value").GetString());
+        var line = Assert.Single(data.GetProperty("Line").EnumerateArray());
+        Assert.Equal(100m, line.GetProperty("Amount").GetDecimal());
+        Assert.Equal("21", line.GetProperty("LinkedTxn")[0].GetProperty("TxnId").GetString());
+        Assert.Equal("Bill", line.GetProperty("LinkedTxn")[0].GetProperty("TxnType").GetString());
+        Assert.True(IntuitQboGateway.MatchesBillPayment(result, payment));
+        Assert.True(IntuitQboGateway.MatchesPaymentAllocations(result.Line, PaymentImportEntity.BillPayment, payment));
+    }
+
+    [Theory]
+    [InlineData("payType")]
+    [InlineData("missingPayType")]
+    [InlineData("account")]
+    [InlineData("missingAccount")]
+    [InlineData("checkDetail")]
+    [InlineData("missingDetail")]
+    [InlineData("vendor")]
+    [InlineData("apAccount")]
+    [InlineData("missingApAccount")]
+    [InlineData("reference")]
+    [InlineData("date")]
+    [InlineData("missingDate")]
+    [InlineData("amount")]
+    [InlineData("missingAmount")]
+    [InlineData("allocation")]
+    public void CreditCardConfirmationRejectsChangedOrMissingDetails(string changed)
+    {
+        var payment = CardPayment();
+        var response = new BillPayment
+        {
+            Id = "123", DocNumber = payment.RefNumber, VendorRef = new() { Value = payment.PayeeId },
+            APAccountRef = new() { Value = payment.Target!.PayableAccountId },
+            PayType = BillPaymentTypeEnum.CreditCard, PayTypeSpecified = true,
+            AnyIntuitObject = new BillPaymentCreditCard { CCAccountRef = new() { Value = payment.AccountId } },
+            TxnDate = payment.Date.ToDateTime(TimeOnly.MinValue), TxnDateSpecified = true,
+            TotalAmt = payment.Amount, TotalAmtSpecified = true,
+            Line = [new Line { Amount = payment.Amount, AmountSpecified = true,
+                LinkedTxn = [new LinkedTxn { TxnId = payment.DocumentId, TxnType = "Bill" }] }]
+        };
+        Assert.True(IntuitQboGateway.MatchesBillPayment(response, payment));
+        switch (changed)
+        {
+            case "payType": response.PayType = BillPaymentTypeEnum.Check; break;
+            case "missingPayType": response.PayTypeSpecified = false; break;
+            case "account": ((BillPaymentCreditCard)response.AnyIntuitObject).CCAccountRef.Value = "99"; break;
+            case "missingAccount": ((BillPaymentCreditCard)response.AnyIntuitObject).CCAccountRef = null; break;
+            case "checkDetail": response.AnyIntuitObject = new BillPaymentCheck { BankAccountRef = new() { Value = payment.AccountId } }; break;
+            case "missingDetail": response.AnyIntuitObject = null; break;
+            case "vendor": response.VendorRef.Value = "99"; break;
+            case "apAccount": response.APAccountRef.Value = "99"; break;
+            case "missingApAccount": response.APAccountRef = null; break;
+            case "reference": response.DocNumber = "OTHER"; break;
+            case "date": response.TxnDate = response.TxnDate.AddDays(1); break;
+            case "missingDate": response.TxnDateSpecified = false; break;
+            case "amount": response.TotalAmt = 99; break;
+            case "missingAmount": response.TotalAmtSpecified = false; break;
+            case "allocation": response.Line[0].LinkedTxn[0].TxnId = "99"; break;
+        }
+        Assert.False(IntuitQboGateway.MatchesBillPayment(response, payment) &&
+            IntuitQboGateway.MatchesPaymentAllocations(response.Line, PaymentImportEntity.BillPayment, payment));
+    }
+
     [Theory]
     [InlineData(40, 60)]
     [InlineData(100, 0)]
