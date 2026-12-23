@@ -129,18 +129,18 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
     internal static bool MatchesBillPayment(BillPayment bill, PreparedPayment payment)
     {
         if (payment.PayType == BillPaymentPayType.CreditCard)
-            return payment.Credit is null && bill.PayTypeSpecified && bill.PayType == BillPaymentTypeEnum.CreditCard &&
+            return bill.PayTypeSpecified && bill.PayType == BillPaymentTypeEnum.CreditCard &&
                 bill.AnyIntuitObject is BillPaymentCreditCard card && card.CCAccountRef?.Value == payment.AccountId &&
-                bill.TotalAmtSpecified && bill.TotalAmt == payment.Amount && bill.VendorRef?.Value == payment.PayeeId &&
+                bill.TotalAmtSpecified && bill.TotalAmt == payment.GetFundedAmount() && bill.VendorRef?.Value == payment.PayeeId &&
                 bill.APAccountRef?.Value == payment.Target?.PayableAccountId &&
                 string.Equals(bill.DocNumber, payment.RefNumber, StringComparison.OrdinalIgnoreCase) &&
                 bill.TxnDateSpecified && DateOnly.FromDateTime(bill.TxnDate) == payment.Date;
 
-        var creditOnly = payment.Credit is not null && payment.GetCheckAmount() == 0m;
+        var creditOnly = payment.Credit is not null && payment.GetFundedAmount() == 0m;
         var bankId = (bill.AnyIntuitObject as BillPaymentCheck)?.BankAccountRef?.Value;
         // Exact linked sources can confirm A/P when QuickBooks omits the optional response field.
         // A zero-dollar application can also omit the bank account and document number.
-        return bill.TotalAmtSpecified && bill.TotalAmt == payment.GetCheckAmount() &&
+        return bill.TotalAmtSpecified && bill.TotalAmt == payment.GetFundedAmount() &&
             bill.VendorRef?.Value == payment.PayeeId &&
             (bill.APAccountRef?.Value == payment.Target?.PayableAccountId || (payment.Credit is not null && bill.APAccountRef is null)) &&
             (bankId == payment.AccountId ||
@@ -203,7 +203,7 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
                     PrintStatus = PrintStatusEnum.NotSet,
                     PrintStatusSpecified = true
                 },
-                TotalAmt = payment.GetCheckAmount(),
+                TotalAmt = payment.GetFundedAmount(),
                 TotalAmtSpecified = true
             };
         request.TxnDate = payment.Date.ToDateTime(TimeOnly.MinValue);

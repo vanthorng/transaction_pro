@@ -1,6 +1,6 @@
 # Vendor-credit applications for credit-card-funded Bill Payments
 
-Status: Proposed; awaiting design approval.
+Status: Approved by user; implementation authorized.
 
 ## Intent and scope
 
@@ -50,3 +50,4 @@ CSV and XLSX integration tests exercise preview, invalid selection rejection, se
 Reuse existing libraries, issue codes, fixtures, and store behavior. Introduce a neutral internal net-funding helper while retaining compatibility for any existing GetCheckAmount callers. The builder chooses exact test organization and internal helper names. No new export, bulk update, or bulk delete behavior is included.
 
 Intuit's BillPayment model supports Check or CreditCard funding and links to Bill and VendorCredit records: https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment . SDK serialization and local regression tests will verify the request shape; live response normalization remains unverified.
+

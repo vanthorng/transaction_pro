@@ -23,7 +23,9 @@ public sealed record PreparedPayment(string RefNumber, string DocumentId, string
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VendorCreditApplication? Credit = null,
     BillPaymentPayType PayType = BillPaymentPayType.Check)
 {
-    public decimal GetCheckAmount() => Amount - (Credit?.Amount ?? 0m);
+    public decimal GetFundedAmount() => Amount - (Credit?.Amount ?? 0m);
+
+    public decimal GetCheckAmount() => GetFundedAmount();
 
     public IReadOnlyList<PaymentAllocation> GetAllocations() =>
         Allocations ?? [new(DocumentId, Amount, Target, SourceRows.FirstOrDefault())];
@@ -38,7 +40,8 @@ public sealed record PaymentPreviewRow(string RefNumber, string? DocumentId, str
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? CreditAmount = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? CheckAmount = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? AvailableCredit = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PayType = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PayType = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? FundedAmount = null);
 
 public sealed record PaymentImportPreview(Guid JobId, int PreviewVersion, string Entity, string[] SheetNames, string[] Headers,
     IReadOnlyList<PaymentPreviewRow> Documents);
@@ -130,9 +133,6 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
                     case "CREDITCARD": payType = BillPaymentPayType.CreditCard; break;
                     default: Issue("INVALID_PAY_TYPE", "PayType must be Check or CreditCard."); break;
                 }
-                if (payType == BillPaymentPayType.CreditCard &&
-                    (Header("VendorCreditId").Length != 0 || Header("CreditAmount").Length != 0))
-                    Issue("CARD_VENDOR_CREDIT_UNSUPPORTED", "Vendor credit applications require PayType Check.");
             }
             if (!receipt && rows.Length != 1) Issue("DUPLICATE_REFERENCE", "Use one row for each payment reference.");
             if (reference.Length is 0 or > 21 || reference.Any(char.IsControl) ||
@@ -230,8 +230,10 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
                 payment.AccountId, payment.Date, payment.Amount, payment.PrivateNote, payment.Target?.Balance,
                 payment.SourceRows, payment.Issues, payment.Allocations?.Select(line => new PaymentPreviewAllocation(
                     line.DocumentId, line.Amount, line.Target?.Balance, line.SourceRow)).ToArray(),
-                payment.Credit?.Id, payment.Credit?.Amount, payment.Credit is null ? null : payment.GetCheckAmount(),
-                payment.Credit?.Target?.Balance, receipt ? null : payment.PayType.ToString())).ToArray());
+                payment.Credit?.Id, payment.Credit?.Amount,
+                payment.Credit is not null && payment.PayType == BillPaymentPayType.Check ? payment.GetFundedAmount() : null,
+                payment.Credit?.Target?.Balance, receipt ? null : payment.PayType.ToString(),
+                receipt ? null : payment.GetFundedAmount())).ToArray());
     }
 
     private static VendorCreditApplication? ParseVendorCredit(SourceRow row, ILookup<string, SourceRow> credits,

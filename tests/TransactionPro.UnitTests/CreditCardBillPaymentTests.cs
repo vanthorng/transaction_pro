@@ -28,7 +28,9 @@ public sealed class CreditCardBillPaymentTests
             ["INACTIVE", "17", "5", "10", "2026-12-12", "25", "CreditCard", "", ""],
             ["CREDIT", "18", "5", "9", "2026-12-12", "25", "CreditCard", "71", "10"],
             ["PARTIAL-CREDIT", "19", "5", "9", "2026-12-12", "25", "CreditCard", "", "10"],
-            ["EXPLICIT-CHECK", "20", "5", "8", "2026-12-12", "25", "check", "", ""]];
+            ["EXPLICIT-CHECK", "20", "5", "8", "2026-12-12", "25", "check", "", ""],
+            ["FULL-CREDIT", "21", "5", "9", "2026-12-12", "25", "CreditCard", "72", "25"],
+            ["CHECK-CREDIT", "22", "5", "8", "2026-12-12", "25", "Check", "73", "10"]];
         using var file = Upload(rows, workbook);
         var result = await preview.ExecuteAsync("operator", "realm", PaymentImportEntity.BillPayment,
             workbook ? "bills.xlsx" : "bills.csv", file, null, default);
@@ -40,8 +42,20 @@ public sealed class CreditCardBillPaymentTests
         AssertIssue("INVALID", "INVALID_PAY_TYPE");
         AssertIssue("NUMERIC", "INVALID_PAY_TYPE");
         AssertIssue("INACTIVE", "INVALID_ACCOUNT");
-        AssertIssue("CREDIT", "CARD_VENDOR_CREDIT_UNSUPPORTED");
-        AssertIssue("PARTIAL-CREDIT", "CARD_VENDOR_CREDIT_UNSUPPORTED");
+        Assert.Empty(Row("CREDIT").Issues);
+        Assert.Empty(Row("FULL-CREDIT").Issues);
+        Assert.Empty(Row("CHECK-CREDIT").Issues);
+        AssertIssue("PARTIAL-CREDIT", "INVALID_VENDOR_CREDIT");
+        AssertFunding("BANK", 25m, null);
+        AssertFunding("CARD", 25m, null);
+        AssertFunding("CREDIT", 15m, null);
+        AssertFunding("FULL-CREDIT", 0m, null);
+        AssertFunding("CHECK-CREDIT", 15m, 15m);
+        Assert.Equal(100m, Row("CREDIT").AvailableCredit);
+        var persisted = JsonSerializer.Deserialize<PreparedPayment>(JsonSerializer.Serialize(store.Payments.Single(x => x.RefNumber == "CREDIT")))!;
+        Assert.Equal(15m, persisted.GetCheckAmount());
+        Assert.Equal(10m, persisted.Credit!.Amount);
+        Assert.Equal("20", persisted.Credit.Target!.PayableAccountId);
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(Row("CARD")));
         Assert.Equal("CreditCard", json.RootElement.GetProperty("PayType").GetString());
         using var bank = JsonDocument.Parse(JsonSerializer.Serialize(Row("BANK")));
@@ -49,6 +63,13 @@ public sealed class CreditCardBillPaymentTests
         using var saved = JsonDocument.Parse(JsonSerializer.Serialize(store.Payments.Single(x => x.RefNumber == "CARD")));
         Assert.Equal("CreditCard", saved.RootElement.GetProperty("PayType").GetString());
 
+        void AssertFunding(string reference, decimal funded, decimal? check)
+        {
+            using var json = JsonDocument.Parse(JsonSerializer.Serialize(Row(reference)));
+            Assert.Equal(funded, json.RootElement.GetProperty("FundedAmount").GetDecimal());
+            if (check is null) Assert.False(json.RootElement.TryGetProperty("CheckAmount", out _));
+            else Assert.Equal(check.Value, json.RootElement.GetProperty("CheckAmount").GetDecimal());
+        }
         PaymentPreviewRow Row(string reference) => result.Documents.Single(x => x.RefNumber == reference);
         void AssertIssue(string reference, string code) => Assert.Contains(Row(reference).Issues, x => x.Code == code);
     }
@@ -91,6 +112,82 @@ public sealed class CreditCardBillPaymentTests
             .ExecuteAsync("operator", "realm", PaymentImportEntity.Payment, "receipt.csv", file, null, default));
     }
 
+    [Theory]
+    [InlineData("", "10")]
+    [InlineData("71", "")]
+    [InlineData("x", "10")]
+    [InlineData("71", "0")]
+    [InlineData("71", "-1")]
+    [InlineData("71", "25.001")]
+    [InlineData("71", "26")]
+    public async Task CardCreditRejectsIncompleteOrInvalidAmounts(string id, string creditAmount)
+    {
+        using var file = Upload([["RefNumber", "BillId", "VendorId", "AccountId", "TxnDate", "Amount", "PayType", "VendorCreditId", "CreditAmount"],
+            ["INVALID", "11", "5", "9", "2026-12-12", "25", "CreditCard", id, creditAmount]], false);
+        var result = await new PreviewPaymentImports(new TabularReader(), new Accounts(), new CaptureStore())
+            .ExecuteAsync("operator", "realm", PaymentImportEntity.BillPayment, "invalid.csv", file, null, default);
+        Assert.Contains(Assert.Single(result.Documents).Issues, x => x.Code == "INVALID_VENDOR_CREDIT");
+    }
+
+    [Theory]
+    [InlineData("missingCredit", "VENDOR_CREDIT_NOT_FOUND")]
+    [InlineData("creditVendor", "CREDIT_VENDOR_MISMATCH")]
+    [InlineData("creditAp", "CREDIT_AP_ACCOUNT_MISMATCH")]
+    [InlineData("missingCreditAp", "CREDIT_AP_ACCOUNT_MISMATCH")]
+    [InlineData("creditBalance", "CREDIT_EXCEEDS_BALANCE")]
+    [InlineData("creditVersion", "INCOMPLETE_VENDOR_CREDIT")]
+    [InlineData("missingBalance", "INCOMPLETE_VENDOR_CREDIT")]
+    [InlineData("missingDate", "INCOMPLETE_VENDOR_CREDIT")]
+    [InlineData("futureCredit", "CREDIT_DATE_INVALID")]
+    [InlineData("billAp", "INCOMPLETE_DOCUMENT")]
+    [InlineData("billVersion", "INCOMPLETE_DOCUMENT")]
+    [InlineData("missingBill", "DOCUMENT_NOT_FOUND")]
+    [InlineData("billVendor", "PAYEE_MISMATCH")]
+    [InlineData("billBalance", "AMOUNT_EXCEEDS_BALANCE")]
+    [InlineData("bankAccount", "INVALID_ACCOUNT")]
+    [InlineData("multicurrency", "MULTICURRENCY_UNSUPPORTED")]
+    public async Task CreditOnlyCardRowsValidateBothSourcesAndTheFundingAccount(string changed, string code)
+    {
+        PaymentTarget? bill = new("5", "0", 100m, "20");
+        VendorCreditTarget? credit = new("5", "0", 100m, "20", new(2026, 12, 1));
+        switch (changed)
+        {
+            case "missingCredit": credit = null; break;
+            case "creditVendor": credit = credit with { VendorId = "6" }; break;
+            case "creditAp": credit = credit with { PayableAccountId = "21" }; break;
+            case "missingCreditAp": credit = credit with { PayableAccountId = null }; break;
+            case "creditBalance": credit = credit with { Balance = 24m }; break;
+            case "creditVersion": credit = credit with { SyncToken = "" }; break;
+            case "missingBalance": credit = credit with { Balance = null }; break;
+            case "missingDate": credit = credit with { Date = null }; break;
+            case "futureCredit": credit = credit with { Date = new(2026, 12, 13) }; break;
+            case "billAp": bill = bill with { PayableAccountId = null }; break;
+            case "billVersion": bill = bill with { SyncToken = "" }; break;
+            case "missingBill": bill = null; break;
+            case "billVendor": bill = bill with { PayeeId = "6" }; break;
+            case "billBalance": bill = bill with { Balance = 24m }; break;
+        }
+        var gateway = new Accounts { Bill = bill, Credit = credit, SingleCurrency = changed != "multicurrency" };
+        using var file = Upload([["RefNumber", "BillId", "VendorId", "AccountId", "TxnDate", "Amount", "PayType", "VendorCreditId", "CreditAmount"],
+            ["CREDIT-ONLY", "11", "5", changed == "bankAccount" ? "8" : "9", "2026-12-12", "25", "CreditCard", "71", "25"]], false);
+        var result = await new PreviewPaymentImports(new TabularReader(), gateway, new CaptureStore())
+            .ExecuteAsync("operator", "realm", PaymentImportEntity.BillPayment, "credit.csv", file, null, default);
+        Assert.Contains(Assert.Single(result.Documents).Issues, x => x.Code == code);
+    }
+
+    [Fact]
+    public async Task CustomerPreviewOmitsBillFundingFields()
+    {
+        using var file = Upload([["RefNumber", "InvoiceId", "CustomerId", "AccountId", "TxnDate", "Amount"],
+            ["PAYMENT", "11", "5", "8", "2026-12-12", "25"]], false);
+        var result = await new PreviewPaymentImports(new TabularReader(), new Accounts(), new CaptureStore())
+            .ExecuteAsync("operator", "realm", PaymentImportEntity.Payment, "payment.csv", file, null, default);
+        var row = Assert.Single(result.Documents);
+        Assert.Empty(row.Issues);
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(row));
+        foreach (var field in new[] { "PayType", "CheckAmount", "FundedAmount" }) Assert.False(json.RootElement.TryGetProperty(field, out _));
+    }
+
     private static MemoryStream Upload(string[][] rows, bool workbook)
     {
         var stream = new MemoryStream();
@@ -117,11 +214,14 @@ public sealed class CreditCardBillPaymentTests
 
     private sealed class Accounts : IPaymentImportGateway
     {
-        public Task<bool> IsSingleCurrencyAsync(string realmId, CancellationToken ct) => Task.FromResult(true);
+        public PaymentTarget? Bill { get; init; } = new("5", "0", 100, "20");
+        public VendorCreditTarget? Credit { get; init; } = new("5", "0", 100, "20", new(2026, 12, 1));
+        public bool SingleCurrency { get; init; } = true;
+        public Task<bool> IsSingleCurrencyAsync(string realmId, CancellationToken ct) => Task.FromResult(SingleCurrency);
         public Task<PaymentTarget?> ReadPaymentTargetAsync(string realmId, PaymentImportEntity entity, string id,
-            bool requireSourcePayableAccount, CancellationToken ct) => Task.FromResult<PaymentTarget?>(new("5", "0", 100, "20"));
+            bool requireSourcePayableAccount, CancellationToken ct) => Task.FromResult(Bill);
         public Task<VendorCreditTarget?> ReadVendorCreditTargetAsync(string realmId, string id, CancellationToken ct) =>
-            Task.FromResult<VendorCreditTarget?>(new("5", "0", 100, "20", new(2026, 12, 1)));
+            Task.FromResult(Credit);
         public Task<bool> IsPaymentAccountEligibleAsync(string realmId, PaymentImportEntity entity, string id, BillPaymentPayType payType, CancellationToken ct) => Task.FromResult(id == (payType == BillPaymentPayType.CreditCard ? "9" : "8"));
         public Task<bool> PaymentReferenceExistsAsync(string realmId, PaymentImportEntity entity, string payeeId, string reference, CancellationToken ct) => Task.FromResult(false);
         public Task<string> CreateRecordedPaymentAsync(string realmId, PaymentImportEntity entity, PreparedPayment payment, CancellationToken ct) => throw new NotSupportedException();
