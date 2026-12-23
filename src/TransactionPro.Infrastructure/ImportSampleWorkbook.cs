@@ -8,7 +8,7 @@ public static class ImportSampleWorkbook
     public static byte[] Write(ImportSample sample)
     {
         using var workbook = new XLWorkbook();
-        var sheet = workbook.AddWorksheet(sample.Entity);
+        var sheet = workbook.AddWorksheet(sample.Entity[..Math.Min(31, sample.Entity.Length)]);
         for (var column = 0; column < sample.Headers.Length; column++)
         {
             if (sample.Headers[column] == "ParentId")

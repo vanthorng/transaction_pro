@@ -58,7 +58,7 @@ public sealed class SampleApiTests
 
             var templates = samples.Where(sample => sample.Kind == "import").ToArray();
             var regionalRecords = new[] { "Invoice", "Bill", "SalesReceipt", "CreditMemo", "Estimate", "PurchaseOrder", "RefundReceipt", "VendorCredit" };
-            var commonRecords = new[] { "Payment", "BillPayment", "BillPaymentWithVendorCredit", "BillPaymentCreditCard", "JournalEntry", "Deposit", "LinkedDeposit", "Transfer", "Expense", "CreditCardCredit", "TimeActivity", "Customer", "Vendor", "Item", "Account", "Class", "Location" };
+            var commonRecords = new[] { "Payment", "BillPayment", "BillPaymentWithVendorCredit", "BillPaymentCreditCard", "BillPaymentCreditCardWithVendorCredit", "JournalEntry", "Deposit", "LinkedDeposit", "Transfer", "Expense", "CreditCardCredit", "TimeActivity", "Customer", "Vendor", "Item", "Account", "Class", "Location" };
             var expectedTemplates = regionalRecords.SelectMany(entity => new[] { (entity, "us"), (entity, "non-us") })
                 .Concat(commonRecords.Select(entity => (entity, "any")));
             Assert.Equal(expectedTemplates.Order(), templates.Select(sample => (sample.Entity!, sample.Region!)).Order());
@@ -106,6 +106,17 @@ public sealed class SampleApiTests
                     var mapping = JsonSerializer.Serialize(document.Headers.ToDictionary(header => header));
                     Assert.Single(ImportScheduleMapping.Apply("BillPayment", document, mapping).Rows);
                     Assert.Contains("credit card", sample.Guidance, StringComparison.OrdinalIgnoreCase);
+                }
+                if (sample.Entity is "BillPaymentCreditCardWithVendorCredit")
+                {
+                    Assert.Equal(new[] { "25.00", "50.00" }, document.Rows.Select(x => x.Get("CreditAmount")));
+                    Assert.Equal(new[] { "100.00", "50.00" }, document.Rows.Select(x => x.Get("Amount")));
+                    Assert.All(document.Rows, row => Assert.Equal("CreditCard", row.Get("PayType")));
+                    Assert.Equal(2, document.Rows.Select(x => x.Get("BillId")).Distinct().Count());
+                    Assert.Equal(2, document.Rows.Select(x => x.Get("VendorCreditId")).Distinct().Count());
+                    var mapping = JsonSerializer.Serialize(document.Headers.ToDictionary(header => header));
+                    Assert.Equal(2, ImportScheduleMapping.Apply("BillPayment", document, mapping).Rows.Count);
+                    Assert.Contains("fundedAmount", sample.Guidance);
                 }
                 if (sample.Entity is "BillPaymentWithVendorCredit")
                 {

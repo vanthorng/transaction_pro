@@ -291,7 +291,7 @@ Repeat `RefNumber` on each line. Preview lists the source rows and validation is
 
 ### Import recorded QBO payments and bill payments
 
-Use `POST /api/imports/payments/preview` for payments received against invoices or `POST /api/imports/bill-payments/preview` for recorded bill payments funded by check or credit card, or vendor-credit applications. Send multipart `realmId`, `file`, and optional `sheetName`. Use a single-currency QuickBooks company. Each file accepts up to 100 rows and 10 MB. [Intuit Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Payment) · [Intuit Bill Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment)
+Use `POST /api/imports/payments/preview` for payments received against invoices or `POST /api/imports/bill-payments/preview` for recorded bill payments funded by check or credit card, including vendor-credit applications with either funding type. Send multipart `realmId`, `file`, and optional `sheetName`. Use a single-currency QuickBooks company. Each file accepts up to 100 rows and 10 MB. [Intuit Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Payment) · [Intuit Bill Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment)
 
 ```csv
 RefNumber,InvoiceId,CustomerId,AccountId,TxnDate,Amount,PrivateNote
@@ -307,13 +307,13 @@ CHK-204,3051,48,42,2026-12-14,80.00,Check already issued
 - Use QuickBooks IDs from the matching exports. For Payments, `AccountId` selects an active bank or Undeposited Funds account. For Bill Payments, optional `PayType` is `Check` (the default when blank or omitted) or `CreditCard`, ignoring case. `AccountId` must select an active bank account for `Check` or an active credit card account for `CreditCard`. Preview returns the effective `payType`, and the importer uses the bill's A/P account.
 - For customer Payments, use one row per invoice allocation. Rows with the same case-insensitive `RefNumber` become one Payment. Enter the customer, receiving account, date, and optional note once, or repeat the same values. Preview shows each allocation, its open balance and source row, and the payment total in `amount`. A Bill Payment uses one row per reference and per bill.
 - Each invoice or bill can appear once per file. Allocate all or part of its open balance with a positive amount and up to two decimal places. Use `YYYY-MM-DD` or an XLSX date cell for `TxnDate`. Download the two-invoice XLSX example in Scalar under **Sample downloads**, or at `/api/samples/imports/Payment/any`.
-- To apply an existing Vendor Credit, use `PayType=Check` and fill in both `VendorCreditId` and `CreditAmount`. Leave both blank for a check-only row. For example, use `Amount=100.00` and `CreditAmount=25.00` to apply 100.00 to the bill with a recorded check of 75.00. Set both amounts equal for a credit-only application. Supply an active bank account in either case. Preview shows the available credit, applied credit, and net check. The credit must belong to the same vendor and A/P account as the bill, and each credit can appear once per file. Set `TxnDate` on or after the credit date.
+- To apply an existing Vendor Credit with either `PayType=Check` or `PayType=CreditCard`, fill in both `VendorCreditId` and `CreditAmount`. Leave both blank for a payment without a credit. For example, use `Amount=100.00` and `CreditAmount=25.00` to apply 100.00 to the bill with a funded remainder of 75.00. Set both amounts equal for a credit-only application. Supply an active bank account for Check or an active credit card account for CreditCard, including when the credit covers the full bill amount. Preview shows the available credit, applied credit, and net `fundedAmount`; Check-credit rows also retain `checkAmount`. The credit must belong to the same vendor and A/P account as the bill, and each credit can appear once per file. Set `TxnDate` on or after the credit date.
 - QuickBooks must return the A/P account on both source transactions to verify a credit application. Under Scalar **Sample downloads**, choose **BillPaymentWithVendorCredit** for examples with and without a remaining check, or download `/api/samples/imports/BillPaymentWithVendorCredit/any`. Submit through **Bill Payment imports**. An uncertain Bill Payment write keeps the bill reserved for reconciliation, along with any selected credit. If QuickBooks returns a payment ID, it appears in the results.
 - QuickBooks duplicate checks use the customer's Payment references or the Bill Payment document number. This API also reserves each submitted reference for its company and transaction entity (`Payment` or `BillPayment`). Check and CreditCard share the BillPayment reference namespace.
 - Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/payments/{jobId}/submit` or `POST /api/imports/bill-payments/{jobId}/submit`. Follow the returned job URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>`.
 - Submission reserves the target invoices while the payment is active. The worker rechecks every invoice and the receiving account before writing. Create a new preview if a balance or version changes. For `NeedsReview`, compare the reference and applications in QuickBooks before submitting another payment. When a worker is interrupted during a customer payment write, the affected invoices stay reserved for reconciliation.
 
-These endpoints enter accounting records for payments already made. Customer Payment requests explicitly disable processing. Check-funded Bill Payments are not queued for printing. Credit-card-funded Bill Payments use the credit card ledger account without charging a card or collecting card details. Credit card rows cannot include `VendorCreditId` or `CreditAmount` in this release.
+These endpoints enter accounting records for payments already made. Customer Payment requests explicitly disable processing. Check-funded Bill Payments are not queued for printing. Credit-card-funded Bill Payments use the credit card ledger account without charging a card or collecting card details. Credit card rows can include `VendorCreditId` and `CreditAmount` together to apply an existing credit. The card-funded remainder is `Amount` minus `CreditAmount`.
 
 For a credit-card-funded Bill Payment, upload this CSV to `POST /api/imports/bill-payments/preview` with `realmId`, `file`, and optional `sheetName` for XLSX:
 
@@ -322,7 +322,7 @@ RefNumber,BillId,VendorId,AccountId,TxnDate,Amount,PayType,PrivateNote
 CARD-BPAY-001,410,201,42,2026-01-15,100.00,CreditCard,Payment already made by credit card
 ```
 
-Replace the bill, vendor, and active credit card account IDs with IDs from your company. In Scalar **Sample downloads**, use **BillPaymentCreditCard**, or download the [XLSX template](/api/samples/imports/BillPaymentCreditCard/any). Both CSV and XLSX follow the same validation rules. Review the returned `payType`, `accountId`, `amount`, and `issues`, then use the returned `jobId` in `POST /api/imports/bill-payments/{jobId}/submit`:
+Replace the bill, vendor, and active credit card account IDs with IDs from your company. In Scalar **Sample downloads**, use **BillPaymentCreditCard**, or download the [XLSX template](/api/samples/imports/BillPaymentCreditCard/any). Both CSV and XLSX follow the same validation rules. Review the returned `payType`, `accountId`, `amount`, `fundedAmount`, and `issues`, then use the returned `jobId` in `POST /api/imports/bill-payments/{jobId}/submit`:
 
 ```json
 {
@@ -333,6 +333,18 @@ Replace the bill, vendor, and active credit card account IDs with IDs from your 
 ```
 
 Use the `previewVersion` returned by preview. Follow the accepted response's job URL and download `/api/imports/{jobId}/results.csv?realmId=<id>`. The worker rechecks the account type, company currency, and bill snapshot before writing. Check and credit card submissions share the same bill reservation. An uncertain QuickBooks result keeps the bill reserved and requires reconciliation.
+
+For a vendor-credit application with card funding, use the same preview and submit endpoints with these columns:
+
+```csv
+RefNumber,BillId,VendorId,AccountId,TxnDate,Amount,PayType,VendorCreditId,CreditAmount
+CARD-VC-001,410,201,42,2026-01-15,100.00,CreditCard,510,25.00
+CARD-VC-002,411,201,42,2026-01-15,50.00,CreditCard,511,50.00
+```
+
+The first row applies 100.00 to the bill using 25.00 of vendor credit and records a card-funded remainder of 75.00. The second applies 50.00 of credit with a zero remainder. Replace all IDs, and retain an active credit card account for both rows. Preview exposes `creditAmount`, `availableCredit`, and `fundedAmount`; it omits `checkAmount` for card rows. Download the [card-and-vendor-credit XLSX template](/api/samples/imports/BillPaymentCreditCardWithVendorCredit/any) under Scalar **Sample downloads**, then submit only the eligible references using the returned job ID and preview version.
+
+The bill and credit must have matching vendor and source A/P accounts, sufficient balances, and valid source versions; the credit date must not be after the payment date. Bill and credit reservations are shared across Check and CreditCard jobs. Both sources are rechecked before writing and retained if the write is uncertain. Card confirmation stays strict even for zero-remainder applications: omitted card details, A/P account, reference, date, or mismatched bill/credit allocations produce `NeedsReview`. Reconcile the returned QuickBooks ID and linked transactions before retrying.
 
 ### Import QBO journal entries and deposits
 
@@ -665,7 +677,7 @@ For a Purchase Order mapping, use `PurchaseOrder` with `RefNumber`, `Vendor`, `T
 
 A file with any Estimate or Purchase Order preview error records `ValidationFailed` and creates no documents. Valid runs submit automatically at the scheduled time. See the [Estimate and Purchase Order import rules](#import-qbo-estimates-and-purchase-orders) for company settings and accepted fields.
 
-For a Payment schedule, send this mapping to `POST /api/mappings` and use the returned preset ID when creating the schedule. For Bill Payments, use `BillPayment` and map `BillId` and `VendorId` in place of `InvoiceId` and `CustomerId`. Both can map `PrivateNote` when present. Bill Payment schedules can also map optional `PayType` to select `Check` or `CreditCard`; omitting it keeps the Check default.
+For a Payment schedule, send this mapping to `POST /api/mappings` and use the returned preset ID when creating the schedule. For Bill Payments, use `BillPayment` and map `BillId` and `VendorId` in place of `InvoiceId` and `CustomerId`. Both can map `PrivateNote` when present. Bill Payment schedules can also map optional `PayType` to select `Check` or `CreditCard`; omitting it keeps the Check default. Map `VendorCreditId` and `CreditAmount` together to apply an existing credit with either funding type.
 
 ```json
 {

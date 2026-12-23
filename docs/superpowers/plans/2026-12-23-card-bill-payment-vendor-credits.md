@@ -41,16 +41,16 @@
 
 ### Task 2: API workflow, samples, and documentation
 
-**Files:** Modify tests/TransactionPro.IntegrationTests/PaymentImportApiTests.cs, SampleApiTests.cs, ApiDocumentationTests.cs; src/TransactionPro.Application/ImportSamples.cs; src/TransactionPro.Api/PaymentImportRoutes.cs; README.md.
+**Files:** Modify tests/TransactionPro.IntegrationTests/PaymentImportApiTests.cs, SampleApiTests.cs, ApiDocumentationTests.cs; src/TransactionPro.Application/ImportSamples.cs; src/TransactionPro.Api/PaymentImportRoutes.cs; src/TransactionPro.Infrastructure/ImportSampleWorkbook.cs; tests/TransactionPro.UnitTests/ImportSampleWorkbookTests.cs; README.md.
 
 **Interfaces:** Existing /api/imports/bill-payments preview/submit/status/results routes and BillPayment mapping presets. New authenticated sample /api/samples/imports/BillPaymentCreditCardWithVendorCredit/any. Consume Task 1 fundedAmount and net calculation.
 
-- [ ] Parameterize the existing vendor-credit API scenario across Check/CreditCard and CSV/XLSX. Assert partial/full credit totals, selected-only submission and invalid-selection rejection, persisted snapshots, source rechecks, and results CSV. Exercise stale bill/credit/account, definitive rejection release, and uncertainty retention. Submit competing opposite-funding jobs for the same bill or credit before/after uncertainty. Verify reservations clear for successful, stale, and rejected rows.
-- [ ] Extend the existing saved mapping scenario with VendorCreditId/CreditAmount for card-funded BillPayment. Preserve customer Payment and card-only coverage.
-- [ ] Add catalog/workbook assertions for the new sample (partial/full rows, CreditCard, distinct source IDs, mapped schema), and OpenAPI assertions for fundedAmount and updated guidance without the Check-only restriction.
-- [ ] Run targeted payment/sample/documentation integration tests; expect missing sample and guidance assertions to FAIL.
-- [ ] Add the new generated XLSX sample and update existing sample guidance, preview route description, and README CSV/submit examples. Explain neutral net funding and strict zero-remainder confirmation. Leave historical approved design docs unchanged.
-- [ ] Run `.dotnet/dotnet test tests/TransactionPro.IntegrationTests --no-restore --filter "FullyQualifiedName~PaymentImportApiTests|FullyQualifiedName~SampleApiTests|FullyQualifiedName~ApiDocumentationTests"`; expect zero failures. Commit scoped source/docs/tests.
+- [x] Parameterize the existing vendor-credit API scenario across Check/CreditCard and CSV/XLSX. Assert partial/full credit totals, selected-only submission and invalid-selection rejection, persisted snapshots, source rechecks, and results CSV. Exercise stale bill/credit/account, definitive rejection release, and uncertainty retention. Submit competing opposite-funding jobs for the same bill or credit before/after uncertainty. Verify reservations clear for successful, stale, and rejected rows.
+- [x] Extend the existing saved mapping scenario with VendorCreditId/CreditAmount for card-funded BillPayment. Preserve customer Payment and card-only coverage.
+- [x] Add catalog/workbook assertions for the new sample (partial/full rows, CreditCard, distinct source IDs, mapped schema), and OpenAPI assertions for fundedAmount and updated guidance without the Check-only restriction.
+- [x] Run targeted payment/sample/documentation integration tests; expect missing sample and guidance assertions to FAIL.
+- [x] Add the new generated XLSX sample and update existing sample guidance, preview route description, and README CSV/submit examples. Bound worksheet titles to 31 characters while preserving full filenames; cover 31/32/35-character boundaries with a failing-then-passing unit test. Explain neutral net funding and strict zero-remainder confirmation. Leave historical approved design docs unchanged.
+- [x] Run `.dotnet/dotnet test tests/TransactionPro.IntegrationTests --no-restore --filter "FullyQualifiedName~PaymentImportApiTests|FullyQualifiedName~SampleApiTests|FullyQualifiedName~ApiDocumentationTests"`; expect zero failures. Commit scoped source/docs/tests.
 
 ## Final verification
 
