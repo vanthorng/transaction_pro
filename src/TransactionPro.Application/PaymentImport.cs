@@ -7,6 +7,9 @@ namespace TransactionPro.Application;
 
 public enum PaymentImportEntity { Payment, BillPayment }
 
+[JsonConverter(typeof(JsonStringEnumConverter<BillPaymentPayType>))]
+public enum BillPaymentPayType { Check, CreditCard }
+
 public sealed record PaymentTarget(string PayeeId, string SyncToken, decimal? Balance, string? PayableAccountId);
 
 public sealed record VendorCreditTarget(string VendorId, string SyncToken, decimal? Balance, string? PayableAccountId, DateOnly? Date);
@@ -17,7 +20,8 @@ public sealed record PaymentAllocation(string DocumentId, decimal Amount, Paymen
 public sealed record PreparedPayment(string RefNumber, string DocumentId, string PayeeId, string AccountId, DateOnly Date,
     decimal Amount, string PrivateNote, PaymentTarget? Target, int[] SourceRows, IReadOnlyList<InvoiceIssue> Issues,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] PaymentAllocation[]? Allocations = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VendorCreditApplication? Credit = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VendorCreditApplication? Credit = null,
+    BillPaymentPayType PayType = BillPaymentPayType.Check)
 {
     public decimal GetCheckAmount() => Amount - (Credit?.Amount ?? 0m);
 
@@ -33,7 +37,8 @@ public sealed record PaymentPreviewRow(string RefNumber, string? DocumentId, str
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? VendorCreditId = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? CreditAmount = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? CheckAmount = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? AvailableCredit = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? AvailableCredit = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PayType = null);
 
 public sealed record PaymentImportPreview(Guid JobId, int PreviewVersion, string Entity, string[] SheetNames, string[] Headers,
     IReadOnlyList<PaymentPreviewRow> Documents);
@@ -44,7 +49,7 @@ public interface IPaymentImportGateway
     Task<PaymentTarget?> ReadPaymentTargetAsync(string realmId, PaymentImportEntity entity, string id,
         bool requireSourcePayableAccount, CancellationToken ct);
     Task<VendorCreditTarget?> ReadVendorCreditTargetAsync(string realmId, string id, CancellationToken ct);
-    Task<bool> IsPaymentAccountEligibleAsync(string realmId, PaymentImportEntity entity, string id, CancellationToken ct);
+    Task<bool> IsPaymentAccountEligibleAsync(string realmId, PaymentImportEntity entity, string id, BillPaymentPayType payType, CancellationToken ct);
     Task<bool> PaymentReferenceExistsAsync(string realmId, PaymentImportEntity entity, string payeeId, string reference, CancellationToken ct);
     Task<string> CreateRecordedPaymentAsync(string realmId, PaymentImportEntity entity, PreparedPayment payment, CancellationToken ct);
 }
@@ -65,7 +70,7 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
         var (documentField, payeeField) = TargetFields(entity);
         string[] required = ["RefNumber", documentField, payeeField, "AccountId", "TxnDate", "Amount"];
         var fields = required.Append("PrivateNote");
-        if (entity == PaymentImportEntity.BillPayment) fields = fields.Concat(["VendorCreditId", "CreditAmount"]);
+        if (entity == PaymentImportEntity.BillPayment) fields = fields.Concat(["VendorCreditId", "CreditAmount", "PayType"]);
         return (fields.ToHashSet(StringComparer.OrdinalIgnoreCase), required);
     }
 
@@ -95,7 +100,7 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
         var targets = tabular.Rows.ToLookup(row => row.Get(documentField), StringComparer.Ordinal);
         var credits = tabular.Rows.ToLookup(row => row.Get("VendorCreditId"), StringComparer.Ordinal);
         var singleCurrency = await qbo.IsSingleCurrencyAsync(realmId, ct);
-        var accounts = new Dictionary<string, bool>(StringComparer.Ordinal);
+        var accounts = new Dictionary<(string AccountId, BillPaymentPayType PayType), bool>();
         var documents = new List<PreparedPayment>();
         foreach (var referenceGroup in references)
         {
@@ -115,6 +120,20 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
             var payeeId = Header(payeeField);
             var accountId = Header("AccountId");
             var note = Header("PrivateNote");
+            var payType = BillPaymentPayType.Check;
+            if (!receipt)
+            {
+                var funding = Header("PayType");
+                switch (funding.ToUpperInvariant())
+                {
+                    case "": case "CHECK": break;
+                    case "CREDITCARD": payType = BillPaymentPayType.CreditCard; break;
+                    default: Issue("INVALID_PAY_TYPE", "PayType must be Check or CreditCard."); break;
+                }
+                if (payType == BillPaymentPayType.CreditCard &&
+                    (Header("VendorCreditId").Length != 0 || Header("CreditAmount").Length != 0))
+                    Issue("CARD_VENDOR_CREDIT_UNSUPPORTED", "Vendor credit applications require PayType Check.");
+            }
             if (!receipt && rows.Length != 1) Issue("DUPLICATE_REFERENCE", "Use one row for each payment reference.");
             if (reference.Length is 0 or > 21 || reference.Any(char.IsControl) ||
                 reference.Equals("AUTO_GENERATE", StringComparison.OrdinalIgnoreCase))
@@ -188,20 +207,21 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
                         Issue("CREDIT_DATE_INVALID", "TxnDate must be on or after the Vendor Credit date.");
                 }
 
-                if (!accounts.TryGetValue(accountId, out var allowed))
+                if (!accounts.TryGetValue((accountId, payType), out var allowed))
                 {
-                    allowed = await qbo.IsPaymentAccountEligibleAsync(realmId, entity, accountId, ct);
-                    accounts.Add(accountId, allowed);
+                    allowed = await qbo.IsPaymentAccountEligibleAsync(realmId, entity, accountId, payType, ct);
+                    accounts.Add((accountId, payType), allowed);
                 }
                 if (!allowed) Issue("INVALID_ACCOUNT", receipt
-                    ? "Choose an active bank or Undeposited Funds account." : "Choose an active bank account.");
+                    ? "Choose an active bank or Undeposited Funds account."
+                    : payType == BillPaymentPayType.CreditCard ? "Choose an active credit card account." : "Choose an active bank account.");
                 if (issues.Count == 0 && await qbo.PaymentReferenceExistsAsync(realmId, entity, payeeId, reference, ct))
                     Issue("DUPLICATE_PAYMENT", "The reference already exists in QuickBooks.");
             }
 
             var single = allocations.Length == 1 ? allocations[0] : null;
             documents.Add(new(reference, single?.DocumentId ?? "", payeeId, accountId, date, allocations.Sum(x => x.Amount),
-                note, single?.Target, rows, issues, receipt ? allocations : null, credit));
+                note, single?.Target, rows, issues, receipt ? allocations : null, credit, payType));
         }
         var saved = await store.SavePaymentPreviewAsync(operatorId, realmId, entity, Path.GetFileName(fileName), hash, documents, ct);
         return new(saved.JobId, saved.PreviewVersion, entity.ToString(), tabular.SheetNames, tabular.Headers,
@@ -211,7 +231,7 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
                 payment.SourceRows, payment.Issues, payment.Allocations?.Select(line => new PaymentPreviewAllocation(
                     line.DocumentId, line.Amount, line.Target?.Balance, line.SourceRow)).ToArray(),
                 payment.Credit?.Id, payment.Credit?.Amount, payment.Credit is null ? null : payment.GetCheckAmount(),
-                payment.Credit?.Target?.Balance)).ToArray());
+                payment.Credit?.Target?.Balance, receipt ? null : payment.PayType.ToString())).ToArray());
     }
 
     private static VendorCreditApplication? ParseVendorCredit(SourceRow row, ILookup<string, SourceRow> credits,

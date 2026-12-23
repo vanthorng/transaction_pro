@@ -1,6 +1,6 @@
 # Credit-card-funded Bill Payments
 
-Status: Proposed; awaiting design approval.
+Status: Approved by user; implementation authorized.
 
 ## Intent
 
@@ -51,3 +51,4 @@ Unit tests verify SDK JSON contains PayType=CreditCard and CreditCardPayment.CCA
 ## Builder decisions
 
 Reuse existing libraries, naming conventions, issue handling, and test fixtures. The builder chooses the internal funding-type representation and precise issue codes, updates gateway fakes together with their contract, and verifies the pinned Intuit SDK serialization with tests. No frontend, bulk delete/update expansion, new export behavior, card charge processing, or support for card-plus-vendor-credit applications is included.
+

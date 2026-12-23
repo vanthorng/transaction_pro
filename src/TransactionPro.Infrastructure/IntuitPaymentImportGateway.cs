@@ -54,15 +54,17 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
             credit.TxnDateSpecified ? DateOnly.FromDateTime(credit.TxnDate) : null);
     }
 
-    public async Task<bool> IsPaymentAccountEligibleAsync(string realmId, PaymentImportEntity entity, string id, CancellationToken ct)
+    public async Task<bool> IsPaymentAccountEligibleAsync(string realmId, PaymentImportEntity entity, string id, BillPaymentPayType payType, CancellationToken ct)
     {
         var context = await Context(realmId, ct);
         var account = await Task.Run(() => new QueryService<Account>(context)
             .ExecuteIdsQuery($"select * from Account where Id = '{Escape(id)}' and Active = true maxresults 1")
             .FirstOrDefault(), ct);
-        return account is { AccountTypeSpecified: true } && (account.AccountType == AccountTypeEnum.Bank ||
+        return account is { AccountTypeSpecified: true } && (entity == PaymentImportEntity.BillPayment
+            ? account.AccountType == (payType == BillPaymentPayType.CreditCard ? AccountTypeEnum.CreditCard : AccountTypeEnum.Bank)
+            : (account.AccountType == AccountTypeEnum.Bank ||
             (entity == PaymentImportEntity.Payment && account.AccountType == AccountTypeEnum.OtherCurrentAsset &&
-                account.AccountSubType == "UndepositedFunds"));
+                account.AccountSubType == "UndepositedFunds")));
     }
 
     public async Task<bool> PaymentReferenceExistsAsync(string realmId, PaymentImportEntity entity, string payeeId,

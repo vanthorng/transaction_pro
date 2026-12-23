@@ -171,7 +171,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         try
         {
             valid = await gateway.IsSingleCurrencyAsync(realm, ct) &&
-                await gateway.IsPaymentAccountEligibleAsync(realm, entity, payment.AccountId, ct);
+                await gateway.IsPaymentAccountEligibleAsync(realm, entity, payment.AccountId, payment.PayType, ct);
             foreach (var allocation in payment.GetAllocations())
             {
                 if (!valid) break;
