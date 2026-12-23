@@ -15,7 +15,7 @@ public static partial class ApiRoutes
             .WithSummary($"Preview a CSV or XLSX of already-made {label} records")
             .WithDescription(entity == PaymentImportEntity.Payment
                 ? "Send realmId, file, and optionally sheetName. Rows sharing RefNumber form one customer Payment. Use one invoice and allocated amount per row. Preview returns the allocations and the total."
-                : "Send realmId, file, and optionally sheetName. Use one row per bill. Amount is the total applied to the bill. Supply VendorCreditId and CreditAmount together to apply an existing credit. Preview shows the applied credit and remaining recorded check amount.");
+                : "Send realmId, file, and optionally sheetName. Use one row per bill. Amount is the total applied to the bill. Optional PayType is Check (default when blank or omitted) or CreditCard. AccountId must identify an active bank account for Check or credit card account for CreditCard. VendorCreditId and CreditAmount apply an existing credit with PayType Check only. Preview shows payType, funding account, and amount; credit applications also show the credit and remaining recorded check amount. Download the BillPaymentCreditCard XLSX sample from /api/samples/imports/BillPaymentCreditCard/any. These imports record payments already made and do not charge a card.");
         group.MapPost("/{jobId:guid}/submit", (Guid jobId, SubmitRequest body, ImportWorkflow service,
             ImportDbContext db, RequestTenant tenant, CancellationToken ct) => Queue(jobId, body, service, db, tenant, entity.ToString(), ct))
             .WithSummary($"Submit selected validated {label} records");

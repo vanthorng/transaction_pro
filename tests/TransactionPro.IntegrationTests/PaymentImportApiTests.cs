@@ -206,6 +206,7 @@ public sealed class PaymentImportApiTests
             ["TxnDate"] = "Paid on", [receipt ? "CustomerId" : "VendorId"] = "Party",
             ["AccountId"] = "Ledger account", ["Amount"] = "Amount paid"
         };
+        if (!receipt) fields["PayType"] = "Funding";
         var mapping = new MappingRequest(realm, "Payment spreadsheet", fields, null, entity.ToString());
         var missing = new Dictionary<string, string>(fields);
         missing.Remove("Amount");
@@ -230,8 +231,8 @@ public sealed class PaymentImportApiTests
         await db.MappingPresets.Where(x => x.Id == preset).ExecuteUpdateAsync(x => x.SetProperty(p => p.FieldsJson, "{}"));
 
         var headers = fields.Values.ToArray();
-        static string[] Row(string reference, string id, string amount = "25.50") =>
-            [reference, id, "2026-12-12", "5", "8", amount];
+        string[] Row(string reference, string id, string amount = "25.50") =>
+            [reference, id, "2026-12-12", "5", receipt ? "8" : "9", amount, ..(receipt ? Array.Empty<string>() : ["CreditCard"])];
         using var unmapped = await UploadAsync([[..headers, "Unmapped"], [..Row("A", "12"), "value"]]);
         Assert.Equal(HttpStatusCode.BadRequest, unmapped.StatusCode);
         using var oversized = await UploadAsync([headers, ..Enumerable.Range(1, PreviewPaymentImports.MaxRows + 1)
@@ -273,6 +274,7 @@ public sealed class PaymentImportApiTests
         var written = Assert.Single(gateway.Created);
         Assert.Equal(entity, written.Entity);
         Assert.Equal("READY", written.Payment.RefNumber);
+        Assert.Equal(receipt ? BillPaymentPayType.Check : BillPaymentPayType.CreditCard, written.Payment.PayType);
         Assert.Equal(receipt ? 45.50m : 25.50m, written.Payment.Amount);
         Assert.Equal(receipt ? 2 : 1, written.Payment.GetAllocations().Count);
 
@@ -471,6 +473,107 @@ public sealed class PaymentImportApiTests
                 new SubmitRequest(realm, job.GetProperty("previewVersion").GetInt32(), references));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CreditCardBillPaymentsPreviewSubmitAndRetainUncertainBillReservations(bool workbook)
+    {
+        const string realm = "card-bill-realm";
+        const string root = "/api/imports/bill-payments";
+        var gateway = new FakePayments();
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host.ConfigureServices(services =>
+            services.RemoveAll<IPaymentImportGateway>().AddSingleton<IPaymentImportGateway>(gateway))
+            .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        using var client = factory.CreateClient();
+        await IntuitTestSession.UseImportOrganizationAsync(factory, client);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            db.RealmConnections.Add(new RealmConnection { RealmId = realm, OperatorId = TenantIds.Legacy.ToString() });
+            await db.SaveChangesAsync();
+        }
+
+        var preview = await PreviewAsync(Row("GOOD", "12"), Row("STALE", "13"),
+            Row("ACCOUNT-STALE", "14", "10"), Row("UNSELECTED", "15"), Row("INVALID", "16", "8"),
+            Row("UNCERTAIN", "22"), Row("REJECTED", "23"));
+        Assert.Empty(Document(preview, "GOOD").GetProperty("issues").EnumerateArray());
+        Assert.Equal("CreditCard", Text(Document(preview, "GOOD"), "payType"));
+        AssertIssue(preview, "INVALID", "INVALID_ACCOUNT");
+        Assert.Empty(gateway.Created);
+        using var blocked = await SubmitAsync(preview, "INVALID");
+        Assert.Equal(HttpStatusCode.BadRequest, blocked.StatusCode);
+        using var oldVersion = await client.PostAsJsonAsync($"{root}/{preview.GetProperty("jobId").GetGuid()}/submit",
+            new SubmitRequest(realm, preview.GetProperty("previewVersion").GetInt32() + 1, ["GOOD"]));
+        Assert.Equal(HttpStatusCode.BadRequest, oldVersion.StatusCode);
+        var competingCheck = await PreviewAsync(Row("OTHER-CHECK", "12", "8", "Check"));
+        gateway.Changed = true;
+        using var accepted = await SubmitAsync(preview, "good", "STALE", "ACCOUNT-STALE", "UNCERTAIN", "REJECTED");
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+        try
+        {
+            await gateway.FirstWriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            using var conflict = await SubmitAsync(competingCheck, "OTHER-CHECK");
+            Assert.Equal(HttpStatusCode.BadRequest, conflict.StatusCode);
+            Assert.Contains("already reserved", await conflict.Content.ReadAsStringAsync());
+        }
+        finally { gateway.ReleaseFirstWrite.TrySetResult(); }
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        JsonElement status;
+        do
+        {
+            status = await client.GetFromJsonAsync<JsonElement>(accepted.Headers.Location!, deadline.Token);
+            if (Text(status, "status") != "Completed") await Task.Delay(250, deadline.Token);
+        } while (Text(status, "status") != "Completed");
+        var attempts = status.GetProperty("attempts").EnumerateArray().ToDictionary(x => Text(x, "refNumber")!);
+        Assert.Equal(5, attempts.Count);
+        Assert.Equal("Succeeded", Text(attempts["GOOD"], "state"));
+        Assert.Equal("PAYMENT_PREVIEW_STALE", Text(attempts["STALE"], "errorCode"));
+        Assert.Equal("PAYMENT_PREVIEW_STALE", Text(attempts["ACCOUNT-STALE"], "errorCode"));
+        Assert.Equal("Failed", Text(attempts["REJECTED"], "state"));
+        Assert.Equal("QBO_REJECTED", Text(attempts["REJECTED"], "errorCode"));
+        Assert.Equal("NeedsReview", Text(attempts["UNCERTAIN"], "state"));
+        Assert.Equal("qbo-unconfirmed", Text(attempts["UNCERTAIN"], "qboId"));
+        var written = Assert.Single(gateway.Created);
+        Assert.Equal("GOOD", written.Payment.RefNumber);
+        Assert.Equal(BillPaymentPayType.CreditCard, written.Payment.PayType);
+        Assert.Equal("9", written.Payment.AccountId);
+        Assert.Contains("\"GOOD\",\"2\",\"Succeeded\"", await client.GetStringAsync(
+            $"/api/imports/{preview.GetProperty("jobId").GetGuid()}/results.csv?realmId={realm}"));
+        var sameBill = await PreviewAsync(Row("UNCERTAIN-CHECK", "22", "8", "Check"));
+        using var uncertainConflict = await SubmitAsync(sameBill, "UNCERTAIN-CHECK");
+        Assert.Equal(HttpStatusCode.BadRequest, uncertainConflict.StatusCode);
+        Assert.Contains("already reserved", await uncertainConflict.Content.ReadAsStringAsync());
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+            var saved = await db.ImportJobs.SingleAsync(x => x.Id == preview.GetProperty("jobId").GetGuid());
+            Assert.All(JsonSerializer.Deserialize<PreparedPayment[]>(saved.PayloadJson)!, x => Assert.Equal(BillPaymentPayType.CreditCard, x.PayType));
+            Assert.Equal("22", await db.InvoiceAttempts.Where(x => x.RefNumber == "UNCERTAIN").Select(x => x.SecondaryKey).SingleAsync());
+            Assert.Null(await db.InvoiceAttempts.Where(x => x.RefNumber == "REJECTED").Select(x => x.SecondaryKey).SingleAsync());
+        }
+        var retry = await PreviewAsync(Row("RETRY-CHECK", "23", "8", "Check"));
+        using var retryAccepted = await SubmitAsync(retry, "RETRY-CHECK");
+        Assert.Equal(HttpStatusCode.Accepted, retryAccepted.StatusCode);
+
+        static string[] Row(string reference, string bill, string account = "9", string type = "CreditCard") =>
+            [reference, bill, "2026-12-12", "5", account, "25", type];
+        async Task<JsonElement> PreviewAsync(params string[][] rows)
+        {
+            using var form = SalesDocumentImportApiTests.MakeUpload(realm, "US", workbook,
+                [["RefNumber", "BillId", "TxnDate", "VendorId", "AccountId", "Amount", "PayType"], .. rows]);
+            using var response = await client.PostAsync(root + "/preview", form);
+            Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+            return await response.Content.ReadFromJsonAsync<JsonElement>();
+        }
+        Task<HttpResponseMessage> SubmitAsync(JsonElement job, params string[] references) => client.PostAsJsonAsync(
+            $"{root}/{job.GetProperty("jobId").GetGuid()}/submit",
+            new SubmitRequest(realm, job.GetProperty("previewVersion").GetInt32(), references));
+    }
+
     private static string? Text(JsonElement row, string field) => row.GetProperty(field).GetString();
     private static JsonElement Document(JsonElement preview, string reference) =>
         preview.GetProperty("documents").EnumerateArray().Single(row => Text(row, "refNumber") == reference);
@@ -488,7 +591,7 @@ public sealed class PaymentImportApiTests
 
         public Task<bool> IsSingleCurrencyAsync(string realmId, CancellationToken ct) => Task.FromResult(true);
         public Task<bool> IsPaymentAccountEligibleAsync(string realmId, PaymentImportEntity entity, string id, BillPaymentPayType payType, CancellationToken ct) =>
-            Task.FromResult(id == "8");
+            Task.FromResult(payType == BillPaymentPayType.CreditCard ? id == "9" || (id == "10" && !Changed) : id == "8");
         public Task<PaymentTarget?> ReadPaymentTargetAsync(string realmId, PaymentImportEntity entity, string id,
             bool requireSourcePayableAccount, CancellationToken ct)
         {
@@ -512,6 +615,7 @@ public sealed class PaymentImportApiTests
                 FirstWriteStarted.TrySetResult();
                 await ReleaseFirstWrite.Task.WaitAsync(ct);
             }
+            if (payment.RefNumber == "REJECTED") throw new QboRejectedException("Payment rejected.", new InvalidOperationException("Definitive test rejection"));
             if (payment.RefNumber == "UNCERTAIN") throw new QboUnconfirmedCreateException("qbo-unconfirmed", "QuickBooks did not confirm the write.");
             Created.Enqueue((entity, payment));
             return "qbo-payment-" + Created.Count;

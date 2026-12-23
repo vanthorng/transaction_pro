@@ -58,7 +58,7 @@ public sealed class SampleApiTests
 
             var templates = samples.Where(sample => sample.Kind == "import").ToArray();
             var regionalRecords = new[] { "Invoice", "Bill", "SalesReceipt", "CreditMemo", "Estimate", "PurchaseOrder", "RefundReceipt", "VendorCredit" };
-            var commonRecords = new[] { "Payment", "BillPayment", "BillPaymentWithVendorCredit", "JournalEntry", "Deposit", "LinkedDeposit", "Transfer", "Expense", "CreditCardCredit", "TimeActivity", "Customer", "Vendor", "Item", "Account", "Class", "Location" };
+            var commonRecords = new[] { "Payment", "BillPayment", "BillPaymentWithVendorCredit", "BillPaymentCreditCard", "JournalEntry", "Deposit", "LinkedDeposit", "Transfer", "Expense", "CreditCardCredit", "TimeActivity", "Customer", "Vendor", "Item", "Account", "Class", "Location" };
             var expectedTemplates = regionalRecords.SelectMany(entity => new[] { (entity, "us"), (entity, "non-us") })
                 .Concat(commonRecords.Select(entity => (entity, "any")));
             Assert.Equal(expectedTemplates.Order(), templates.Select(sample => (sample.Entity!, sample.Region!)).Order());
@@ -98,6 +98,14 @@ public sealed class SampleApiTests
                     var (supported, required) = PreviewLedgerImports.MappingSchema(Enum.Parse<LedgerImportEntity>(sample.Entity));
                     Assert.All(required, field => Assert.Contains(field, document.Headers));
                     Assert.All(document.Headers, field => Assert.Contains(field, supported));
+                }
+                if (sample.Entity is "BillPaymentCreditCard")
+                {
+                    Assert.Equal("CreditCard", Assert.Single(document.Rows).Get("PayType"));
+                    Assert.Equal("42", document.Rows[0].Get("AccountId"));
+                    var mapping = JsonSerializer.Serialize(document.Headers.ToDictionary(header => header));
+                    Assert.Single(ImportScheduleMapping.Apply("BillPayment", document, mapping).Rows);
+                    Assert.Contains("credit card", sample.Guidance, StringComparison.OrdinalIgnoreCase);
                 }
                 if (sample.Entity is "BillPaymentWithVendorCredit")
                 {
@@ -195,5 +203,5 @@ public sealed class SampleApiTests
     private static string? AttachmentName(HttpResponseMessage response) =>
         response.Content.Headers.ContentDisposition?.FileNameStar ?? response.Content.Headers.ContentDisposition?.FileName?.Trim('"');
 
-    private sealed record Sample(string Kind, string? Entity, string? Region, string FileName, bool Available, string DownloadPath);
+    private sealed record Sample(string Kind, string? Entity, string? Region, string FileName, bool Available, string DownloadPath, string Guidance);
 }
