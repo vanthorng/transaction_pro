@@ -54,10 +54,18 @@
 
 ## Final verification
 
-- [ ] Build and run the solution suite with bounded Docker parallelism; save logs under this plan's .superpowers workspace and require zero failures.
-- [ ] Obtain a fresh read-only review against base 54251cc, resolve significant findings with regression tests, and run git diff --check.
-- [ ] Record verification evidence, complete plan checkboxes, commit documentation, and leave the existing feature branch ready for the user.
+- [x] Build and run the solution suite with bounded Docker parallelism; save logs under this plan's .superpowers workspace and require zero failures.
+- [x] Obtain a fresh read-only review against base 54251cc, resolve significant findings with regression tests, and run git diff --check.
+- [x] Record verification evidence, complete plan checkboxes, commit documentation, and leave the existing feature branch ready for the user.
 
 ## Execution record
 
 The user approved the design and explicitly requested planning plus implementation. Execute natively in the existing feature checkout with PowerShell bookkeeping; no additional approval pause. Ledger: .superpowers/sdd/2026-12-23-card-bill-payment-vendor-credits/progress.md. No live QuickBooks posting is authorized.
+
+## Verification results
+
+- Final solution build: zero warnings and errors.
+- Full unit suite: 170/170 passed. Targeted PostgreSQL payment, Scalar sample, and OpenAPI integration suite: 14/14 passed.
+- Final whole-solution suite: 368/368 passed (170 unit + 198 integration), zero failures. Command: `.dotnet/dotnet test TransactionPro.sln --no-build --settings .superpowers/sdd/2026-12-23-card-bill-payment-vendor-credits/suite.runsettings --verbosity normal`, after building all projects. Runsettings capped xUnit parallel threads at four; process-local application logging was set to Warning. Final log: `.superpowers/card-vendor-credit-full-final.log`.
+- Fresh independent review found no Critical, Important, or Minor issues. Sample integration testing additionally exposed Excel's worksheet-title limit; 32/35-character regression cases failed before the title-only fix and passed afterward. Full filenames, routes, and content remain intact.
+- `git diff --check` passed. Native execution used the existing feature checkout. No live QuickBooks posting was performed; unexpected service response normalization follows strict NeedsReview handling and retains both source reservations.
