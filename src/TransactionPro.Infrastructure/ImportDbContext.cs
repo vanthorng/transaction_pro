@@ -166,6 +166,13 @@ public sealed class BillPaymentCreditReservation
     public Guid AttemptId { get; set; }
 }
 
+public sealed class PaymentCreditMemoReservation
+{
+    public string RealmId { get; set; } = "";
+    public string CreditMemoId { get; set; } = "";
+    public Guid AttemptId { get; set; }
+}
+
 public sealed class PaymentInvoiceReservation
 {
     public string RealmId { get; set; } = "";
@@ -248,6 +255,7 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
     public DbSet<InvoiceAttempt> InvoiceAttempts => Set<InvoiceAttempt>();
     public DbSet<BillPaymentBillReservation> BillPaymentBillReservations => Set<BillPaymentBillReservation>();
     public DbSet<BillPaymentCreditReservation> BillPaymentCreditReservations => Set<BillPaymentCreditReservation>();
+    public DbSet<PaymentCreditMemoReservation> PaymentCreditMemoReservations => Set<PaymentCreditMemoReservation>();
     public DbSet<PaymentInvoiceReservation> PaymentInvoiceReservations => Set<PaymentInvoiceReservation>();
     public DbSet<DepositSourceReservation> DepositSourceReservations => Set<DepositSourceReservation>();
     public DbSet<AuditEvent> AuditEvents => Set<AuditEvent>();
@@ -332,6 +340,8 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<BillPaymentBillReservation>().HasOne<InvoiceAttempt>().WithMany().HasForeignKey(x => x.AttemptId);
         modelBuilder.Entity<BillPaymentCreditReservation>().HasKey(x => new { x.RealmId, x.VendorCreditId });
         modelBuilder.Entity<BillPaymentCreditReservation>().HasOne<InvoiceAttempt>().WithMany().HasForeignKey(x => x.AttemptId);
+        modelBuilder.Entity<PaymentCreditMemoReservation>().HasKey(x => new { x.RealmId, x.CreditMemoId });
+        modelBuilder.Entity<PaymentCreditMemoReservation>().HasOne<InvoiceAttempt>().WithMany().HasForeignKey(x => x.AttemptId);
         modelBuilder.Entity<PaymentInvoiceReservation>().HasKey(x => new { x.RealmId, x.InvoiceId });
         modelBuilder.Entity<PaymentInvoiceReservation>().HasOne<InvoiceAttempt>().WithMany().HasForeignKey(x => x.AttemptId);
         modelBuilder.Entity<DepositSourceReservation>().HasKey(x => new { x.RealmId, x.SourceType, x.SourceId });

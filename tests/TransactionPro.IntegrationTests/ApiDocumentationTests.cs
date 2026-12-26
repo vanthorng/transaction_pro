@@ -37,6 +37,9 @@ public sealed class ApiDocumentationTests
         var bearer = document.RootElement.GetProperty("components").GetProperty("securitySchemes").GetProperty("Bearer");
         Assert.Equal("bearer", bearer.GetProperty("scheme").GetString());
         Assert.True(preview.GetProperty("security").GetArrayLength() > 0);
+        var customerPreview = paths.GetProperty("/api/imports/payments/preview").GetProperty("post");
+        Assert.Contains("PaymentWithCreditMemo", customerPreview.GetProperty("description").GetString());
+        Assert.Contains("receivedAmount", customerPreview.GetProperty("description").GetString());
         var billPreview = paths.GetProperty("/api/imports/bill-payments/preview").GetProperty("post");
         Assert.Contains("CreditCard", billPreview.GetProperty("description").GetString());
         Assert.Contains("PayType", billPreview.GetProperty("description").GetString());
@@ -53,6 +56,9 @@ public sealed class ApiDocumentationTests
         Assert.True(previewRow.GetProperty("properties").TryGetProperty("payType", out _));
         Assert.True(previewRow.GetProperty("properties").TryGetProperty("fundedAmount", out _));
         Assert.True(previewRow.GetProperty("properties").TryGetProperty("billAllocations", out _));
+        Assert.True(previewRow.GetProperty("properties").TryGetProperty("receivedAmount", out _));
+        var allocation = document.RootElement.GetProperty("components").GetProperty("schemas").GetProperty("PaymentPreviewAllocation");
+        Assert.True(allocation.GetProperty("properties").TryGetProperty("creditMemoId", out _));
         Assert.False(paths.TryGetProperty("/api/auth/register", out _));
         foreach (var path in new[] { "/api/auth/intuit/start", "/api/auth/intuit/callback", "/api/auth/intuit/exchange", "/api/auth/intuit/refresh",
             "/api/plans", "/api/subscriptions", "/api/subscriptions/trial", "/api/subscriptions/selection", "/api/entitlements" })

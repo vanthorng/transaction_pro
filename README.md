@@ -346,6 +346,22 @@ The first row applies 100.00 to the bill using 25.00 of vendor credit and record
 
 The bill and credit must have matching vendor and source A/P accounts, sufficient balances, and valid source versions; the credit date must not be after the payment date. Bill and credit reservations are shared across Check and CreditCard jobs. Every source is rechecked before writing and retained if the write is uncertain. Card confirmation stays strict even for zero-remainder applications: omitted card details, A/P account, reference, date, or mismatched bill/credit allocations produce `NeedsReview`. Reconcile the returned QuickBooks ID and linked transactions before retrying.
 
+#### Grouped customer Payments with Credit Memos
+
+Upload a CSV to `POST /api/imports/payments/preview`, or use the **PaymentWithCreditMemo** workbook in Scalar **Sample downloads**. The same columns work in XLSX. Replace the sample IDs and date with open invoices, available Credit Memos, and an active receiving account from your company.
+
+```csv
+RefNumber,InvoiceId,CustomerId,AccountId,TxnDate,Amount,CreditMemoId,CreditAmount
+PAY-PARTIAL,310,101,40,2026-01-15,60.00,610,15.00
+PAY-PARTIAL,311,,,,40.00,611,10.00
+PAY-CREDIT,312,101,,2026-01-15,20.00,612,20.00
+PAY-CREDIT,313,,,,30.00,613,30.00
+```
+
+Each reference is one Payment. `Amount` on each row is the amount applied to its invoice. Supply both credit columns to use an existing Credit Memo from the same customer, or leave both blank on an invoice paid entirely in cash. Each invoice and Credit Memo may appear once per file. The payment date must be on or after the dates of the selected Credit Memos. Leave `AccountId` blank for a credit-only group. Positive cash receipts require an active bank or Undeposited Funds account.
+
+Preview shows each invoice allocation, its Credit Memo and available credit, the group credit total, and `receivedAmount`. The example records 75.00 in cash for `PAY-PARTIAL` and 0.00 for `PAY-CREDIT`. Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/payments/{jobId}/submit`. If a write is uncertain, the result is `NeedsReview`. Reconcile it in QuickBooks. The invoice and Credit Memo reservations remain in place after a manual check.
+
 #### Grouped Check and CreditCard Bill Payments
 
 Upload this CSV to `POST /api/imports/bill-payments/preview`, or select **BillPaymentGrouped** under Scalar **Sample downloads** for the [XLSX template](/api/samples/imports/BillPaymentGrouped/any). Replace the sample IDs with open bills, available credits, and active funding accounts from your QuickBooks company.
@@ -691,7 +707,7 @@ For a Purchase Order mapping, use `PurchaseOrder` with `RefNumber`, `Vendor`, `T
 
 A file with any Estimate or Purchase Order preview error records `ValidationFailed` and creates no documents. Valid runs submit automatically at the scheduled time. See the [Estimate and Purchase Order import rules](#import-qbo-estimates-and-purchase-orders) for company settings and accepted fields.
 
-For a Payment schedule, send this mapping to `POST /api/mappings` and use the returned preset ID when creating the schedule. For Bill Payments, use `BillPayment` and map `BillId` and `VendorId` in place of `InvoiceId` and `CustomerId`. Both can map `PrivateNote` when present. Bill Payment schedules can also map optional `PayType` to select `Check` or `CreditCard`; omitting it keeps the Check default. Map `VendorCreditId` and `CreditAmount` together to apply an existing credit with either funding type.
+For a Payment schedule, send this mapping to `POST /api/mappings` and use the returned preset ID when creating the schedule. For Bill Payments, use `BillPayment` and map `BillId` and `VendorId` in place of `InvoiceId` and `CustomerId`. Both can map `PrivateNote` when present. Customer Payment schedules can map `CreditMemoId` and `CreditAmount` together to apply an existing customer credit. Bill Payment schedules can also map optional `PayType` to select `Check` or `CreditCard`; omitting it keeps the Check default. Map `VendorCreditId` and `CreditAmount` together to apply an existing credit with either funding type.
 
 ```json
 {
@@ -756,7 +772,7 @@ $env:Qbo__TokenEncryptionKey = '<base64 of 32 random bytes>'
 dotnet run --project src/TransactionPro.Api --urls http://localhost:5000
 ```
 
-The application applies EF Core migrations on startup. When upgrading to grouped Bill Payments, stop older API and worker instances before starting the new version so all instances use the same bill reservations. The migration carries forward active single-bill reservations and blocks downgrades while grouped reservations are outstanding. Persist the token encryption key across restarts; changing it makes stored QBO tokens unreadable. Use HTTPS or a TLS terminating reverse proxy outside local development.
+The application applies EF Core migrations on startup. When upgrading to grouped Bill Payments, stop older API and worker instances before starting the new version so all instances use the same bill reservations. The migration carries forward active single-bill reservations and blocks downgrades while grouped reservations are outstanding. Use the same coordinated upgrade for customer Payment Credit Memo imports. The Credit Memo reservation migration blocks downgrades while its reservations are outstanding and expires unsubmitted Credit Memo payment previews during rollback. Persist the token encryption key across restarts; changing it makes stored QBO tokens unreadable. Use HTTPS or a TLS terminating reverse proxy outside local development.
 
 ## API workflow
 

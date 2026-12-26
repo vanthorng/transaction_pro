@@ -70,6 +70,35 @@ public class PersistenceTests
     }
 
     [Fact]
+    public async Task CreditMemoDowngradeExpiresOnlyUnsubmittedPreviewsWithCustomerCredits()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var db = new ImportDbContext(options);
+        await db.Database.MigrateAsync();
+        var target = new PaymentTarget("5", "0", 100m, null);
+        var allocation = new PaymentAllocation("42", 25m, target, 2);
+        var payment = new PreparedPayment("PAY-1", "42", "5", "8", new(2026, 12, 12), 25m, "", target, [2], [],
+            [allocation with { CreditMemo = new("84", 10m, new("5", "0", 50m, new(2026, 12, 10))) }]);
+        var credited = new ImportJob { Entity = "Payment", RealmId = "realm", OperatorId = "admin",
+            PayloadJson = JsonSerializer.Serialize(new[] { payment }) };
+        var cash = new ImportJob { Entity = "Payment", RealmId = "realm", OperatorId = "admin",
+            PayloadJson = JsonSerializer.Serialize(new[] { payment with { Allocations = [allocation] } }) };
+        db.ImportJobs.AddRange(credited, cash);
+        await db.SaveChangesAsync();
+
+        await db.Database.MigrateAsync("20261226040512_GroupedBillPaymentReservations");
+
+        var snapshots = await db.ImportJobs.AsNoTracking().ToDictionaryAsync(job => job.Id);
+        Assert.Equal("Expired", snapshots[credited.Id].Status);
+        Assert.Equal(2, snapshots[credited.Id].PreviewVersion);
+        Assert.Equal("Preview", snapshots[cash.Id].Status);
+        Assert.Equal(1, snapshots[cash.Id].PreviewVersion);
+        Assert.Empty(await db.InvoiceAttempts.ToListAsync());
+    }
+
+    [Fact]
     public async Task SameDocumentNumberCanExistInSeparateRealmsButNotTwiceInOneJob()
     {
         await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();

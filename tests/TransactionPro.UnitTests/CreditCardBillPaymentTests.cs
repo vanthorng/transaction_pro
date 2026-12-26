@@ -291,6 +291,7 @@ public sealed class CreditCardBillPaymentTests
         public Task<bool> IsSingleCurrencyAsync(string realmId, CancellationToken ct) => Task.FromResult(SingleCurrency);
         public Task<PaymentTarget?> ReadPaymentTargetAsync(string realmId, PaymentImportEntity entity, string id,
             bool requireSourcePayableAccount, CancellationToken ct) => Task.FromResult(id == DifferentPayableBillId && Bill is not null ? Bill with { PayableAccountId = "21" } : Bill);
+        public Task<CreditMemoTarget?> ReadCreditMemoTargetAsync(string realmId, string id, CancellationToken ct) => throw new NotSupportedException();
         public Task<VendorCreditTarget?> ReadVendorCreditTargetAsync(string realmId, string id, CancellationToken ct) =>
             Task.FromResult(Credit);
         public Task<bool> IsPaymentAccountEligibleAsync(string realmId, PaymentImportEntity entity, string id, BillPaymentPayType payType, CancellationToken ct) => Task.FromResult(id == (payType == BillPaymentPayType.CreditCard ? "9" : "8"));

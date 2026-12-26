@@ -54,6 +54,22 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
             credit.TxnDateSpecified ? DateOnly.FromDateTime(credit.TxnDate) : null);
     }
 
+    public async Task<CreditMemoTarget?> ReadCreditMemoTargetAsync(string realmId, string id, CancellationToken ct)
+    {
+        var context = await Context(realmId, ct);
+        var memo = await Task.Run(() => new QueryService<CreditMemo>(context)
+            .ExecuteIdsQuery($"select * from CreditMemo where Id = '{Escape(id)}' maxresults 1").FirstOrDefault(), ct);
+        return MapCreditMemoTarget(memo);
+    }
+
+    internal static CreditMemoTarget? MapCreditMemoTarget(CreditMemo? memo)
+    {
+        if (memo is null || IsVoided(memo) || (memo.statusSpecified && memo.status == EntityStatusEnum.Deleted)) return null;
+        return new(memo.CustomerRef?.Value ?? "", memo.SyncToken,
+            memo.RemainingCreditSpecified ? memo.RemainingCredit : null,
+            memo.TxnDateSpecified ? DateOnly.FromDateTime(memo.TxnDate) : null);
+    }
+
     public async Task<bool> IsPaymentAccountEligibleAsync(string realmId, PaymentImportEntity entity, string id, BillPaymentPayType payType, CancellationToken ct)
     {
         var context = await Context(realmId, ct);
@@ -106,10 +122,7 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
 
             var detailsMatch = created switch
             {
-                Payment receipt => receipt.TotalAmtSpecified && receipt.TotalAmt == payment.Amount &&
-                    (!receipt.UnappliedAmtSpecified || receipt.UnappliedAmt == 0m) &&
-                    receipt.CustomerRef?.Value == payment.PayeeId && receipt.DepositToAccountRef?.Value == payment.AccountId &&
-                    string.Equals(receipt.PaymentRefNum, payment.RefNumber, StringComparison.OrdinalIgnoreCase),
+                Payment receipt => MatchesCustomerPayment(receipt, payment),
                 BillPayment bill => MatchesBillPayment(bill, payment),
                 _ => false
             };
@@ -124,6 +137,21 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
         {
             throw new QboRejectedException("QuickBooks rejected the payment record. Review the payment and target document.", ex);
         }
+    }
+
+    internal static bool MatchesCustomerPayment(Payment receipt, PreparedPayment payment)
+    {
+        var received = payment.GetReceivedAmount();
+        var usesCredit = payment.HasCreditMemos();
+        var creditOnly = usesCredit && received == 0m;
+        var account = receipt.DepositToAccountRef?.Value;
+        return receipt.TotalAmtSpecified && receipt.TotalAmt == received &&
+            (!receipt.UnappliedAmtSpecified || receipt.UnappliedAmt == 0m) &&
+            receipt.CustomerRef?.Value == payment.PayeeId &&
+            (account == payment.AccountId || (creditOnly && (payment.AccountId.Length == 0 || string.IsNullOrEmpty(account)))) &&
+            (string.Equals(receipt.PaymentRefNum, payment.RefNumber, StringComparison.OrdinalIgnoreCase) ||
+                (creditOnly && string.IsNullOrEmpty(receipt.PaymentRefNum))) &&
+            (!usesCredit || (receipt.TxnDateSpecified && DateOnly.FromDateTime(receipt.TxnDate) == payment.Date));
     }
 
     internal static bool MatchesBillPayment(BillPayment bill, PreparedPayment payment)
@@ -156,15 +184,18 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
     internal static bool MatchesPaymentAllocations(Line[]? lines, PaymentImportEntity entity, PreparedPayment payment)
     {
         var allocations = payment.GetAllocations();
-        var credits = payment.GetCredits().ToDictionary(credit => credit.Id, credit => credit.Amount);
+        var receipt = entity == PaymentImportEntity.Payment;
+        var credits = receipt ? payment.GetCreditMemos().ToDictionary(credit => credit.Id, credit => credit.Amount)
+            : payment.GetCredits().ToDictionary(credit => credit.Id, credit => credit.Amount);
         if (lines is null || lines.Length != allocations.Count + credits.Count) return false;
 
-        var expectedType = entity == PaymentImportEntity.Payment ? "Invoice" : "Bill";
+        var expectedType = receipt ? "Invoice" : "Bill";
+        var expectedCreditType = receipt ? "CreditMemo" : "VendorCredit";
         var expected = allocations.ToDictionary(line => line.DocumentId, line => line.Amount);
         foreach (var line in lines)
         {
             if (!line.AmountSpecified || line.LinkedTxn is not [{ TxnId: { } id, TxnType: var type }]) return false;
-            if (string.Equals(type, "VendorCredit", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(type, expectedCreditType, StringComparison.OrdinalIgnoreCase))
             {
                 if (!credits.Remove(id, out var creditAmount) || line.Amount != creditAmount) return false;
             }
@@ -182,9 +213,9 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
             ? new Payment
             {
                 CustomerRef = new ReferenceType { Value = payment.PayeeId },
-                DepositToAccountRef = new ReferenceType { Value = payment.AccountId },
+                DepositToAccountRef = payment.AccountId.Length == 0 ? null : new ReferenceType { Value = payment.AccountId },
                 PaymentRefNum = payment.RefNumber,
-                TotalAmt = payment.Amount,
+                TotalAmt = payment.GetReceivedAmount(),
                 TotalAmtSpecified = true,
                 ProcessPayment = false,
                 ProcessPaymentSpecified = true
@@ -210,15 +241,17 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
         request.TxnDate = payment.Date.ToDateTime(TimeOnly.MinValue);
         request.TxnDateSpecified = true;
         request.PrivateNote = payment.PrivateNote.Length == 0 ? null : payment.PrivateNote;
-        request.Line = payment.GetAllocations().Select(line => new Line
-        {
-            Amount = line.Amount, AmountSpecified = true,
-            LinkedTxn = [new LinkedTxn { TxnId = line.DocumentId, TxnType = receipt ? "Invoice" : "Bill" }]
-        }).Concat(payment.GetCredits().Select(credit => new Line
-        {
-            Amount = credit.Amount, AmountSpecified = true,
-            LinkedTxn = [new LinkedTxn { TxnId = credit.Id, TxnType = "VendorCredit" }]
-        })).ToArray();
+        var invoiceOrBill = payment.GetAllocations().Select(line => LinkedLine(line.DocumentId, line.Amount, receipt ? "Invoice" : "Bill"));
+        var credits = receipt
+            ? payment.GetCreditMemos().Select(credit => LinkedLine(credit.Id, credit.Amount, "CreditMemo"))
+            : payment.GetCredits().Select(credit => LinkedLine(credit.Id, credit.Amount, "VendorCredit"));
+        request.Line = invoiceOrBill.Concat(credits).ToArray();
         return request;
     }
+
+    private static Line LinkedLine(string id, decimal amount, string type) => new()
+    {
+        Amount = amount, AmountSpecified = true,
+        LinkedTxn = [new LinkedTxn { TxnId = id, TxnType = type }]
+    };
 }

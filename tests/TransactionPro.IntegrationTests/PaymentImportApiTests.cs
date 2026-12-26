@@ -349,12 +349,17 @@ public sealed class PaymentImportApiTests
         Assert.Equal(new[] { "31", "32", "35" }, claims.Select(x => x.InvoiceId));
         Assert.Equal(new[] { queued.Id, working.Id, expired.Id }, claims.Select(x => x.AttemptId));
         Assert.All(claims, x => Assert.Equal(job.RealmId, x.RealmId));
+        db.PaymentCreditMemoReservations.AddRange(
+            new PaymentCreditMemoReservation { RealmId = job.RealmId, CreditMemoId = "81", AttemptId = expired.Id },
+            new PaymentCreditMemoReservation { RealmId = job.RealmId, CreditMemoId = "82", AttemptId = working.Id });
+        await db.SaveChangesAsync();
 
         var store = new EfImportStore(db);
         var staleClaim = await ClaimAsync(expired.Id);
         Assert.Null(await store.TryBeginGuardedPaymentWriteAsync(staleClaim, default));
         Assert.True(await store.ReconcileExpiredWorkingAsync(default));
         Assert.False(await db.PaymentInvoiceReservations.AnyAsync(x => x.AttemptId == expired.Id));
+        Assert.False(await db.PaymentCreditMemoReservations.AnyAsync(x => x.AttemptId == expired.Id));
         Assert.Null(await store.TryBeginGuardedPaymentWriteAsync(staleClaim, default));
 
         Assert.NotNull(await store.TryBeginGuardedPaymentWriteAsync(await ClaimAsync(working.Id), default));
@@ -362,6 +367,7 @@ public sealed class PaymentImportApiTests
             .ExecuteUpdateAsync(x => x.SetProperty(attempt => attempt.ClaimedAt, DateTimeOffset.UtcNow.AddMinutes(-6)));
         Assert.True(await store.ReconcileExpiredWorkingAsync(default));
         Assert.True(await db.PaymentInvoiceReservations.AnyAsync(x => x.AttemptId == working.Id));
+        Assert.True(await db.PaymentCreditMemoReservations.AnyAsync(x => x.AttemptId == working.Id));
         Assert.Equal("NeedsReview", await db.InvoiceAttempts.Where(x => x.Id == working.Id).Select(x => x.State).SingleAsync());
 
         Assert.NotNull(await store.TryBeginGuardedPaymentWriteAsync(await ClaimAsync(checkOnly.Id, PaymentImportEntity.BillPayment), default));
@@ -371,6 +377,10 @@ public sealed class PaymentImportApiTests
         var interruptedCheck = await db.InvoiceAttempts.AsNoTracking().SingleAsync(x => x.Id == checkOnly.Id);
         Assert.Equal("NeedsReview", interruptedCheck.State);
         Assert.Equal("36", interruptedCheck.SecondaryKey);
+        var downgrade = await Assert.ThrowsAsync<Npgsql.PostgresException>(
+            () => db.Database.MigrateAsync("20261226040512_GroupedBillPaymentReservations"));
+        Assert.Contains("outstanding Payment Credit Memo reservations", downgrade.MessageText);
+        Assert.True(await db.PaymentCreditMemoReservations.AnyAsync(x => x.AttemptId == working.Id));
 
         async Task<ClaimedInvoice> ClaimAsync(Guid id, PaymentImportEntity? paymentType = null) => new(id, job.Id, job.RealmId,
             (await db.InvoiceAttempts.Where(x => x.Id == id).Select(x => x.ClaimedAt).SingleAsync())!.Value, null, PaymentType: paymentType);
@@ -642,6 +652,102 @@ public sealed class PaymentImportApiTests
             new SubmitRequest(realm, job.GetProperty("previewVersion").GetInt32(), references));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CustomerCreditPaymentsSubmitGroupsAndProtectEverySource(bool workbook)
+    {
+        const string realm = "customer-credit-realm";
+        const string root = "/api/imports/payments";
+        var gateway = new FakePayments();
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(host => host.ConfigureServices(services =>
+            services.RemoveAll<IPaymentImportGateway>().AddSingleton<IPaymentImportGateway>(gateway))
+            .UseSetting("ConnectionStrings:Postgres", postgres.GetConnectionString())
+            .UseSetting("Qbo:TokenEncryptionKey", Convert.ToBase64String(new byte[32])));
+        using var client = factory.CreateClient();
+        await IntuitTestSession.UseImportOrganizationAsync(factory, client);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
+        db.RealmConnections.Add(new RealmConnection { RealmId = realm, OperatorId = TenantIds.Legacy.ToString() });
+        await db.SaveChangesAsync();
+
+        var preview = await PreviewAsync(
+            Row("GOOD", "11", "71", "15", "60"), ["good", "12", "", "", "", "40", "72", "10"],
+            Row("ZERO", "14", "74", "20", "20", ""), ["zero", "15", "", "", "", "30", "75", "30"],
+            Row("STALE", "16", "", ""), ["stale", "17", "", "", "", "25", "73", "10"],
+            Row("UNCERTAIN", "22", "78", "15"), ["uncertain", "32", "", "", "", "25", "86", "15"],
+            Row("REJECTED", "23", "", ""), ["rejected", "24", "", "", "", "25", "81", "10"],
+            Row("WRONG", "25", "76", "10"), Row("UNSELECTED", "26", "87", "10"));
+        Assert.Equal(75m, Document(preview, "GOOD").GetProperty("receivedAmount").GetDecimal());
+        Assert.Equal(0m, Document(preview, "ZERO").GetProperty("receivedAmount").GetDecimal());
+        AssertIssue(preview, "WRONG", "CREDIT_MEMO_CUSTOMER_MISMATCH");
+        Assert.Empty(gateway.Created);
+        using var invalid = await SubmitAsync(preview, "GOOD", "WRONG");
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+
+        var competingCash = await PreviewAsync(Row("OTHER-INVOICE", "12", "", ""));
+        var competingCredit = await PreviewAsync(Row("OTHER-CREDIT", "30", "72", "10"));
+        gateway.Changed = true;
+        using var response = await SubmitAsync(preview, "good", "ZERO", "STALE", "UNCERTAIN", "REJECTED");
+        Assert.True(response.StatusCode == HttpStatusCode.Accepted, await response.Content.ReadAsStringAsync());
+        try
+        {
+            await gateway.FirstWriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            await AssertConflictAsync(competingCash, "OTHER-INVOICE", "invoice is already reserved");
+            await AssertConflictAsync(competingCredit, "OTHER-CREDIT", "Credit Memo is already reserved");
+        }
+        finally { gateway.ReleaseFirstWrite.TrySetResult(); }
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        JsonElement status;
+        do
+        {
+            status = await client.GetFromJsonAsync<JsonElement>(response.Headers.Location!, deadline.Token);
+            if (Text(status, "status") != "Completed") await Task.Delay(250, deadline.Token);
+        } while (Text(status, "status") != "Completed");
+        var attempts = status.GetProperty("attempts").EnumerateArray().ToDictionary(row => Text(row, "refNumber")!);
+        Assert.Equal(5, attempts.Count);
+        Assert.Equal("Succeeded", Text(attempts["GOOD"], "state"));
+        Assert.Equal("Succeeded", Text(attempts["ZERO"], "state"));
+        Assert.Equal("PAYMENT_PREVIEW_STALE", Text(attempts["STALE"], "errorCode"));
+        Assert.Equal("QBO_REJECTED", Text(attempts["REJECTED"], "errorCode"));
+        Assert.Equal("NeedsReview", Text(attempts["UNCERTAIN"], "state"));
+        Assert.Equal("qbo-unconfirmed", Text(attempts["UNCERTAIN"], "qboId"));
+        Assert.Equal(2, gateway.Created.Count);
+        Assert.Contains("\"GOOD\",\"2;3\",\"Succeeded\"", await client.GetStringAsync(
+            $"/api/imports/{preview.GetProperty("jobId").GetGuid()}/results.csv?realmId={realm}"));
+        await AssertConflictAsync(await PreviewAsync(Row("HELD-INVOICE", "32", "", "")), "HELD-INVOICE", "invoice is already reserved");
+        await AssertConflictAsync(await PreviewAsync(Row("HELD-CREDIT", "40", "86", "10")), "HELD-CREDIT", "Credit Memo is already reserved");
+        var retry = await PreviewAsync(Row("RETRY", "24", "81", "10"));
+        using var accepted = await SubmitAsync(retry, "RETRY");
+        Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+
+        static string[] Row(string reference, string invoice, string credit, string creditAmount, string amount = "25",
+            string account = "8") => [reference, invoice, "2026-12-12", "5", account, amount, credit, creditAmount];
+
+        async Task<JsonElement> PreviewAsync(params string[][] rows)
+        {
+            using var form = SalesDocumentImportApiTests.MakeUpload(realm, "US", workbook,
+                [["RefNumber", "InvoiceId", "TxnDate", "CustomerId", "AccountId", "Amount", "CreditMemoId", "CreditAmount"], .. rows]);
+            using var previewResponse = await client.PostAsync(root + "/preview", form);
+            Assert.True(previewResponse.IsSuccessStatusCode, await previewResponse.Content.ReadAsStringAsync());
+            return await previewResponse.Content.ReadFromJsonAsync<JsonElement>();
+        }
+
+        Task<HttpResponseMessage> SubmitAsync(JsonElement job, params string[] references) =>
+            client.PostAsJsonAsync($"{root}/{job.GetProperty("jobId").GetGuid()}/submit",
+                new SubmitRequest(realm, job.GetProperty("previewVersion").GetInt32(), references));
+
+        async Task AssertConflictAsync(JsonElement job, string reference, string message)
+        {
+            using var conflict = await SubmitAsync(job, reference);
+            Assert.Equal(HttpStatusCode.BadRequest, conflict.StatusCode);
+            Assert.Contains(message, await conflict.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     private static string? Text(JsonElement row, string field) => row.GetProperty(field).GetString();
     private static JsonElement Document(JsonElement preview, string reference) =>
         preview.GetProperty("documents").EnumerateArray().Single(row => Text(row, "refNumber") == reference);
@@ -669,6 +775,10 @@ public sealed class PaymentImportApiTests
                 100m - applied.Sum(line => line.Amount),
                 entity == PaymentImportEntity.BillPayment && !(requireSourcePayableAccount && id == "25") ? "10" : null));
         }
+        public Task<CreditMemoTarget?> ReadCreditMemoTargetAsync(string realmId, string id, CancellationToken ct) =>
+            Task.FromResult<CreditMemoTarget?>(new(id == "76" ? "6" : "5", Changed && id == "73" ? "changed" : "0",
+                80m, new DateOnly(2026, 12, 10)));
+
         public Task<VendorCreditTarget?> ReadVendorCreditTargetAsync(string realmId, string id, CancellationToken ct) =>
             Task.FromResult<VendorCreditTarget?>(new(id == "75" ? "6" : "5", Changed && id == "73" ? "changed" : "0",
                 75m, id switch { "76" => "11", "79" => null, _ => "10" }, new DateOnly(2026, 12, 10)));

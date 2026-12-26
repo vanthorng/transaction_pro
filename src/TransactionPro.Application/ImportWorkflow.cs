@@ -171,7 +171,9 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         try
         {
             valid = await gateway.IsSingleCurrencyAsync(realm, ct) &&
-                await gateway.IsPaymentAccountEligibleAsync(realm, entity, payment.AccountId, payment.PayType, ct);
+                ((entity == PaymentImportEntity.Payment && payment.HasCreditMemos() &&
+                    payment.GetReceivedAmount() == 0m && payment.AccountId.Length == 0) ||
+                    await gateway.IsPaymentAccountEligibleAsync(realm, entity, payment.AccountId, payment.PayType, ct));
             var requireSourcePayableAccount = payment.HasVendorCredits();
             foreach (var allocation in payment.GetAllocations())
             {
@@ -186,17 +188,23 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
                 var current = await gateway.ReadVendorCreditTargetAsync(realm, credit.Id, ct);
                 valid = current is not null && current == credit.Target;
             }
+            foreach (var memo in payment.GetCreditMemos())
+            {
+                if (!valid) break;
+                var current = await gateway.ReadCreditMemoTargetAsync(realm, memo.Id, ct);
+                valid = current is not null && current == memo.Target;
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             await store.CompleteAttemptAsync(claim, "Failed", null, "QBO_READ_FAILED",
-                "Could not recheck the target document, vendor credit, or payment account. No create was attempted.", ct);
+                "Could not recheck the target document, applied credit, or payment account. No create was attempted.", ct);
             return;
         }
         if (!valid)
         {
             await store.CompleteAttemptAsync(claim, "Failed", null, "PAYMENT_PREVIEW_STALE",
-                "The document, vendor credit, company currency settings, or payment account changed. Create a new preview.", ct);
+                "The document, applied credit, company currency settings, or payment account changed. Create a new preview.", ct);
             return;
         }
 
@@ -205,7 +213,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             () => gateway.CreateRecordedPaymentAsync(realm, entity, payment, ct),
             "DUPLICATE_PAYMENT", "The reference already exists in QuickBooks. No create was attempted.", ct,
             beginGuardedPaymentWrite: true,
-            duplicateIsDefinitive: payment.HasVendorCredits());
+            duplicateIsDefinitive: payment.HasVendorCredits() || payment.HasCreditMemos());
     }
 
     private async Task RunLedgerImportAsync(ClaimedInvoice claim, LedgerImportEntity entity,
