@@ -64,8 +64,8 @@ To enable the original downloads in Docker, place `Transaction_Pro_Importer_Onli
 
 | Operation | Supported now |
 | --- | --- |
-| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, Credit Card Credit, Customer, Vendor, Item, and Account CSV/XLSX with preview and selected submission. |
-| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, and Credit Card Credit CSV with transaction date filters. Customer, Vendor, Item, Account, Class, Location, Employee, and Term CSV with selected fields. |
+| Import | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, Credit Card Credit, Time Activity, Customer, Vendor, Item, Account, Class, and Location CSV/XLSX with preview and selected submission. |
+| Export | Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Journal Entry, Deposit, Refund Receipt, Vendor Credit, Transfer, Expense, Credit Card Credit, and Time Activity CSV with transaction date filters. Customer, Vendor, Item, Account, Class, Location, Employee, and Term CSV with selected fields. |
 | Delete | Immediate and one-time scheduled bulk deletion for Invoice, Bill, Sales Receipt, Credit Memo, Estimate, Purchase Order, Payment, Bill Payment, Refund Receipt, Vendor Credit, and Transfer by QuickBooks ID, with preview, confirmation, and run history. |
 | Deactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk deactivation by QuickBooks ID, with preview, confirmation, and per-record results. |
 | Reactivate | Immediate and one-time scheduled Customer, Vendor, Item, and Account bulk reactivation by QuickBooks ID, with preview, confirmation, and run history. |
@@ -234,6 +234,22 @@ Operating Checking,Bank,Checking,00100,Operating cash account,true
 
 Account imports create top-level accounts. `Name` and `AccountType` are required. QuickBooks applies company-specific account type, subtype, and number rules at creation. Store XLSX account numbers as text to preserve leading zeros. Populated unsupported accounting fields block affected rows by default. Set `ignoreUnsupportedFields=true` to omit optional settings such as `Currency` and review the warnings. Hierarchy and opening balances still block affected rows.
 
+### Import QBO classes and locations
+
+Send multipart `realmId`, `file`, and optional `sheetName` to `POST /api/imports/classes/preview` or `POST /api/imports/locations/preview`.
+
+```csv
+Name,ParentId
+North Region,
+Service Desk,51
+```
+
+Leave `ParentId` blank for a top-level record. For a child, use the ID of an active parent of the same type in the destination company. Export `Class` or `Department` to look up those IDs. To create a new parent and its children, submit the parent first and use its returned ID in a second import.
+
+Keep `ParentId` formatted as text in Excel. When opening an export CSV in Excel, import the ID column as text to preserve all its digits.
+
+Send `realmId`, `previewVersion`, and the selected preview `refNumbers` to the matching `/{jobId}/submit` endpoint. A root reference is its name. A child reference is `ParentId:Name`. Use the returned job URL for status and the standard import results CSV. Download a Class or Location workbook from **Sample downloads** in Scalar.
+
 ### Import QBO sales receipts and credit memos
 
 Use `POST /api/imports/sales-receipts/preview` or `POST /api/imports/credit-memos/preview`. Send multipart form data with `realmId`, `region` (`US` or `NonUS`), and a CSV or XLSX `file`. Include `sheetName` for a workbook with multiple worksheets. Each upload supports up to 10 MB, 5,000 rows, and 500 documents.
@@ -275,7 +291,7 @@ Repeat `RefNumber` on each line. Preview lists the source rows and validation is
 
 ### Import recorded QBO payments and bill payments
 
-Use `POST /api/imports/payments/preview` for payments received against invoices or `POST /api/imports/bill-payments/preview` for bill payments already made by check. Send multipart `realmId`, `file`, and optional `sheetName`. Use a single-currency QuickBooks company. Each file accepts up to 100 rows and 10 MB. [Intuit Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Payment) · [Intuit Bill Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment)
+Use `POST /api/imports/payments/preview` for payments received against invoices or `POST /api/imports/bill-payments/preview` for recorded bill payments funded by check or credit card, including vendor-credit applications with either funding type. Send multipart `realmId`, `file`, and optional `sheetName`. Use a single-currency QuickBooks company. Each file accepts up to 100 rows and 10 MB. [Intuit Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/Payment) · [Intuit Bill Payment API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/billpayment)
 
 ```csv
 RefNumber,InvoiceId,CustomerId,AccountId,TxnDate,Amount,PrivateNote
@@ -288,14 +304,77 @@ RefNumber,BillId,VendorId,AccountId,TxnDate,Amount,PrivateNote
 CHK-204,3051,48,42,2026-12-14,80.00,Check already issued
 ```
 
-- Use QuickBooks IDs from the matching exports. For Payments, `AccountId` selects an active bank or Undeposited Funds account. For Bill Payments it selects an active bank account, and the importer uses the bill's A/P account.
-- For customer Payments, use one row per invoice allocation. Rows with the same case-insensitive `RefNumber` become one Payment. Enter the customer, receiving account, date, and optional note once, or repeat the same values. Preview shows each allocation, its open balance and source row, and the payment total in `amount`. A Bill Payment uses one row per reference and per bill.
+- Use QuickBooks IDs from the matching exports. For Payments, `AccountId` selects an active bank or Undeposited Funds account. For Bill Payments, optional `PayType` is `Check` (the default when blank or omitted) or `CreditCard`, ignoring case. `AccountId` must select an active bank account for `Check` or an active credit card account for `CreditCard`. Preview returns the effective `payType`, and the importer uses the bill's A/P account.
+- For customer Payments, use one row per invoice allocation. Rows with the same case-insensitive `RefNumber` become one Payment. Enter the customer, receiving account, date, and optional note once, or repeat the same values. Preview shows each allocation, its open balance and source row, and the payment total in `amount`. For Bill Payments, use one row per bill and repeat the case-insensitive `RefNumber` to create one payment across multiple bills. Enter `VendorId`, `AccountId`, `TxnDate`, optional `PrivateNote`, and optional `PayType` once per group or repeat matching values. Every bill in the group must share the vendor and A/P account. Each bill and each selected vendor credit may appear once per file.
 - Each invoice or bill can appear once per file. Allocate all or part of its open balance with a positive amount and up to two decimal places. Use `YYYY-MM-DD` or an XLSX date cell for `TxnDate`. Download the two-invoice XLSX example in Scalar under **Sample downloads**, or at `/api/samples/imports/Payment/any`.
-- QuickBooks duplicate checks use the customer's Payment references or the Bill Payment document number. This API also reserves each submitted reference for its company and payment type.
+- To apply an existing Vendor Credit with either `PayType=Check` or `PayType=CreditCard`, fill in both `VendorCreditId` and `CreditAmount`. Leave both blank for a payment without a credit. For example, use `Amount=100.00` and `CreditAmount=25.00` to apply 100.00 to the bill with a funded remainder of 75.00. Set both amounts equal for a credit-only application. Supply an active bank account for Check or an active credit card account for CreditCard, including when the credit covers the full bill amount. Preview shows the available credit, applied credit, and net `fundedAmount`; Check-credit rows also retain `checkAmount`. The credit must belong to the same vendor and A/P account as the bill, and each credit can appear once per file. Set `TxnDate` on or after the credit date.
+- QuickBooks must return the A/P account on both source transactions to verify a credit application. Under Scalar **Sample downloads**, choose **BillPaymentWithVendorCredit** for examples with and without a remaining check, or download `/api/samples/imports/BillPaymentWithVendorCredit/any`. Submit through **Bill Payment imports**. An uncertain Bill Payment write keeps all selected bills and credits reserved for reconciliation. If QuickBooks returns a payment ID, it appears in the results.
+- QuickBooks duplicate checks use the customer's Payment references or the Bill Payment document number. This API also reserves each submitted reference for its company and transaction entity (`Payment` or `BillPayment`). Check and CreditCard share the BillPayment reference namespace.
 - Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/payments/{jobId}/submit` or `POST /api/imports/bill-payments/{jobId}/submit`. Follow the returned job URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>`.
 - Submission reserves the target invoices while the payment is active. The worker rechecks every invoice and the receiving account before writing. Create a new preview if a balance or version changes. For `NeedsReview`, compare the reference and applications in QuickBooks before submitting another payment. When a worker is interrupted during a customer payment write, the affected invoices stay reserved for reconciliation.
 
-These endpoints enter accounting records for payments already made. Customer Payment requests explicitly disable processing. Bill Payments record a check without queuing it for printing.
+These endpoints enter accounting records for payments already made. Customer Payment requests explicitly disable processing. Check-funded Bill Payments are not queued for printing. Credit-card-funded Bill Payments use the credit card ledger account without charging a card or collecting card details. Credit card rows can include `VendorCreditId` and `CreditAmount` together to apply an existing credit. The card-funded remainder is `Amount` minus `CreditAmount`.
+
+For a credit-card-funded Bill Payment, upload this CSV to `POST /api/imports/bill-payments/preview` with `realmId`, `file`, and optional `sheetName` for XLSX:
+
+```csv
+RefNumber,BillId,VendorId,AccountId,TxnDate,Amount,PayType,PrivateNote
+CARD-BPAY-001,410,201,42,2026-01-15,100.00,CreditCard,Payment already made by credit card
+```
+
+Replace the bill, vendor, and active credit card account IDs with IDs from your company. In Scalar **Sample downloads**, use **BillPaymentCreditCard**, or download the [XLSX template](/api/samples/imports/BillPaymentCreditCard/any). Both CSV and XLSX follow the same validation rules. Review the returned `payType`, `accountId`, `amount`, `fundedAmount`, and `issues`, then use the returned `jobId` in `POST /api/imports/bill-payments/{jobId}/submit`:
+
+```json
+{
+  "realmId": "your-company-id",
+  "previewVersion": 1,
+  "refNumbers": ["CARD-BPAY-001"]
+}
+```
+
+Use the `previewVersion` returned by preview. Follow the accepted response's job URL and download `/api/imports/{jobId}/results.csv?realmId=<id>`. The worker rechecks the account type, company currency, and bill snapshot before writing. Check and credit card submissions share the same bill reservation. An uncertain QuickBooks result keeps the bill reserved and requires reconciliation.
+
+For a vendor-credit application with card funding, use the same preview and submit endpoints with these columns:
+
+```csv
+RefNumber,BillId,VendorId,AccountId,TxnDate,Amount,PayType,VendorCreditId,CreditAmount
+CARD-VC-001,410,201,42,2026-01-15,100.00,CreditCard,510,25.00
+CARD-VC-002,411,201,42,2026-01-15,50.00,CreditCard,511,50.00
+```
+
+The first row applies 100.00 to the bill using 25.00 of vendor credit and records a card-funded remainder of 75.00. The second applies 50.00 of credit with a zero remainder. Replace all IDs, and retain an active credit card account for both rows. Preview exposes `creditAmount`, `availableCredit`, and `fundedAmount`; it omits `checkAmount` for card rows. Download the [card-and-vendor-credit XLSX template](/api/samples/imports/BillPaymentCreditCardWithVendorCredit/any) under Scalar **Sample downloads**, then submit only the eligible references using the returned job ID and preview version.
+
+The bill and credit must have matching vendor and source A/P accounts, sufficient balances, and valid source versions; the credit date must not be after the payment date. Bill and credit reservations are shared across Check and CreditCard jobs. Every source is rechecked before writing and retained if the write is uncertain. Card confirmation stays strict even for zero-remainder applications: omitted card details, A/P account, reference, date, or mismatched bill/credit allocations produce `NeedsReview`. Reconcile the returned QuickBooks ID and linked transactions before retrying.
+
+#### Grouped customer Payments with Credit Memos
+
+Upload a CSV to `POST /api/imports/payments/preview`, or use the **PaymentWithCreditMemo** workbook in Scalar **Sample downloads**. The same columns work in XLSX. Replace the sample IDs and date with open invoices, available Credit Memos, and an active receiving account from your company.
+
+```csv
+RefNumber,InvoiceId,CustomerId,AccountId,TxnDate,Amount,CreditMemoId,CreditAmount
+PAY-PARTIAL,310,101,40,2026-01-15,60.00,610,15.00
+PAY-PARTIAL,311,,,,40.00,611,10.00
+PAY-CREDIT,312,101,,2026-01-15,20.00,612,20.00
+PAY-CREDIT,313,,,,30.00,613,30.00
+```
+
+Each reference is one Payment. `Amount` on each row is the amount applied to its invoice. Supply both credit columns to use an existing Credit Memo from the same customer, or leave both blank on an invoice paid entirely in cash. Each invoice and Credit Memo may appear once per file. The payment date must be on or after the dates of the selected Credit Memos. Leave `AccountId` blank for a credit-only group. Positive cash receipts require an active bank or Undeposited Funds account.
+
+Preview shows each invoice allocation, its Credit Memo and available credit, the group credit total, and `receivedAmount`. The example records 75.00 in cash for `PAY-PARTIAL` and 0.00 for `PAY-CREDIT`. Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/payments/{jobId}/submit`. If a write is uncertain, the result is `NeedsReview`. Reconcile it in QuickBooks. The invoice and Credit Memo reservations remain in place after a manual check.
+
+#### Grouped Check and CreditCard Bill Payments
+
+Upload this CSV to `POST /api/imports/bill-payments/preview`, or select **BillPaymentGrouped** under Scalar **Sample downloads** for the [XLSX template](/api/samples/imports/BillPaymentGrouped/any). Replace the sample IDs with open bills, available credits, and active funding accounts from your QuickBooks company.
+
+```csv
+RefNumber,BillId,VendorId,AccountId,TxnDate,Amount,PayType,VendorCreditId,CreditAmount
+GROUP-CHECK,410,201,40,2026-01-15,60.00,Check,510,15.00
+GROUP-CHECK,411,,,,40.00,,511,10.00
+GROUP-CARD,412,201,42,2026-01-15,80.00,CreditCard,512,20.00
+GROUP-CARD,413,,,,20.00,,,
+```
+
+Preview returns two payments. Each applies 100.00 to its bills. The Check funds 75.00 after credits and the CreditCard funds 80.00. For each group, `billAllocations` lists the bill IDs, applied amounts, open balances, source rows, and any credit allocations. An issue on any row blocks the whole reference. Submit eligible references once each using `POST /api/imports/bill-payments/{jobId}/submit` with `realmId`, `previewVersion`, and `refNumbers`. If the write is uncertain, the result is `NeedsReview` and every bill and credit in the group stays reserved.
 
 ### Import QBO journal entries and deposits
 
@@ -356,6 +435,20 @@ After preview, post `realmId`, `previewVersion`, and the selected `refNumbers` t
 Both import templates use `RefNumber`, `TxnDate` (YYYY-MM-DD or an XLSX date cell), `PaymentAccountId`, `ExpenseAccountId`, and positive `Amount` values. Rows sharing a reference form one transaction. Repeat or leave shared fields blank after the first row. Expenses also require `PaymentType` (`Cash`, `Check`, or `CreditCard`). Use a bank account for cash and checks, or a credit card account for card expenses and credits. `VendorId`, `Description`, and `PrivateNote` are optional.
 
 This import handles up to 100 account-based lines per file in a single-currency company. Use it for recorded amounts without separate tax codes. QuickBooks stores the import reference in the transaction's private note. Scalar's **Sample downloads** has XLSX templates at `/api/samples/imports/Expense/any` and `/api/samples/imports/CreditCardCredit/any` and CSV export examples at `/api/samples/exports/Expense` and `/api/samples/exports/CreditCardCredit`.
+
+### Import and export Time Activity
+
+Send multipart `realmId`, `file`, and optional `sheetName` to `POST /api/imports/time-activities/preview`. Use one row per non-billable activity.
+
+```csv
+RefNumber,NameOf,TxnDate,WorkerId,Hours,Minutes,Description
+TIME-001,Employee,2026-12-14,51,0,35,Site visit
+TIME-002,Vendor,2026-12-14,201,2,0,Consultation
+```
+
+Use the IDs from the Employee or Vendor export. Enter both duration fields as whole numbers and use minutes from 0 to 59. Use an ISO date or an XLSX date cell. Review row issues, then send `realmId`, `previewVersion`, and selected `refNumbers` to `POST /api/imports/time-activities/{jobId}/submit`. Follow the returned job URL for results. References stay in Transaction Pro and are reserved per QuickBooks company after a successful or uncertain write.
+
+For CSV exports, use `entity: "TimeActivity"` with the standard export endpoints. Send optional inclusive `from` and `to` dates to filter by `TxnDate`. Find the import workbook and CSV export example under **Sample downloads** in Scalar. [Intuit TimeActivity API](https://developer.intuit.com/app/developer/qbo/docs/api/accounting/all-entities/timeactivity)
 
 ### Bulk delete QBO transactions
 
@@ -614,7 +707,7 @@ For a Purchase Order mapping, use `PurchaseOrder` with `RefNumber`, `Vendor`, `T
 
 A file with any Estimate or Purchase Order preview error records `ValidationFailed` and creates no documents. Valid runs submit automatically at the scheduled time. See the [Estimate and Purchase Order import rules](#import-qbo-estimates-and-purchase-orders) for company settings and accepted fields.
 
-For a Payment schedule, send this mapping to `POST /api/mappings` and use the returned preset ID when creating the schedule. For Bill Payments, use `BillPayment` and map `BillId` and `VendorId` in place of `InvoiceId` and `CustomerId`. Both can map `PrivateNote` when present.
+For a Payment schedule, send this mapping to `POST /api/mappings` and use the returned preset ID when creating the schedule. For Bill Payments, use `BillPayment` and map `BillId` and `VendorId` in place of `InvoiceId` and `CustomerId`. Both can map `PrivateNote` when present. Customer Payment schedules can map `CreditMemoId` and `CreditAmount` together to apply an existing customer credit. Bill Payment schedules can also map optional `PayType` to select `Check` or `CreditCard`; omitting it keeps the Check default. Map `VendorCreditId` and `CreditAmount` together to apply an existing credit with either funding type.
 
 ```json
 {
@@ -679,7 +772,7 @@ $env:Qbo__TokenEncryptionKey = '<base64 of 32 random bytes>'
 dotnet run --project src/TransactionPro.Api --urls http://localhost:5000
 ```
 
-The application applies EF Core migrations on startup. Persist the token encryption key across restarts; changing it makes stored QBO tokens unreadable. Use HTTPS or a TLS terminating reverse proxy outside local development.
+The application applies EF Core migrations on startup. When upgrading to grouped Bill Payments, stop older API and worker instances before starting the new version so all instances use the same bill reservations. The migration carries forward active single-bill reservations and blocks downgrades while grouped reservations are outstanding. Use the same coordinated upgrade for customer Payment Credit Memo imports. The Credit Memo reservation migration blocks downgrades while its reservations are outstanding and expires unsubmitted Credit Memo payment previews during rollback. Persist the token encryption key across restarts; changing it makes stored QBO tokens unreadable. Use HTTPS or a TLS terminating reverse proxy outside local development.
 
 ## API workflow
 

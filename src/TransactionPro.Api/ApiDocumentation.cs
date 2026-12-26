@@ -17,7 +17,7 @@ public static class ApiDocumentation
                 BearerFormat = "opaque",
                 Description = "Access token returned by /api/auth/intuit/exchange or /api/auth/intuit/refresh"
             };
-            foreach (var form in new[] { "PreviewUploadForm", "BillUploadForm", "ContactUploadForm" })
+            foreach (var form in new[] { "PreviewUploadForm", "BillUploadForm", "ContactUploadForm", "PaymentUploadForm" })
             {
                 if (document.Components.Schemas?.TryGetValue(form, out var uploadSchema) == true &&
                     uploadSchema is OpenApiSchema upload && upload.Properties is not null)

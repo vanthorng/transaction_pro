@@ -63,6 +63,7 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
             "Expense" or "CreditCardCredit" => ReadAsync<Purchase>(context, "Purchase", TransactionDateFilter(from, to),
                 PurchaseRow, ct, purchase => IntuitQboGateway.IsPurchaseDirection(purchase, spec.Entity == "CreditCardCredit")),
             "Transfer" => ReadAsync<Transfer>(context, "Transfer", TransactionDateFilter(from, to), TransferRow, ct),
+            "TimeActivity" => ReadAsync<TimeActivity>(context, "TimeActivity", TransactionDateFilter(from, to), TimeActivityRow, ct),
             "Vendor" => ReadAsync<Vendor>(context, "Vendor", AllActiveStatuses, vendor => Row(
                 ("Id", vendor.Id), ("DisplayName", vendor.DisplayName), ("CompanyName", vendor.CompanyName),
                 ("PrimaryEmail", vendor.PrimaryEmailAddr?.Address), ("Active", vendor.Active.ToString())), ct),
@@ -153,6 +154,29 @@ public sealed class IntuitExportGateway(OAuthService oauth, ImportDbContext db) 
             ("PayeeId", purchase.EntityRef?.Value), ("PayeeType", purchase.EntityRef?.type),
             ("TotalAmt", purchase.TotalAmtSpecified ? Number(purchase.TotalAmt) : null), ("Currency", purchase.CurrencyRef?.Value),
             ("Credit", IntuitQboGateway.IsPurchaseDirection(purchase, true).ToString()), ("PrivateNote", purchase.PrivateNote));
+
+    internal static IReadOnlyDictionary<string, string> TimeActivityRow(TimeActivity activity)
+    {
+        var (hours, minutes) = TimeActivityDuration(activity);
+        return Row(("Id", activity.Id), ("TxnDate", activity.TxnDateSpecified ? Date(activity.TxnDate) : null),
+            ("NameOf", activity.NameOfSpecified ? activity.NameOf.ToString() : null),
+            ("WorkerId", IntuitQboGateway.TimeActivityWorkerId(activity)),
+            ("Hours", hours?.ToString(CultureInfo.InvariantCulture)), ("Minutes", minutes?.ToString(CultureInfo.InvariantCulture)),
+            ("Description", activity.Description), ("BillableStatus", activity.BillableStatusSpecified ? activity.BillableStatus.ToString() : null),
+            ("CustomerId", activity.CustomerRef?.Value), ("ItemId", activity.ItemRef?.Value));
+    }
+
+    private static (long? Hours, long? Minutes) TimeActivityDuration(TimeActivity activity)
+    {
+        if (activity.HoursSpecified || activity.MinutesSpecified)
+            return (activity.HoursSpecified ? activity.Hours : 0, activity.MinutesSpecified ? activity.Minutes : 0);
+        if (!activity.StartTimeSpecified || !activity.EndTimeSpecified) return (null, null);
+        var elapsed = activity.EndTime - activity.StartTime;
+        var breakMinutes = (activity.BreakHoursSpecified ? activity.BreakHours * 60L : 0) +
+            (activity.BreakMinutesSpecified ? activity.BreakMinutes : 0);
+        var workingMinutes = elapsed.Ticks / TimeSpan.TicksPerMinute - breakMinutes;
+        return workingMinutes >= 0 ? (workingMinutes / 60, workingMinutes % 60) : (null, null);
+    }
 
     internal static IReadOnlyDictionary<string, string> TransferRow(Transfer transfer) =>
         Row(("Id", transfer.Id), ("TxnDate", TransactionDate(transfer)), ("FromAccountId", transfer.FromAccountRef?.Value),

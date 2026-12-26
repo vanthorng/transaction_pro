@@ -20,7 +20,8 @@ public interface IImportStore
     Task<bool> TryRetryAsync(string operatorId, string realmId, Guid jobId, Guid attemptId, CancellationToken ct);
     Task<bool> ReconcileExpiredWorkingAsync(CancellationToken ct);
     Task<ClaimedInvoice?> ClaimNextAsync(CancellationToken ct);
-    Task<DateTimeOffset?> TryBeginCustomerPaymentWriteAsync(ClaimedInvoice claim, CancellationToken ct);
+    Task<DateTimeOffset?> TryBeginGuardedPaymentWriteAsync(ClaimedInvoice claim, CancellationToken ct);
+    Task<DateTimeOffset?> TryBeginReferenceWriteAsync(ClaimedInvoice claim, string referenceScope, CancellationToken ct);
     Task CompleteAttemptAsync(ClaimedInvoice claim, string state, string? qboId, string? errorCode, string? errorMessage, CancellationToken ct);
     Task<ImportStatus?> GetStatusAsync(string operatorId, string realmId, Guid jobId, CancellationToken ct);
     Task<IReadOnlyList<MappingPresetSnapshot>?> GetMappingsAsync(string operatorId, string realmId, CancellationToken ct);
@@ -35,7 +36,8 @@ public sealed record ClaimedInvoice(Guid AttemptId, Guid JobId, string RealmId, 
     PreparedInvoice? Invoice, PreparedBill? Bill = null, PreparedContact? Contact = null, ContactEntity? ContactType = null,
     PreparedCatalogEntry? CatalogEntry = null, CatalogEntity? CatalogType = null,
     PreparedSalesDocument? SalesDocument = null, SalesDocumentEntity? SalesDocumentType = null, PreparedBill? PurchaseOrder = null, PreparedPayment? Payment = null, PaymentImportEntity? PaymentType = null,
-    PreparedLedgerDocument? LedgerDocument = null, LedgerImportEntity? LedgerType = null, PreparedBill? VendorCredit = null);
+    PreparedLedgerDocument? LedgerDocument = null, LedgerImportEntity? LedgerType = null, PreparedBill? VendorCredit = null,
+    PreparedTimeActivity? TimeActivity = null, PreparedClassification? Classification = null, ClassificationEntity? ClassificationType = null);
 public sealed record AttemptStatus(string RefNumber, string State, string? QboId, string? ErrorCode, string? ErrorMessage);
 public sealed record ImportStatus(Guid Id, string Status, int PreviewVersion, string PayloadJson, IReadOnlyList<AttemptStatus> Attempts, string Entity = "Invoice");
 public sealed record MappingPresetSnapshot(Guid Id, string Name, string Region, string FieldsJson, string Entity = "Invoice");

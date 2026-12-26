@@ -58,7 +58,7 @@ public sealed class SampleApiTests
 
             var templates = samples.Where(sample => sample.Kind == "import").ToArray();
             var regionalRecords = new[] { "Invoice", "Bill", "SalesReceipt", "CreditMemo", "Estimate", "PurchaseOrder", "RefundReceipt", "VendorCredit" };
-            var commonRecords = new[] { "Payment", "BillPayment", "JournalEntry", "Deposit", "LinkedDeposit", "Transfer", "Expense", "CreditCardCredit", "Customer", "Vendor", "Item", "Account" };
+            var commonRecords = new[] { "Payment", "PaymentWithCreditMemo", "BillPayment", "BillPaymentWithVendorCredit", "BillPaymentCreditCard", "BillPaymentCreditCardWithVendorCredit", "BillPaymentGrouped", "JournalEntry", "Deposit", "LinkedDeposit", "Transfer", "Expense", "CreditCardCredit", "TimeActivity", "Customer", "Vendor", "Item", "Account", "Class", "Location" };
             var expectedTemplates = regionalRecords.SelectMany(entity => new[] { (entity, "us"), (entity, "non-us") })
                 .Concat(commonRecords.Select(entity => (entity, "any")));
             Assert.Equal(expectedTemplates.Order(), templates.Select(sample => (sample.Entity!, sample.Region!)).Order());
@@ -98,6 +98,64 @@ public sealed class SampleApiTests
                     var (supported, required) = PreviewLedgerImports.MappingSchema(Enum.Parse<LedgerImportEntity>(sample.Entity));
                     Assert.All(required, field => Assert.Contains(field, document.Headers));
                     Assert.All(document.Headers, field => Assert.Contains(field, supported));
+                }
+                if (sample.Entity is "PaymentWithCreditMemo")
+                {
+                    var groups = document.Rows.GroupBy(row => row.Get("RefNumber")).ToArray();
+                    Assert.Equal(2, groups.Length);
+                    Assert.All(groups, group => Assert.Equal(2, group.Select(row => row.Get("InvoiceId")).Distinct().Count()));
+                    Assert.Equal(new[] { "610", "611", "612", "613" }, document.Rows.Select(row => row.Get("CreditMemoId")));
+                    Assert.Empty(groups[1].First().Get("AccountId"));
+                    var mapping = JsonSerializer.Serialize(document.Headers.ToDictionary(header => header));
+                    Assert.Equal(4, ImportScheduleMapping.Apply("Payment", document, mapping).Rows.Count);
+                }
+                if (sample.Entity is "BillPaymentGrouped")
+                {
+                    var groups = document.Rows.GroupBy(row => row.Get("RefNumber")).ToArray();
+                    Assert.Equal(new[] { "Check", "CreditCard" }, groups.Select(group => group.First().Get("PayType")));
+                    Assert.All(groups, group => Assert.Equal(2, group.Select(row => row.Get("BillId")).Distinct().Count()));
+                    Assert.All(groups, group => Assert.Contains(group, row => row.Get("VendorCreditId").Length > 0));
+                    var mapping = JsonSerializer.Serialize(document.Headers.ToDictionary(header => header));
+                    Assert.Equal(4, ImportScheduleMapping.Apply("BillPayment", document, mapping).Rows.Count);
+                }
+                if (sample.Entity is "BillPaymentCreditCard")
+                {
+                    Assert.Equal("CreditCard", Assert.Single(document.Rows).Get("PayType"));
+                    Assert.Equal("42", document.Rows[0].Get("AccountId"));
+                    var mapping = JsonSerializer.Serialize(document.Headers.ToDictionary(header => header));
+                    Assert.Single(ImportScheduleMapping.Apply("BillPayment", document, mapping).Rows);
+                    Assert.Contains("credit card", sample.Guidance, StringComparison.OrdinalIgnoreCase);
+                }
+                if (sample.Entity is "BillPaymentCreditCardWithVendorCredit")
+                {
+                    Assert.Equal(new[] { "25.00", "50.00" }, document.Rows.Select(x => x.Get("CreditAmount")));
+                    Assert.Equal(new[] { "100.00", "50.00" }, document.Rows.Select(x => x.Get("Amount")));
+                    Assert.All(document.Rows, row => Assert.Equal("CreditCard", row.Get("PayType")));
+                    Assert.Equal(2, document.Rows.Select(x => x.Get("BillId")).Distinct().Count());
+                    Assert.Equal(2, document.Rows.Select(x => x.Get("VendorCreditId")).Distinct().Count());
+                    var mapping = JsonSerializer.Serialize(document.Headers.ToDictionary(header => header));
+                    Assert.Equal(2, ImportScheduleMapping.Apply("BillPayment", document, mapping).Rows.Count);
+                    Assert.Contains("fundedAmount", sample.Guidance);
+                }
+                if (sample.Entity is "BillPaymentWithVendorCredit")
+                {
+                    Assert.Equal(new[] { "25.00", "50.00" }, document.Rows.Select(row => row.Get("CreditAmount")));
+                    Assert.Equal(new[] { "510", "511" }, document.Rows.Select(row => row.Get("VendorCreditId")));
+                }
+                if (sample.Entity is "TimeActivity")
+                {
+                    Assert.Contains("TxnDate", document.Headers);
+                    Assert.Equal(new[] { "Employee", "Vendor" }, document.Rows.Select(row => row.Get("NameOf")));
+                    Assert.Equal(new[] { "35", "0" }, document.Rows.Select(row => row.Get("Minutes")));
+                }
+                if (sample.Entity is "Class" or "Location")
+                {
+                    Assert.Equal(new[] { "Name", "ParentId" }, document.Headers);
+                    Assert.Equal(new[] { "", "51" }, document.Rows.Select(row => row.Get("ParentId")));
+                    using var workbookBytes = new MemoryStream(await response.Content.ReadAsByteArrayAsync());
+                    using var classificationWorkbook = new ClosedXML.Excel.XLWorkbook(workbookBytes);
+                    var format = classificationWorkbook.Worksheet(1).Cell(3, 2).Style.NumberFormat;
+                    Assert.True(format.Format == "@" || format.NumberFormatId == 49);
                 }
                 if (sample.Entity is "Payment")
                 {
@@ -175,5 +233,5 @@ public sealed class SampleApiTests
     private static string? AttachmentName(HttpResponseMessage response) =>
         response.Content.Headers.ContentDisposition?.FileNameStar ?? response.Content.Headers.ContentDisposition?.FileName?.Trim('"');
 
-    private sealed record Sample(string Kind, string? Entity, string? Region, string FileName, bool Available, string DownloadPath);
+    private sealed record Sample(string Kind, string? Entity, string? Region, string FileName, bool Available, string DownloadPath, string Guidance);
 }

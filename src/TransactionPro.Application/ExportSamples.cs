@@ -34,6 +34,12 @@ public static class ExportSamples
             ["PayeeType"] = "Vendor",
             ["Credit"] = (spec.Entity == "CreditCardCredit").ToString(),
             ["PrivateNote"] = "Example purchase",
+            ["NameOf"] = "Employee",
+            ["WorkerId"] = "51",
+            ["Hours"] = "0",
+            ["Minutes"] = "35",
+            ["Description"] = "Site visit",
+            ["BillableStatus"] = "NotBillable",
             ["DisplayName"] = spec.Entity switch
             {
                 "Vendor" => "Example Vendor",

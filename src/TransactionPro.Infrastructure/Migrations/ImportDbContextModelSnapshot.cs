@@ -253,6 +253,42 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.ToTable("AuditEvents");
                 });
 
+            modelBuilder.Entity("TransactionPro.Infrastructure.BillPaymentBillReservation", b =>
+                {
+                    b.Property<string>("RealmId")
+                        .HasColumnType("text");
+
+                    b.Property<string>("BillId")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("AttemptId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("RealmId", "BillId");
+
+                    b.HasIndex("AttemptId");
+
+                    b.ToTable("BillPaymentBillReservations");
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.BillPaymentCreditReservation", b =>
+                {
+                    b.Property<string>("RealmId")
+                        .HasColumnType("text");
+
+                    b.Property<string>("VendorCreditId")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("AttemptId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("RealmId", "VendorCreditId");
+
+                    b.HasIndex("AttemptId");
+
+                    b.ToTable("BillPaymentCreditReservations");
+                });
+
             modelBuilder.Entity("TransactionPro.Infrastructure.BulkActionJob", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1019,6 +1055,24 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.ToTable("OrganizationSubscriptions");
                 });
 
+            modelBuilder.Entity("TransactionPro.Infrastructure.PaymentCreditMemoReservation", b =>
+                {
+                    b.Property<string>("RealmId")
+                        .HasColumnType("text");
+
+                    b.Property<string>("CreditMemoId")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("AttemptId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("RealmId", "CreditMemoId");
+
+                    b.HasIndex("AttemptId");
+
+                    b.ToTable("PaymentCreditMemoReservations");
+                });
+
             modelBuilder.Entity("TransactionPro.Infrastructure.PaymentInvoiceReservation", b =>
                 {
                     b.Property<string>("RealmId")
@@ -1153,6 +1207,24 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.HasOne("TransactionPro.Infrastructure.Organization", null)
                         .WithMany()
                         .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.BillPaymentBillReservation", b =>
+                {
+                    b.HasOne("TransactionPro.Infrastructure.InvoiceAttempt", null)
+                        .WithMany()
+                        .HasForeignKey("AttemptId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.BillPaymentCreditReservation", b =>
+                {
+                    b.HasOne("TransactionPro.Infrastructure.InvoiceAttempt", null)
+                        .WithMany()
+                        .HasForeignKey("AttemptId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
@@ -1323,6 +1395,15 @@ namespace TransactionPro.Infrastructure.Migrations
                     b.HasOne("TransactionPro.Infrastructure.Organization", null)
                         .WithMany()
                         .HasForeignKey("OrganizationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TransactionPro.Infrastructure.PaymentCreditMemoReservation", b =>
+                {
+                    b.HasOne("TransactionPro.Infrastructure.InvoiceAttempt", null)
+                        .WithMany()
+                        .HasForeignKey("AttemptId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
