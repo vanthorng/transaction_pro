@@ -132,46 +132,47 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
             return bill.PayTypeSpecified && bill.PayType == BillPaymentTypeEnum.CreditCard &&
                 bill.AnyIntuitObject is BillPaymentCreditCard card && card.CCAccountRef?.Value == payment.AccountId &&
                 bill.TotalAmtSpecified && bill.TotalAmt == payment.GetFundedAmount() && bill.VendorRef?.Value == payment.PayeeId &&
-                bill.APAccountRef?.Value == payment.Target?.PayableAccountId &&
+                bill.APAccountRef?.Value == payment.GetPayableAccountId() &&
                 string.Equals(bill.DocNumber, payment.RefNumber, StringComparison.OrdinalIgnoreCase) &&
                 bill.TxnDateSpecified && DateOnly.FromDateTime(bill.TxnDate) == payment.Date;
 
-        var creditOnly = payment.Credit is not null && payment.GetFundedAmount() == 0m;
+        var hasCredit = payment.HasVendorCredits();
+        var creditOnly = hasCredit && payment.GetFundedAmount() == 0m;
+        var requireCheckDetails = hasCredit || payment.GetAllocations().Count > 1;
         var bankId = (bill.AnyIntuitObject as BillPaymentCheck)?.BankAccountRef?.Value;
         // Exact linked sources can confirm A/P when QuickBooks omits the optional response field.
         // A zero-dollar application can also omit the bank account and document number.
         return bill.TotalAmtSpecified && bill.TotalAmt == payment.GetFundedAmount() &&
             bill.VendorRef?.Value == payment.PayeeId &&
-            (bill.APAccountRef?.Value == payment.Target?.PayableAccountId || (payment.Credit is not null && bill.APAccountRef is null)) &&
+            (bill.APAccountRef?.Value == payment.GetPayableAccountId() || (hasCredit && bill.APAccountRef is null)) &&
             (bankId == payment.AccountId ||
                 (creditOnly && bankId is null && bill.AnyIntuitObject is null or BillPaymentCheck)) &&
             (string.Equals(bill.DocNumber, payment.RefNumber, StringComparison.OrdinalIgnoreCase) ||
                 (creditOnly && string.IsNullOrEmpty(bill.DocNumber))) &&
-            (payment.Credit is null || (bill.PayTypeSpecified && bill.PayType == BillPaymentTypeEnum.Check &&
+            (!requireCheckDetails || (bill.PayTypeSpecified && bill.PayType == BillPaymentTypeEnum.Check &&
                 bill.TxnDateSpecified && DateOnly.FromDateTime(bill.TxnDate) == payment.Date));
     }
 
     internal static bool MatchesPaymentAllocations(Line[]? lines, PaymentImportEntity entity, PreparedPayment payment)
     {
         var allocations = payment.GetAllocations();
-        if (lines is null || lines.Length != allocations.Count + (payment.Credit is null ? 0 : 1)) return false;
+        var credits = payment.GetCredits().ToDictionary(credit => credit.Id, credit => credit.Amount);
+        if (lines is null || lines.Length != allocations.Count + credits.Count) return false;
 
         var expectedType = entity == PaymentImportEntity.Payment ? "Invoice" : "Bill";
         var expected = allocations.ToDictionary(line => line.DocumentId, line => line.Amount);
-        var credit = payment.Credit;
         foreach (var line in lines)
         {
             if (!line.AmountSpecified || line.LinkedTxn is not [{ TxnId: { } id, TxnType: var type }]) return false;
-            if (credit is not null && string.Equals(type, "VendorCredit", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(type, "VendorCredit", StringComparison.OrdinalIgnoreCase))
             {
-                if (id != credit.Id || line.Amount != credit.Amount) return false;
-                credit = null;
+                if (!credits.Remove(id, out var creditAmount) || line.Amount != creditAmount) return false;
             }
             else if (!string.Equals(type, expectedType, StringComparison.OrdinalIgnoreCase) ||
                 !expected.Remove(id, out var amount) || line.Amount != amount)
                 return false;
         }
-        return expected.Count == 0 && credit is null;
+        return expected.Count == 0 && credits.Count == 0;
     }
 
     internal static Transaction BuildRecordedPayment(PaymentImportEntity entity, PreparedPayment payment)
@@ -192,7 +193,7 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
             {
                 DocNumber = payment.RefNumber,
                 VendorRef = new ReferenceType { Value = payment.PayeeId },
-                APAccountRef = new ReferenceType { Value = payment.Target!.PayableAccountId },
+                APAccountRef = new ReferenceType { Value = payment.GetPayableAccountId() },
                 PayType = payment.PayType == BillPaymentPayType.CreditCard ? BillPaymentTypeEnum.CreditCard : BillPaymentTypeEnum.Check,
                 PayTypeSpecified = true,
                 AnyIntuitObject = payment.PayType == BillPaymentPayType.CreditCard
@@ -213,13 +214,11 @@ public sealed partial class IntuitQboGateway : IPaymentImportGateway
         {
             Amount = line.Amount, AmountSpecified = true,
             LinkedTxn = [new LinkedTxn { TxnId = line.DocumentId, TxnType = receipt ? "Invoice" : "Bill" }]
-        }).ToArray();
-        if (!receipt && payment.Credit is { } credit)
-            request.Line = [.. request.Line, new Line
-            {
-                Amount = credit.Amount, AmountSpecified = true,
-                LinkedTxn = [new LinkedTxn { TxnId = credit.Id, TxnType = "VendorCredit" }]
-            }];
+        }).Concat(payment.GetCredits().Select(credit => new Line
+        {
+            Amount = credit.Amount, AmountSpecified = true,
+            LinkedTxn = [new LinkedTxn { TxnId = credit.Id, TxnType = "VendorCredit" }]
+        })).ToArray();
         return request;
     }
 }

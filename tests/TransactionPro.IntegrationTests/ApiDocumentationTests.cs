@@ -42,6 +42,7 @@ public sealed class ApiDocumentationTests
         Assert.Contains("PayType", billPreview.GetProperty("description").GetString());
         Assert.Contains("fundedAmount", billPreview.GetProperty("description").GetString());
         Assert.Contains("BillPaymentCreditCardWithVendorCredit", billPreview.GetProperty("description").GetString());
+        Assert.Contains("BillPaymentGrouped", billPreview.GetProperty("description").GetString());
         Assert.DoesNotContain("Check only", billPreview.GetProperty("description").GetString());
         var paymentUpload = document.RootElement.GetProperty("components").GetProperty("schemas").GetProperty("PaymentUploadForm");
         Assert.Equal("binary", paymentUpload.GetProperty("properties").GetProperty("file").GetProperty("format").GetString());
@@ -51,6 +52,7 @@ public sealed class ApiDocumentationTests
         var previewRow = document.RootElement.GetProperty("components").GetProperty("schemas").GetProperty("PaymentPreviewRow");
         Assert.True(previewRow.GetProperty("properties").TryGetProperty("payType", out _));
         Assert.True(previewRow.GetProperty("properties").TryGetProperty("fundedAmount", out _));
+        Assert.True(previewRow.GetProperty("properties").TryGetProperty("billAllocations", out _));
         Assert.False(paths.TryGetProperty("/api/auth/register", out _));
         foreach (var path in new[] { "/api/auth/intuit/start", "/api/auth/intuit/callback", "/api/auth/intuit/exchange", "/api/auth/intuit/refresh",
             "/api/plans", "/api/subscriptions", "/api/subscriptions/trial", "/api/subscriptions/selection", "/api/entitlements" })

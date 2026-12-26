@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ClosedXML.Excel;
+using Intuit.Ipp.Utility;
 using TransactionPro.Application;
 using TransactionPro.Infrastructure;
 
@@ -9,6 +10,75 @@ namespace TransactionPro.UnitTests;
 
 public sealed class CreditCardBillPaymentTests
 {
+    [Theory]
+    [InlineData(false, "Check", "8", false)]
+    [InlineData(true, "CreditCard", "9", false)]
+    [InlineData(false, "Check", "8", true)]
+    [InlineData(true, "CreditCard", "9", true)]
+    public async Task GroupedBillPaymentAppliesDistinctBillsAndCredits(bool workbook, string payType, string account, bool creditOnly)
+    {
+        var store = new CaptureStore();
+        var expectedFunding = creditOnly ? 0m : 75m;
+        string[][] rows = [
+            ["RefNumber", "BillId", "VendorId", "AccountId", "TxnDate", "Amount", "PayType", "VendorCreditId", "CreditAmount"],
+            ["GROUP", "11", "5", account, "2026-12-12", "60", payType, "71", creditOnly ? "60" : "15"],
+            ["group", "12", "", "", "", "40", payType.ToLowerInvariant(), "72", creditOnly ? "40" : "10"]];
+        using var file = Upload(rows, workbook);
+        var result = await new PreviewPaymentImports(new TabularReader(), new Accounts(), store)
+            .ExecuteAsync("operator", "realm", PaymentImportEntity.BillPayment,
+                workbook ? "bills.xlsx" : "bills.csv", file, null, default);
+
+        var group = Assert.Single(result.Documents);
+        Assert.Empty(group.Issues);
+        Assert.Equal(new[] { 2, 3 }, group.SourceRows);
+        Assert.Equal(100m, group.Amount);
+        Assert.Equal(creditOnly ? 100m : 25m, group.CreditAmount);
+        Assert.Equal(expectedFunding, group.FundedAmount);
+        Assert.Equal(payType, group.PayType);
+        Assert.Equal(payType == "Check" ? expectedFunding : (decimal?)null, group.CheckAmount);
+        var payment = JsonSerializer.Deserialize<PreparedPayment>(JsonSerializer.Serialize(Assert.Single(store.Payments)))!;
+        var request = Assert.IsType<Intuit.Ipp.Data.BillPayment>(
+            IntuitQboGateway.BuildRecordedPayment(PaymentImportEntity.BillPayment, payment));
+        using var json = JsonDocument.Parse(new JsonObjectSerializer().Serialize(request));
+        var body = json.RootElement;
+        var check = payType == "Check";
+        Assert.Equal(expectedFunding, body.GetProperty("TotalAmt").GetDecimal());
+        Assert.Equal(payType, body.GetProperty("PayType").GetString());
+        Assert.Equal("20", body.GetProperty("APAccountRef").GetProperty("value").GetString());
+        Assert.Equal(account, body.GetProperty(check ? "CheckPayment" : "CreditCardPayment")
+            .GetProperty(check ? "BankAccountRef" : "CCAccountRef").GetProperty("value").GetString());
+        (string? Type, string? Id, decimal Amount)[] expectedLinks =
+            [("Bill", "11", 60m), ("Bill", "12", 40m), ("VendorCredit", "71", creditOnly ? 60m : 15m),
+                ("VendorCredit", "72", creditOnly ? 40m : 10m)];
+        Assert.Equal(expectedLinks, body.GetProperty("Line").EnumerateArray().Select(line =>
+            {
+                var link = Assert.Single(line.GetProperty("LinkedTxn").EnumerateArray());
+                return (link.GetProperty("TxnType").GetString(), link.GetProperty("TxnId").GetString(),
+                    line.GetProperty("Amount").GetDecimal());
+            }));
+        Assert.True(IntuitQboGateway.MatchesBillPayment(request, payment));
+        Assert.True(IntuitQboGateway.MatchesPaymentAllocations(request.Line.Reverse().ToArray(), PaymentImportEntity.BillPayment, payment));
+        request.Line[3].Amount = 9m;
+        Assert.False(IntuitQboGateway.MatchesPaymentAllocations(request.Line, PaymentImportEntity.BillPayment, payment));
+    }
+
+    [Theory]
+    [InlineData("9", "Check", "12", "72", "CONFLICTING_HEADER")]
+    [InlineData("", "CreditCard", "12", "72", "CONFLICTING_HEADER")]
+    [InlineData("", "", "14", "72", "AP_ACCOUNT_MISMATCH")]
+    [InlineData("", "", "11", "72", "DUPLICATE_TARGET")]
+    [InlineData("", "", "12", "71", "DUPLICATE_VENDOR_CREDIT")]
+    public async Task InvalidContinuationBlocksTheWholeBillPayment(string account, string type, string bill, string credit, string issue)
+    {
+        using var file = Upload([
+            ["RefNumber", "BillId", "VendorId", "AccountId", "TxnDate", "Amount", "PayType", "VendorCreditId", "CreditAmount"],
+            ["GROUP", "11", "5", "8", "2026-12-12", "60", "Check", "71", "15"],
+            ["group", bill, "", account, "", "40", type, credit, "10"]], false);
+        var result = await new PreviewPaymentImports(new TabularReader(), new Accounts { DifferentPayableBillId = "14" }, new CaptureStore())
+            .ExecuteAsync("operator", "realm", PaymentImportEntity.BillPayment, "bills.csv", file, null, default);
+        Assert.Contains(Assert.Single(result.Documents).Issues, x => x.Code == issue && x.Rows.Contains(3));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -217,9 +287,10 @@ public sealed class CreditCardBillPaymentTests
         public PaymentTarget? Bill { get; init; } = new("5", "0", 100, "20");
         public VendorCreditTarget? Credit { get; init; } = new("5", "0", 100, "20", new(2026, 12, 1));
         public bool SingleCurrency { get; init; } = true;
+        public string? DifferentPayableBillId { get; init; }
         public Task<bool> IsSingleCurrencyAsync(string realmId, CancellationToken ct) => Task.FromResult(SingleCurrency);
         public Task<PaymentTarget?> ReadPaymentTargetAsync(string realmId, PaymentImportEntity entity, string id,
-            bool requireSourcePayableAccount, CancellationToken ct) => Task.FromResult(Bill);
+            bool requireSourcePayableAccount, CancellationToken ct) => Task.FromResult(id == DifferentPayableBillId && Bill is not null ? Bill with { PayableAccountId = "21" } : Bill);
         public Task<VendorCreditTarget?> ReadVendorCreditTargetAsync(string realmId, string id, CancellationToken ct) =>
             Task.FromResult(Credit);
         public Task<bool> IsPaymentAccountEligibleAsync(string realmId, PaymentImportEntity entity, string id, BillPaymentPayType payType, CancellationToken ct) => Task.FromResult(id == (payType == BillPaymentPayType.CreditCard ? "9" : "8"));

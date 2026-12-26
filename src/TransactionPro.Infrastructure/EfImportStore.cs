@@ -134,7 +134,9 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             var attempts = refs.Select(r => new InvoiceAttempt
             {
                 JobId = jobId, RealmId = realmId, RefNumber = r, ReferenceScope = scopes?[r] ?? defaultScope,
-                SecondaryKey = job.Entity == "BillPayment" ? payments![r].DocumentId : accountNumbers?.GetValueOrDefault(r),
+                SecondaryKey = job.Entity == "BillPayment"
+                    ? (payments![r].DocumentId is { Length: > 0 } billId ? billId : null)
+                    : accountNumbers?.GetValueOrDefault(r),
                 State = job.Entity switch
                 {
                     "SalesReceipt" or "CreditMemo" or "RefundReceipt" => PendingSales,
@@ -153,11 +155,18 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                         RealmId = realmId, InvoiceId = line.DocumentId, AttemptId = attempt.Id
                     })));
             if (job.Entity == "BillPayment")
-                db.BillPaymentCreditReservations.AddRange(attempts.Where(attempt => payments![attempt.RefNumber].Credit is not null)
-                    .Select(attempt => new BillPaymentCreditReservation
+            {
+                db.BillPaymentBillReservations.AddRange(attempts.SelectMany(attempt => payments![attempt.RefNumber].GetAllocations()
+                    .Select(line => new BillPaymentBillReservation
                     {
-                        RealmId = realmId, VendorCreditId = payments![attempt.RefNumber].Credit!.Id, AttemptId = attempt.Id
-                    }));
+                        RealmId = realmId, BillId = line.DocumentId, AttemptId = attempt.Id
+                    })));
+                db.BillPaymentCreditReservations.AddRange(attempts.SelectMany(attempt => payments![attempt.RefNumber].GetCredits()
+                    .Select(credit => new BillPaymentCreditReservation
+                    {
+                        RealmId = realmId, VendorCreditId = credit.Id, AttemptId = attempt.Id
+                    })));
+            }
             if (job.Entity == "Deposit")
             {
                 var deposits = (JsonSerializer.Deserialize<PreparedLedgerDocument[]>(job.PayloadJson) ?? [])
@@ -174,6 +183,8 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
             {
                 await transaction.RollbackAsync(ct);
+                if (ex.InnerException is PostgresException { ConstraintName: "PK_BillPaymentBillReservations" })
+                    throw new InvalidOperationException("A bill is already reserved by a Bill Payment import in this QBO company", ex);
                 if (ex.InnerException is PostgresException { ConstraintName: "PK_BillPaymentCreditReservations" })
                     throw new InvalidOperationException("The Vendor Credit is already reserved by a Bill Payment import in this QBO company", ex);
                 if (ex.InnerException is PostgresException { ConstraintName: "PK_PaymentInvoiceReservations" })
@@ -246,7 +257,7 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
             if (expired.ReferenceScope == "Payment" && expired.State == WorkingPayment)
                 await db.PaymentInvoiceReservations.Where(x => x.AttemptId == expired.Id).ExecuteDeleteAsync(ct);
             if (expired.ReferenceScope == "BillPayment" && expired.State == WorkingPayment)
-                await db.BillPaymentCreditReservations.Where(x => x.AttemptId == expired.Id).ExecuteDeleteAsync(ct);
+                await ReleaseBillPaymentSourcesAsync(expired.Id, ct);
             await CompleteJobIfFinishedAsync(expired.JobId, ct);
         }
         await transaction.CommitAsync(ct);
@@ -396,11 +407,18 @@ public sealed class EfImportStore(ImportDbContext db) : IImportStore, IBillPrevi
                 await db.DepositSourceReservations.Where(x => x.AttemptId == claim.AttemptId).ExecuteDeleteAsync(ct);
             if (state == "Failed" || claim.PaymentType == PaymentImportEntity.Payment)
                 await db.PaymentInvoiceReservations.Where(x => x.AttemptId == claim.AttemptId).ExecuteDeleteAsync(ct);
-            if (state == "Failed" || (state == "Succeeded" && claim.Payment?.Credit is not null))
-                await db.BillPaymentCreditReservations.Where(x => x.AttemptId == claim.AttemptId).ExecuteDeleteAsync(ct);
+            if (state == "Failed" ||
+                (claim.PaymentType == PaymentImportEntity.BillPayment && (state == "Succeeded" || errorCode == "DUPLICATE_PAYMENT")))
+                await ReleaseBillPaymentSourcesAsync(claim.AttemptId, ct);
             await CompleteJobIfFinishedAsync(claim.JobId, ct);
         }
         await transaction.CommitAsync(ct);
+    }
+
+    private async Task ReleaseBillPaymentSourcesAsync(Guid attemptId, CancellationToken ct)
+    {
+        await db.BillPaymentBillReservations.Where(x => x.AttemptId == attemptId).ExecuteDeleteAsync(ct);
+        await db.BillPaymentCreditReservations.Where(x => x.AttemptId == attemptId).ExecuteDeleteAsync(ct);
     }
 
     private async Task LockJobAsync(Guid jobId, CancellationToken ct) =>

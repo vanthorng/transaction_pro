@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Testcontainers.PostgreSql;
 using TransactionPro.Infrastructure;
 using TransactionPro.Application;
@@ -11,6 +13,62 @@ namespace TransactionPro.IntegrationTests;
 
 public class PersistenceTests
 {
+    [Fact]
+    public async Task GroupedBillPaymentMigrationPreservesLegacyBillReservations()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var db = new ImportDbContext(options);
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync("20261219050320_BillPaymentCreditReservations");
+        var job = new ImportJob { RealmId = "realm", OperatorId = "admin", Entity = "BillPayment" };
+        db.ImportJobs.Add(job);
+        var uncertain = new InvoiceAttempt
+        {
+            JobId = job.Id, RealmId = "realm", RefNumber = "UNCERTAIN", ReferenceScope = "BillPayment",
+            SecondaryKey = "42", State = "NeedsReview"
+        };
+        db.InvoiceAttempts.AddRange(uncertain, new InvoiceAttempt
+        {
+            JobId = job.Id, RealmId = "realm", RefNumber = "REJECTED", ReferenceScope = "BillPayment",
+            SecondaryKey = "43", State = "Failed"
+        });
+        await db.SaveChangesAsync();
+
+        await migrator.MigrateAsync();
+
+        var reservation = await db.BillPaymentBillReservations.AsNoTracking().SingleAsync();
+        Assert.Equal(("realm", "42", uncertain.Id), (reservation.RealmId, reservation.BillId, reservation.AttemptId));
+    }
+
+    [Fact]
+    public async Task GroupedBillPaymentMigrationCannotDropOutstandingGroupedReservations()
+    {
+        await using var postgres = new PostgreSqlBuilder("postgres:16-alpine").Build();
+        await postgres.StartAsync();
+        var options = new DbContextOptionsBuilder<ImportDbContext>().UseNpgsql(postgres.GetConnectionString()).Options;
+        await using var db = new ImportDbContext(options);
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync();
+        var job = new ImportJob { RealmId = "realm", OperatorId = "admin", Entity = "BillPayment" };
+        var attempt = new InvoiceAttempt
+        {
+            JobId = job.Id, RealmId = "realm", RefNumber = "GROUPED", ReferenceScope = "BillPayment", State = "NeedsReview"
+        };
+        db.ImportJobs.Add(job);
+        db.InvoiceAttempts.Add(attempt);
+        db.BillPaymentBillReservations.AddRange(
+            new BillPaymentBillReservation { RealmId = "realm", BillId = "42", AttemptId = attempt.Id },
+            new BillPaymentBillReservation { RealmId = "realm", BillId = "43", AttemptId = attempt.Id });
+        await db.SaveChangesAsync();
+
+        var error = await Assert.ThrowsAsync<Npgsql.PostgresException>(
+            () => migrator.MigrateAsync("20261219050320_BillPaymentCreditReservations"));
+        Assert.Contains("outstanding grouped Bill Payments", error.MessageText);
+        Assert.Equal(2, await db.BillPaymentBillReservations.CountAsync());
+    }
+
     [Fact]
     public async Task SameDocumentNumberCanExistInSeparateRealmsButNotTwiceInOneJob()
     {

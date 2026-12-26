@@ -305,10 +305,10 @@ CHK-204,3051,48,42,2026-12-14,80.00,Check already issued
 ```
 
 - Use QuickBooks IDs from the matching exports. For Payments, `AccountId` selects an active bank or Undeposited Funds account. For Bill Payments, optional `PayType` is `Check` (the default when blank or omitted) or `CreditCard`, ignoring case. `AccountId` must select an active bank account for `Check` or an active credit card account for `CreditCard`. Preview returns the effective `payType`, and the importer uses the bill's A/P account.
-- For customer Payments, use one row per invoice allocation. Rows with the same case-insensitive `RefNumber` become one Payment. Enter the customer, receiving account, date, and optional note once, or repeat the same values. Preview shows each allocation, its open balance and source row, and the payment total in `amount`. A Bill Payment uses one row per reference and per bill.
+- For customer Payments, use one row per invoice allocation. Rows with the same case-insensitive `RefNumber` become one Payment. Enter the customer, receiving account, date, and optional note once, or repeat the same values. Preview shows each allocation, its open balance and source row, and the payment total in `amount`. For Bill Payments, use one row per bill and repeat the case-insensitive `RefNumber` to create one payment across multiple bills. Enter `VendorId`, `AccountId`, `TxnDate`, optional `PrivateNote`, and optional `PayType` once per group or repeat matching values. Every bill in the group must share the vendor and A/P account. Each bill and each selected vendor credit may appear once per file.
 - Each invoice or bill can appear once per file. Allocate all or part of its open balance with a positive amount and up to two decimal places. Use `YYYY-MM-DD` or an XLSX date cell for `TxnDate`. Download the two-invoice XLSX example in Scalar under **Sample downloads**, or at `/api/samples/imports/Payment/any`.
 - To apply an existing Vendor Credit with either `PayType=Check` or `PayType=CreditCard`, fill in both `VendorCreditId` and `CreditAmount`. Leave both blank for a payment without a credit. For example, use `Amount=100.00` and `CreditAmount=25.00` to apply 100.00 to the bill with a funded remainder of 75.00. Set both amounts equal for a credit-only application. Supply an active bank account for Check or an active credit card account for CreditCard, including when the credit covers the full bill amount. Preview shows the available credit, applied credit, and net `fundedAmount`; Check-credit rows also retain `checkAmount`. The credit must belong to the same vendor and A/P account as the bill, and each credit can appear once per file. Set `TxnDate` on or after the credit date.
-- QuickBooks must return the A/P account on both source transactions to verify a credit application. Under Scalar **Sample downloads**, choose **BillPaymentWithVendorCredit** for examples with and without a remaining check, or download `/api/samples/imports/BillPaymentWithVendorCredit/any`. Submit through **Bill Payment imports**. An uncertain Bill Payment write keeps the bill reserved for reconciliation, along with any selected credit. If QuickBooks returns a payment ID, it appears in the results.
+- QuickBooks must return the A/P account on both source transactions to verify a credit application. Under Scalar **Sample downloads**, choose **BillPaymentWithVendorCredit** for examples with and without a remaining check, or download `/api/samples/imports/BillPaymentWithVendorCredit/any`. Submit through **Bill Payment imports**. An uncertain Bill Payment write keeps all selected bills and credits reserved for reconciliation. If QuickBooks returns a payment ID, it appears in the results.
 - QuickBooks duplicate checks use the customer's Payment references or the Bill Payment document number. This API also reserves each submitted reference for its company and transaction entity (`Payment` or `BillPayment`). Check and CreditCard share the BillPayment reference namespace.
 - Submit eligible references with `realmId`, `previewVersion`, and `refNumbers` to `POST /api/imports/payments/{jobId}/submit` or `POST /api/imports/bill-payments/{jobId}/submit`. Follow the returned job URL or download `GET /api/imports/{jobId}/results.csv?realmId=<id>`.
 - Submission reserves the target invoices while the payment is active. The worker rechecks every invoice and the receiving account before writing. Create a new preview if a balance or version changes. For `NeedsReview`, compare the reference and applications in QuickBooks before submitting another payment. When a worker is interrupted during a customer payment write, the affected invoices stay reserved for reconciliation.
@@ -344,7 +344,21 @@ CARD-VC-002,411,201,42,2026-01-15,50.00,CreditCard,511,50.00
 
 The first row applies 100.00 to the bill using 25.00 of vendor credit and records a card-funded remainder of 75.00. The second applies 50.00 of credit with a zero remainder. Replace all IDs, and retain an active credit card account for both rows. Preview exposes `creditAmount`, `availableCredit`, and `fundedAmount`; it omits `checkAmount` for card rows. Download the [card-and-vendor-credit XLSX template](/api/samples/imports/BillPaymentCreditCardWithVendorCredit/any) under Scalar **Sample downloads**, then submit only the eligible references using the returned job ID and preview version.
 
-The bill and credit must have matching vendor and source A/P accounts, sufficient balances, and valid source versions; the credit date must not be after the payment date. Bill and credit reservations are shared across Check and CreditCard jobs. Both sources are rechecked before writing and retained if the write is uncertain. Card confirmation stays strict even for zero-remainder applications: omitted card details, A/P account, reference, date, or mismatched bill/credit allocations produce `NeedsReview`. Reconcile the returned QuickBooks ID and linked transactions before retrying.
+The bill and credit must have matching vendor and source A/P accounts, sufficient balances, and valid source versions; the credit date must not be after the payment date. Bill and credit reservations are shared across Check and CreditCard jobs. Every source is rechecked before writing and retained if the write is uncertain. Card confirmation stays strict even for zero-remainder applications: omitted card details, A/P account, reference, date, or mismatched bill/credit allocations produce `NeedsReview`. Reconcile the returned QuickBooks ID and linked transactions before retrying.
+
+#### Grouped Check and CreditCard Bill Payments
+
+Upload this CSV to `POST /api/imports/bill-payments/preview`, or select **BillPaymentGrouped** under Scalar **Sample downloads** for the [XLSX template](/api/samples/imports/BillPaymentGrouped/any). Replace the sample IDs with open bills, available credits, and active funding accounts from your QuickBooks company.
+
+```csv
+RefNumber,BillId,VendorId,AccountId,TxnDate,Amount,PayType,VendorCreditId,CreditAmount
+GROUP-CHECK,410,201,40,2026-01-15,60.00,Check,510,15.00
+GROUP-CHECK,411,,,,40.00,,511,10.00
+GROUP-CARD,412,201,42,2026-01-15,80.00,CreditCard,512,20.00
+GROUP-CARD,413,,,,20.00,,,
+```
+
+Preview returns two payments. Each applies 100.00 to its bills. The Check funds 75.00 after credits and the CreditCard funds 80.00. For each group, `billAllocations` lists the bill IDs, applied amounts, open balances, source rows, and any credit allocations. An issue on any row blocks the whole reference. Submit eligible references once each using `POST /api/imports/bill-payments/{jobId}/submit` with `realmId`, `previewVersion`, and `refNumbers`. If the write is uncertain, the result is `NeedsReview` and every bill and credit in the group stays reserved.
 
 ### Import QBO journal entries and deposits
 
@@ -742,7 +756,7 @@ $env:Qbo__TokenEncryptionKey = '<base64 of 32 random bytes>'
 dotnet run --project src/TransactionPro.Api --urls http://localhost:5000
 ```
 
-The application applies EF Core migrations on startup. Persist the token encryption key across restarts; changing it makes stored QBO tokens unreadable. Use HTTPS or a TLS terminating reverse proxy outside local development.
+The application applies EF Core migrations on startup. When upgrading to grouped Bill Payments, stop older API and worker instances before starting the new version so all instances use the same bill reservations. The migration carries forward active single-bill reservations and blocks downgrades while grouped reservations are outstanding. Persist the token encryption key across restarts; changing it makes stored QBO tokens unreadable. Use HTTPS or a TLS terminating reverse proxy outside local development.
 
 ## API workflow
 

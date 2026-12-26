@@ -96,7 +96,7 @@ public sealed class PaymentImportApiTests
         AssertIssue(preview, "ACCOUNT", "INVALID_ACCOUNT");
         AssertIssue(preview, "TARGET1", "DUPLICATE_TARGET");
         AssertIssue(preview, "TARGET2", "DUPLICATE_TARGET");
-        AssertIssue(preview, "REPEAT", receipt ? "CONFLICTING_HEADER" : "DUPLICATE_REFERENCE");
+        AssertIssue(preview, "REPEAT", "CONFLICTING_HEADER");
         AssertIssue(preview, "MISSING", "DOCUMENT_NOT_FOUND");
         AssertIssue(preview, "PRECISION", "INVALID_AMOUNT");
         Assert.Empty(gateway.Created);
@@ -407,22 +407,31 @@ public sealed class PaymentImportApiTests
             await db.SaveChangesAsync();
         }
 
-        var preview = await PreviewAsync([Row("GOOD", "12", "71", "40"), Row("CREDIT-ONLY", "14", "72", "75", "75"),
-            Row("STALE", "15", "73", "30"), Row("OVER", "16", "74", "80"), Row("WRONG-VENDOR", "17", "75", "30"),
+        var preview = await PreviewAsync([Row("GOOD", "12", "71", "40", "75"), ["good", "36", "", "", "", "25", "88", "10", ""],
+            Row("CREDIT-ONLY", "14", "72", "75", "75"),
+            Row("STALE", "15", "", ""), ["stale", "35", "", "", "", "30", "73", "15", ""],
+            Row("OVER", "16", "74", "80"), Row("WRONG-VENDOR", "17", "75", "30"),
             Row("WRONG-AP", "18", "76", "30"), Row("REPEAT-A", "19", "77", "20"), Row("REPEAT-B", "21", "77", "20"),
-            Row("UNCERTAIN", "22", "78", "30"), Row("CREDIT-NO-AP", "24", "79", "30"), Row("BILL-NO-AP", "25", "80", "30"),
-            Row("BILL-STALE", "13", "81", "30"), Row("REJECTED", "26", "84", "30"), Row("UNSELECTED", "28", "83", "10"),
+            Row("UNCERTAIN", "22", "78", "30"), ["uncertain", "32", "", "", "", "30", "86", "15", ""],
+            Row("CREDIT-NO-AP", "24", "79", "30"), Row("BILL-NO-AP", "25", "80", "30"),
+            Row("BILL-STALE", "33", "81", "30"), ["bill-stale", "13", "", "", "", "30", "", "", ""],
+            Row("REJECTED", "26", "84", "30"), ["rejected", "34", "", "", "", "30", "87", "10", ""], Row("UNSELECTED", "28", "83", "10"),
             ..(card ? new[] { Row("ACCOUNT-STALE", "27", "82", "10", account: "10"),
                 Row("UNCERTAIN-ZERO", "30", "85", "75", "75") } : [])]);
         var good = Document(preview, "GOOD");
         Assert.Empty(good.GetProperty("issues").EnumerateArray());
         Assert.Equal(100m, good.GetProperty("amount").GetDecimal());
-        Assert.Equal(40m, good.GetProperty("creditAmount").GetDecimal());
+        Assert.Equal(50m, good.GetProperty("creditAmount").GetDecimal());
         Assert.Equal(payType.ToString(), Text(good, "payType"));
-        Assert.Equal(60m, good.GetProperty("fundedAmount").GetDecimal());
+        Assert.Equal(50m, good.GetProperty("fundedAmount").GetDecimal());
         if (card) Assert.False(good.TryGetProperty("checkAmount", out _));
-        else Assert.Equal(60m, good.GetProperty("checkAmount").GetDecimal());
-        Assert.Equal(75m, good.GetProperty("availableCredit").GetDecimal());
+        else Assert.Equal(50m, good.GetProperty("checkAmount").GetDecimal());
+        var allocations = good.GetProperty("billAllocations").EnumerateArray().ToArray();
+        Assert.Equal(new[] { "12", "36" }, allocations.Select(row => Text(row, "billId")));
+        Assert.Equal(new[] { 75m, 25m }, allocations.Select(row => row.GetProperty("amount").GetDecimal()));
+        Assert.Equal(new[] { 2, 3 }, allocations.Select(row => row.GetProperty("sourceRow").GetInt32()));
+        Assert.Equal("88", Text(allocations[1], "vendorCreditId"));
+        Assert.Equal(75m, allocations[1].GetProperty("availableCredit").GetDecimal());
         Assert.Equal(0m, Document(preview, "CREDIT-ONLY").GetProperty("fundedAmount").GetDecimal());
         if (!card) Assert.Equal(0m, Document(preview, "CREDIT-ONLY").GetProperty("checkAmount").GetDecimal());
         AssertIssue(preview, "OVER", "CREDIT_EXCEEDS_BALANCE");
@@ -436,8 +445,8 @@ public sealed class PaymentImportApiTests
 
         using var invalidSelection = await SubmitAsync(preview, "GOOD", "OVER");
         Assert.Equal(HttpStatusCode.BadRequest, invalidSelection.StatusCode);
-        var competing = await PreviewAsync(Row("OTHER", "20", "71", "20", funding: otherFunding));
-        var competingBill = await PreviewAsync(Row("OTHER-BILL", "12", "", "", funding: otherFunding));
+        var competing = await PreviewAsync(Row("OTHER", "20", "88", "20", funding: otherFunding));
+        var competingBill = await PreviewAsync(Row("OTHER-BILL", "36", "", "", funding: otherFunding));
         var legacyCheck = await PreviewAsync(Row("CHECK-NO-AP", "25", "", ""));
         Assert.Empty(Document(legacyCheck, "CHECK-NO-AP").GetProperty("issues").EnumerateArray());
         gateway.Changed = true;
@@ -481,36 +490,35 @@ public sealed class PaymentImportApiTests
         Assert.Equal("qbo-unconfirmed", Text(attempts["UNCERTAIN"], "qboId"));
         Assert.Equal(2, gateway.Created.Count);
         Assert.All(gateway.Created, created => Assert.Equal(payType, created.Payment.PayType));
-        Assert.Equal(60m, gateway.Created.Single(x => x.Payment.RefNumber == "GOOD").Payment.GetFundedAmount());
+        Assert.Equal(50m, gateway.Created.Single(x => x.Payment.RefNumber == "GOOD").Payment.GetFundedAmount());
         Assert.Equal(0m, gateway.Created.Single(x => x.Payment.RefNumber == "CREDIT-ONLY").Payment.GetFundedAmount());
-        Assert.Contains("\"GOOD\",\"2\",\"Succeeded\"", await client.GetStringAsync(
+        Assert.Contains("\"GOOD\",\"2;3\",\"Succeeded\"", await client.GetStringAsync(
             $"/api/imports/{preview.GetProperty("jobId").GetGuid()}/results.csv?realmId={realm}"));
-        var sameBill = await PreviewAsync(Row("SAME-BILL", "22", "", "", funding: otherFunding));
+        var sameBill = await PreviewAsync(Row("SAME-BILL", "32", "", "", funding: otherFunding));
         using var billConflict = await SubmitAsync(sameBill, "SAME-BILL");
         Assert.Equal(HttpStatusCode.BadRequest, billConflict.StatusCode);
         Assert.Contains("already reserved", await billConflict.Content.ReadAsStringAsync());
-        var sameCredit = await PreviewAsync(Row("SAME-CREDIT", "23", "78", "30", funding: otherFunding));
+        var sameCredit = await PreviewAsync(Row("SAME-CREDIT", "23", "86", "15", funding: otherFunding));
         using var creditConflict = await SubmitAsync(sameCredit, "SAME-CREDIT");
         Assert.Equal(HttpStatusCode.BadRequest, creditConflict.StatusCode);
         Assert.Contains("Vendor Credit is already reserved", await creditConflict.Content.ReadAsStringAsync());
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<ImportDbContext>();
-            Assert.Equal(card ? new[] { "78", "85" } : ["78"],
+            Assert.Equal(card ? new[] { "78", "85", "86" } : ["78", "86"],
                 await db.BillPaymentCreditReservations.OrderBy(x => x.VendorCreditId).Select(x => x.VendorCreditId).ToArrayAsync());
             Assert.Null(await db.InvoiceAttempts.Where(x => x.RefNumber == "REJECTED").Select(x => x.SecondaryKey).SingleAsync());
             var jobId = preview.GetProperty("jobId").GetGuid();
             var payload = await db.ImportJobs.Where(x => x.Id == jobId).Select(x => x.PayloadJson).SingleAsync();
             var saved = JsonSerializer.Deserialize<PreparedPayment[]>(payload)!.Single(x => x.RefNumber == "GOOD");
             Assert.Equal(payType, saved.PayType);
-            Assert.Equal(40m, saved.Credit!.Amount);
-            Assert.NotNull(saved.Credit.Target);
-            Assert.Equal(60m, saved.GetFundedAmount());
+            Assert.Equal(new[] { 40m, 10m }, saved.GetCredits().Select(credit => credit.Amount));
+            Assert.All(saved.GetCredits(), credit => Assert.NotNull(credit.Target));
+            Assert.Equal(50m, saved.GetFundedAmount());
             Assert.DoesNotContain("FundedAmount", payload);
-            Assert.Equal("22", await db.InvoiceAttempts.Where(x => x.RefNumber == "UNCERTAIN").Select(x => x.SecondaryKey).SingleAsync());
         }
 
-        var retry = await PreviewAsync(Row("RETRY-CREDIT", "29", "84", "10", funding: otherFunding));
+        var retry = await PreviewAsync(Row("RETRY-CREDIT", "34", "87", "10", funding: otherFunding));
         using var retried = await SubmitAsync(retry, "RETRY-CREDIT");
         Assert.Equal(HttpStatusCode.Accepted, retried.StatusCode);
 

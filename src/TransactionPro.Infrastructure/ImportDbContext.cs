@@ -152,6 +152,13 @@ public sealed class InvoiceAttempt
     public DateTimeOffset? ClaimedAt { get; set; }
 }
 
+public sealed class BillPaymentBillReservation
+{
+    public string RealmId { get; set; } = "";
+    public string BillId { get; set; } = "";
+    public Guid AttemptId { get; set; }
+}
+
 public sealed class BillPaymentCreditReservation
 {
     public string RealmId { get; set; } = "";
@@ -239,6 +246,7 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
     public DbSet<MappingPreset> MappingPresets => Set<MappingPreset>();
     public DbSet<ImportJob> ImportJobs => Set<ImportJob>();
     public DbSet<InvoiceAttempt> InvoiceAttempts => Set<InvoiceAttempt>();
+    public DbSet<BillPaymentBillReservation> BillPaymentBillReservations => Set<BillPaymentBillReservation>();
     public DbSet<BillPaymentCreditReservation> BillPaymentCreditReservations => Set<BillPaymentCreditReservation>();
     public DbSet<PaymentInvoiceReservation> PaymentInvoiceReservations => Set<PaymentInvoiceReservation>();
     public DbSet<DepositSourceReservation> DepositSourceReservations => Set<DepositSourceReservation>();
@@ -320,6 +328,8 @@ public sealed class ImportDbContext(DbContextOptions<ImportDbContext> options) :
         modelBuilder.Entity<InvoiceAttempt>().HasIndex(x => new { x.RealmId, x.ReferenceScope, x.SecondaryKey })
             .IsUnique().HasFilter("\"SecondaryKey\" IS NOT NULL AND \"State\" <> 'Failed'");
         modelBuilder.Entity<InvoiceAttempt>().HasOne(x => x.Job).WithMany(x => x.Attempts).HasForeignKey(x => x.JobId);
+        modelBuilder.Entity<BillPaymentBillReservation>().HasKey(x => new { x.RealmId, x.BillId });
+        modelBuilder.Entity<BillPaymentBillReservation>().HasOne<InvoiceAttempt>().WithMany().HasForeignKey(x => x.AttemptId);
         modelBuilder.Entity<BillPaymentCreditReservation>().HasKey(x => new { x.RealmId, x.VendorCreditId });
         modelBuilder.Entity<BillPaymentCreditReservation>().HasOne<InvoiceAttempt>().WithMany().HasForeignKey(x => x.AttemptId);
         modelBuilder.Entity<PaymentInvoiceReservation>().HasKey(x => new { x.RealmId, x.InvoiceId });

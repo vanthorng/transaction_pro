@@ -15,7 +15,8 @@ public sealed record PaymentTarget(string PayeeId, string SyncToken, decimal? Ba
 public sealed record VendorCreditTarget(string VendorId, string SyncToken, decimal? Balance, string? PayableAccountId, DateOnly? Date);
 public sealed record VendorCreditApplication(string Id, decimal Amount, VendorCreditTarget? Target = null);
 
-public sealed record PaymentAllocation(string DocumentId, decimal Amount, PaymentTarget? Target, int SourceRow);
+public sealed record PaymentAllocation(string DocumentId, decimal Amount, PaymentTarget? Target, int SourceRow,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VendorCreditApplication? Credit = null);
 
 public sealed record PreparedPayment(string RefNumber, string DocumentId, string PayeeId, string AccountId, DateOnly Date,
     decimal Amount, string PrivateNote, PaymentTarget? Target, int[] SourceRows, IReadOnlyList<InvoiceIssue> Issues,
@@ -23,15 +24,27 @@ public sealed record PreparedPayment(string RefNumber, string DocumentId, string
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VendorCreditApplication? Credit = null,
     BillPaymentPayType PayType = BillPaymentPayType.Check)
 {
-    public decimal GetFundedAmount() => Amount - (Credit?.Amount ?? 0m);
+    public bool HasVendorCredits() => Credit is not null || Allocations?.Any(line => line.Credit is not null) == true;
+
+    public IEnumerable<VendorCreditApplication> GetCredits() =>
+        GetAllocations().Select(line => line.Credit).OfType<VendorCreditApplication>();
+
+    public string? GetPayableAccountId() => GetAllocations()[0].Target?.PayableAccountId;
+
+    public decimal GetFundedAmount() => Amount - GetCredits().Sum(credit => credit.Amount);
 
     public decimal GetCheckAmount() => GetFundedAmount();
 
     public IReadOnlyList<PaymentAllocation> GetAllocations() =>
-        Allocations ?? [new(DocumentId, Amount, Target, SourceRows.FirstOrDefault())];
+        Allocations ?? [new(DocumentId, Amount, Target, SourceRows.FirstOrDefault(), Credit)];
 }
 
 public sealed record PaymentPreviewAllocation(string InvoiceId, decimal Amount, decimal? OpenBalance, int SourceRow);
+
+public sealed record BillPaymentPreviewAllocation(string BillId, decimal Amount, decimal? OpenBalance, int SourceRow,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? VendorCreditId,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? CreditAmount,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? AvailableCredit);
 
 public sealed record PaymentPreviewRow(string RefNumber, string? DocumentId, string PayeeId, string AccountId,
     DateOnly Date, decimal Amount, string PrivateNote, decimal? OpenBalance, int[] SourceRows, IReadOnlyList<InvoiceIssue> Issues,
@@ -41,7 +54,8 @@ public sealed record PaymentPreviewRow(string RefNumber, string? DocumentId, str
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? CheckAmount = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? AvailableCredit = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PayType = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? FundedAmount = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? FundedAmount = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] BillPaymentPreviewAllocation[]? BillAllocations = null);
 
 public sealed record PaymentImportPreview(Guid JobId, int PreviewVersion, string Entity, string[] SheetNames, string[] Headers,
     IReadOnlyList<PaymentPreviewRow> Documents);
@@ -113,9 +127,9 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
             void Issue(string code, string message) => issues.Add(new(code, message, rows));
             string Header(string column)
             {
-                if (!receipt) return referenceGroup.First().Get(column);
+                var comparer = column == "PayType" ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
                 var values = referenceGroup.Select(row => row.Get(column)).Where(value => value.Length != 0)
-                    .Distinct(StringComparer.Ordinal).ToArray();
+                    .Distinct(comparer).ToArray();
                 if (values.Length > 1) Issue("CONFLICTING_HEADER", $"{column} must agree across rows with the same RefNumber.");
                 return values.FirstOrDefault() ?? "";
             }
@@ -134,7 +148,6 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
                     default: Issue("INVALID_PAY_TYPE", "PayType must be Check or CreditCard."); break;
                 }
             }
-            if (!receipt && rows.Length != 1) Issue("DUPLICATE_REFERENCE", "Use one row for each payment reference.");
             if (reference.Length is 0 or > 21 || reference.Any(char.IsControl) ||
                 reference.Equals("AUTO_GENERATE", StringComparison.OrdinalIgnoreCase))
                 Issue("INVALID_REFERENCE", "Use a fixed reference of 1 to 21 characters.");
@@ -146,9 +159,8 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
             if (note.Length > 4000) Issue("NOTE_TOO_LONG", "PrivateNote may contain up to 4000 characters.");
             if (!singleCurrency) Issue("MULTICURRENCY_UNSUPPORTED", "Payment imports require a single-currency company.");
             var sharedFieldsValid = issues.Count == 0;
-            var grouped = receipt && rows.Length > 1;
-            var paymentRows = receipt ? referenceGroup : referenceGroup.Take(1);
-            var allocations = paymentRows.Select(row =>
+            var grouped = rows.Length > 1;
+            var allocations = referenceGroup.Select(row =>
             {
                 var documentId = row.Get(documentField);
                 if (!IsId(documentId))
@@ -162,17 +174,19 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
                     issues.Add(new("INVALID_AMOUNT", "Amount must be positive with no more than two decimal places.", [row.Number]));
                     if (grouped) amount = 0;
                 }
-                return new PaymentAllocation(documentId, amount, null, row.Number);
+                var credit = receipt ? null : ParseVendorCredit(row, credits, amount, issues);
+                return new PaymentAllocation(documentId, amount, null, row.Number, credit);
             }).ToArray();
-            var credit = receipt ? null : ParseVendorCredit(referenceGroup.First(), credits, allocations[0].Amount, issues);
+            var hasCredit = allocations.Any(line => line.Credit is not null);
             if (grouped ? sharedFieldsValid : issues.Count == 0)
             {
+                string? payableAccount = null;
                 for (var index = 0; index < allocations.Length; index++)
                 {
                     var allocation = allocations[index];
                     if (issues.Any(issue => issue.Rows.Contains(allocation.SourceRow))) continue;
                     var target = await qbo.ReadPaymentTargetAsync(realmId, entity, allocation.DocumentId,
-                        requireSourcePayableAccount: credit is not null, ct);
+                        requireSourcePayableAccount: hasCredit, ct);
                     allocations[index] = allocation with { Target = target };
                     (string Code, string Message)? problem = target switch
                     {
@@ -185,26 +199,19 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
                         _ => null
                     };
                     if (problem is { } issue) issues.Add(new(issue.Code, issue.Message, [allocation.SourceRow]));
-                }
+                    if (target?.PayableAccountId is { Length: > 0 } account)
+                    {
+                        payableAccount ??= account;
+                        if (!receipt && account != payableAccount)
+                            issues.Add(new("AP_ACCOUNT_MISMATCH", "All bills in a payment must use the same A/P account.", [allocation.SourceRow]));
+                    }
 
-                if (credit is not null)
-                {
+                    if (allocation.Credit is not { } credit) continue;
                     var creditTarget = await qbo.ReadVendorCreditTargetAsync(realmId, credit.Id, ct);
-                    credit = credit with { Target = creditTarget };
-                    var bill = allocations[0].Target;
-                    if (creditTarget is null) Issue("VENDOR_CREDIT_NOT_FOUND", "The Vendor Credit was not found.");
-                    else if (creditTarget.VendorId != payeeId)
-                        Issue("CREDIT_VENDOR_MISMATCH", "The Vendor Credit must belong to the bill's vendor.");
-                    else if (string.IsNullOrEmpty(creditTarget.SyncToken) || creditTarget.Balance is null || creditTarget.Date is null)
-                        Issue("INCOMPLETE_VENDOR_CREDIT", "QuickBooks did not return the credit version, balance, or date.");
-                    else if (string.IsNullOrEmpty(creditTarget.PayableAccountId))
-                        Issue("CREDIT_AP_ACCOUNT_MISMATCH", "QuickBooks did not identify the Vendor Credit's A/P account.");
-                    else if (!string.IsNullOrEmpty(bill?.PayableAccountId) && creditTarget.PayableAccountId != bill.PayableAccountId)
-                        Issue("CREDIT_AP_ACCOUNT_MISMATCH", "The Vendor Credit and bill must use the same A/P account.");
-                    else if (creditTarget.Balance < credit.Amount)
-                        Issue("CREDIT_EXCEEDS_BALANCE", "CreditAmount exceeds the available Vendor Credit balance.");
-                    else if (creditTarget.Date > date)
-                        Issue("CREDIT_DATE_INVALID", "TxnDate must be on or after the Vendor Credit date.");
+                    allocations[index] = allocations[index] with { Credit = credit with { Target = creditTarget } };
+                    var creditProblem = ValidateCredit(credit, creditTarget, payeeId, target?.PayableAccountId, date);
+                    if (creditProblem is { } invalidCredit)
+                        issues.Add(new(invalidCredit.Code, invalidCredit.Message, [allocation.SourceRow]));
                 }
 
                 if (!accounts.TryGetValue((accountId, payType), out var allowed))
@@ -221,20 +228,41 @@ public sealed class PreviewPaymentImports(ITabularReader reader, IPaymentImportG
 
             var single = allocations.Length == 1 ? allocations[0] : null;
             documents.Add(new(reference, single?.DocumentId ?? "", payeeId, accountId, date, allocations.Sum(x => x.Amount),
-                note, single?.Target, rows, issues, receipt ? allocations : null, credit, payType));
+                note, single?.Target, rows, issues, receipt || grouped ? allocations : null, single?.Credit, payType));
         }
         var saved = await store.SavePaymentPreviewAsync(operatorId, realmId, entity, Path.GetFileName(fileName), hash, documents, ct);
         return new(saved.JobId, saved.PreviewVersion, entity.ToString(), tabular.SheetNames, tabular.Headers,
             documents.Select(payment => new PaymentPreviewRow(payment.RefNumber,
                 payment.Allocations is { Length: > 1 } ? null : payment.DocumentId, payment.PayeeId,
                 payment.AccountId, payment.Date, payment.Amount, payment.PrivateNote, payment.Target?.Balance,
-                payment.SourceRows, payment.Issues, payment.Allocations?.Select(line => new PaymentPreviewAllocation(
-                    line.DocumentId, line.Amount, line.Target?.Balance, line.SourceRow)).ToArray(),
-                payment.Credit?.Id, payment.Credit?.Amount,
-                payment.Credit is not null && payment.PayType == BillPaymentPayType.Check ? payment.GetFundedAmount() : null,
+                payment.SourceRows, payment.Issues, receipt ? payment.GetAllocations().Select(line => new PaymentPreviewAllocation(
+                    line.DocumentId, line.Amount, line.Target?.Balance, line.SourceRow)).ToArray() : null,
+                payment.Credit?.Id, payment.HasVendorCredits() ? payment.GetCredits().Sum(credit => credit.Amount) : null,
+                payment.HasVendorCredits() && payment.PayType == BillPaymentPayType.Check ? payment.GetFundedAmount() : null,
                 payment.Credit?.Target?.Balance, receipt ? null : payment.PayType.ToString(),
-                receipt ? null : payment.GetFundedAmount())).ToArray());
+                receipt ? null : payment.GetFundedAmount(),
+                !receipt ? payment.Allocations?.Select(line => new BillPaymentPreviewAllocation(line.DocumentId,
+                    line.Amount, line.Target?.Balance, line.SourceRow, line.Credit?.Id, line.Credit?.Amount,
+                    line.Credit?.Target?.Balance)).ToArray() : null)).ToArray());
     }
+
+    private static (string Code, string Message)? ValidateCredit(VendorCreditApplication credit, VendorCreditTarget? target,
+        string vendorId, string? payableAccount, DateOnly date) => target switch
+    {
+        null => ("VENDOR_CREDIT_NOT_FOUND", "The Vendor Credit was not found."),
+        { } when target.VendorId != vendorId =>
+            ("CREDIT_VENDOR_MISMATCH", "The Vendor Credit must belong to the bill's vendor."),
+        { } when string.IsNullOrEmpty(target.SyncToken) || target.Balance is null || target.Date is null =>
+            ("INCOMPLETE_VENDOR_CREDIT", "QuickBooks did not return the credit version, balance, or date."),
+        { } when string.IsNullOrEmpty(target.PayableAccountId) =>
+            ("CREDIT_AP_ACCOUNT_MISMATCH", "QuickBooks did not identify the Vendor Credit's A/P account."),
+        { } when !string.IsNullOrEmpty(payableAccount) && target.PayableAccountId != payableAccount =>
+            ("CREDIT_AP_ACCOUNT_MISMATCH", "The Vendor Credit and bill must use the same A/P account."),
+        { } when target.Balance < credit.Amount =>
+            ("CREDIT_EXCEEDS_BALANCE", "CreditAmount exceeds the available Vendor Credit balance."),
+        { } when target.Date > date => ("CREDIT_DATE_INVALID", "TxnDate must be on or after the Vendor Credit date."),
+        _ => null
+    };
 
     private static VendorCreditApplication? ParseVendorCredit(SourceRow row, ILookup<string, SourceRow> credits,
         decimal billAmount, List<InvoiceIssue> issues)

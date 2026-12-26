@@ -172,15 +172,17 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
         {
             valid = await gateway.IsSingleCurrencyAsync(realm, ct) &&
                 await gateway.IsPaymentAccountEligibleAsync(realm, entity, payment.AccountId, payment.PayType, ct);
+            var requireSourcePayableAccount = payment.HasVendorCredits();
             foreach (var allocation in payment.GetAllocations())
             {
                 if (!valid) break;
                 var current = await gateway.ReadPaymentTargetAsync(realm, entity, allocation.DocumentId,
-                    requireSourcePayableAccount: payment.Credit is not null, ct);
+                    requireSourcePayableAccount: requireSourcePayableAccount, ct);
                 valid = current is not null && current == allocation.Target;
             }
-            if (valid && payment.Credit is { } credit)
+            foreach (var credit in payment.GetCredits())
             {
+                if (!valid) break;
                 var current = await gateway.ReadVendorCreditTargetAsync(realm, credit.Id, ct);
                 valid = current is not null && current == credit.Target;
             }
@@ -203,7 +205,7 @@ public sealed class ImportWorkflow(IImportStore store, IQboGateway qbo, IBillGat
             () => gateway.CreateRecordedPaymentAsync(realm, entity, payment, ct),
             "DUPLICATE_PAYMENT", "The reference already exists in QuickBooks. No create was attempted.", ct,
             beginGuardedPaymentWrite: true,
-            duplicateIsDefinitive: payment.Credit is not null);
+            duplicateIsDefinitive: payment.HasVendorCredits());
     }
 
     private async Task RunLedgerImportAsync(ClaimedInvoice claim, LedgerImportEntity entity,
